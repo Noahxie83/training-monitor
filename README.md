@@ -4,6 +4,9 @@
   <p><strong>A precision desktop telemetry workstation for monitoring ML/DL training jobs across SSH servers, WSL, and local machines.</strong></p>
 
   <p>
+    <a href="https://github.com/Noahxie83/training-monitor/releases/latest">
+      <img src="https://img.shields.io/github/v/release/Noahxie83/training-monitor?style=flat-square&color=2563EB&label=Release" alt="Latest Release" />
+    </a>
     <a href="https://github.com/Noahxie83/training-monitor/actions/workflows/ci.yml">
       <img src="https://github.com/Noahxie83/training-monitor/actions/workflows/ci.yml/badge.svg" alt="CI Status" />
     </a>
@@ -136,7 +139,13 @@ flowchart LR
 
 ## Quick Start
 
-### Prerequisites
+### Download Pre-built Installer
+
+Grab the latest installer or portable archive for **Windows (`.exe` / `.zip`)**, **macOS (`.dmg` / `.zip`, Apple Silicon & Intel)**, or **Linux (`.AppImage` / `.deb`)** from **[GitHub Releases](https://github.com/Noahxie83/training-monitor/releases/latest)**.
+
+> **Unsigned Desktop Builds**: Community releases are currently unsigned. On Windows SmartScreen choose **More info → Run anyway**; on macOS allow the app via **System Settings → Privacy & Security** (or `xattr -cr "/Applications/Training Monitor.app"`).
+
+### Prerequisites (Run from Source)
 
 - **Desktop Client**: Node.js `>= 22` (CI tested on Node 24) and npm; Python `>= 3.7` for local host monitoring or running Python unit tests.
 - **Remote SSH Hosts**: OpenSSH access (key-based or `ssh-agent` recommended) and Python `>= 3.7` in `PATH` (or custom `pythonPath` per host). `nvidia-smi` is optional (CPU-only nodes degrade gracefully); `tmux >= 2.1`, `systemd-run --user`, or `setsid` is used only when GPU idle auto-start is enabled.

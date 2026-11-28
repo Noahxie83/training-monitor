@@ -4,6 +4,9 @@
   <p><strong>面向本地、WSL 与远程 SSH 服务器的精密桌面端机器学习训练监控工作台。</strong></p>
 
   <p>
+    <a href="https://github.com/Noahxie83/training-monitor/releases/latest">
+      <img src="https://img.shields.io/github/v/release/Noahxie83/training-monitor?style=flat-square&color=2563EB&label=Release" alt="最新版本" />
+    </a>
     <a href="https://github.com/Noahxie83/training-monitor/actions/workflows/ci.yml">
       <img src="https://github.com/Noahxie83/training-monitor/actions/workflows/ci.yml/badge.svg" alt="CI Status" />
     </a>
@@ -124,7 +127,17 @@ flowchart LR
 
 ## 快速上手
 
-### 环境要求
+### 直接下载安装包
+
+前往 **[GitHub Releases](https://github.com/Noahxie83/training-monitor/releases/latest)** 直接下载对应平台的安装包或便携压缩包：
+
+- **Windows**：NSIS 安装包（`.exe`）或免安装压缩包（`.zip`）
+- **macOS**：`.dmg` / `.zip`（支持 Apple Silicon `arm64` 与 Intel `x64`）
+- **Linux**：`.AppImage` / `.deb`
+
+> **未签名桌面包提示**：当前社区版未购买商业代码签名证书。Windows 弹出 SmartScreen 时点击 **更多信息 → 仍要运行**；macOS 可在 **系统设置 → 隐私与安全性** 中允许打开（或执行 `xattr -cr "/Applications/Training Monitor.app"`）。
+
+### 环境要求（从源码运行）
 
 - **本地桌面端**：Node.js `>= 22`（CI 基于 Node 24 验证）与 npm；如需监控本机 `local` 宿主或运行 Python 测试需 Python `>= 3.7`。
 - **远程 SSH 服务器**：支持 SSH 免密登录（推荐密钥或 `ssh-agent`）与 `PATH` 中的 Python `>= 3.7`（也支持按宿主自定义 `pythonPath`）。`nvidia-smi` 非必需（无卡节点优雅降级为纯 CPU 监控）；仅在使用 GPU 空闲自动启动时需要 `tmux >= 2.1`、`systemd-run --user` 或 `setsid`。

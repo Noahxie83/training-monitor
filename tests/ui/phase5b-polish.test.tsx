@@ -539,7 +539,9 @@ describe('Phase 5b Polish & Wiring Verification', () => {
 
     const { container } = render(<GpuMonitor />);
     await screen.findByText('Connected');
-    expect(document.title).toBe('Live GPU Monitor');
+    await waitFor(() => {
+      expect(document.title).toBe('Live GPU Monitor');
+    });
     // Exclude the intentional '中' language switch button when checking zero CJK in en-US mode
     const clone = container.cloneNode(true) as HTMLElement;
     clone.querySelectorAll('.header-lang-btn').forEach((el) => el.remove());
