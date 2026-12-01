@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseBytes, validateMetric, validateRegistry, validateMonitorSnapshot, validateTaskSnapshot, validateLogEvent, validatePreferences, validateLogQuery, validateLogPage, validateMonitorUpdate, validateLogSearchRequest, validateLogSearchPage } from '../../src/shared/validate';
+import { parseBytes, validateMetric, validateRegistry, validateMonitorSnapshot, validateTaskSnapshot, validateLogEvent, validatePreferences, validateLogQuery, validateLogPage, validateMonitorUpdate, validateLogSearchRequest, validateLogSearchPage, validateMetricSeriesQuery } from '../../src/shared/validate';
 import { demoTask } from '../../src/mocks/fixtures';
 
 const metric = {
@@ -151,6 +151,21 @@ describe('shared contracts', () => {
     const crossCategory = structuredClone(registry);
     (crossCategory.tasks[0] as any).taskId = 'local-demo';
     expect(validateRegistry(crossCategory).tasks[0]?.taskId).toBe('local-demo');
+  });
+
+  it('preserves omitted, undefined, null and named metric run selections', () => {
+    const query = { taskId: 'task-a' };
+    expect(validateMetricSeriesQuery(query)).toStrictEqual(query);
+    for (const runId of [undefined, null, 'run-1', 'x'.repeat(256)]) {
+      const withRun = { ...query, runId };
+      expect(validateMetricSeriesQuery(withRun)).toStrictEqual(withRun);
+    }
+  });
+
+  it('rejects invalid metric run IDs', () => {
+    for (const runId of [1, true, {}, [], '', 'x'.repeat(257), 'run\n1', 'run\u007f1', 'run\u00851']) {
+      expect(() => validateMetricSeriesQuery({ taskId: 'task-a', runId })).toThrow('INVALID_METRIC_QUERY');
+    }
   });
 
   it('bounds page and search request inputs', () => {

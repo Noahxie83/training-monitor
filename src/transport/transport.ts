@@ -1537,7 +1537,10 @@ export function createTransport(context: TransportHostContext, options: CreateTr
         op: 'discover_processes',
         proc: { root: '/proc' },
       }, signal, 10_000) as Record<string, unknown>;
-      if (!payload || !Array.isArray(payload.processes)) return [];
+      if (typeof payload?.errorCode === 'string' && payload.errorCode.length > 0) {
+        throw coded(payload.errorCode, 'host', 'process_scan');
+      }
+      if (!payload || !Array.isArray(payload.processes)) throw coded('PROTOCOL_INVALID');
       const out: DiscoveredProcess[] = [];
       for (const item of payload.processes.slice(0, 64)) {
         if (!item || typeof item !== 'object') continue;

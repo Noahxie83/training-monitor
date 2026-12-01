@@ -20,13 +20,17 @@ it('submits persistent waiting, reads remote results and cancels before saving d
   const ensure = vi.fn(async () => { remote = { ...response(), state: 'countdown', idleElapsedSeconds: 25, selectedDeviceId: 'GPU 6' }; events.push('ensure'); return remote; });
   let cancelFails = false;
   const cancel = vi.fn(async () => { events.push('cancel'); if (cancelFails) throw new Error('offline'); return { ...remote, state: 'cancelled' }; });
+  const getServerWait = vi.fn(async () => remote);
   const transport = { probeHost: async () => ({ hostId: 'h', connection: 'connected', freshness: 'fresh', observedAt: new Date(clock).toISOString(), scanComplete: true, hostBootId: 'boot', phase: null, errorCode: null }),
     probeTask: async () => ({ taskId: 't', hostId: 'h', freshness: 'fresh', observedAt: new Date(clock).toISOString(), scanComplete: true, processScanError: null, processes: [], sources: [], errorCode: null, phase: null }),
-    getServerWait: async () => remote, ensureServerWait: ensure, cancelServerWait: cancel } as unknown as Transport;
+    getServerWait, ensureServerWait: ensure, cancelServerWait: cancel } as unknown as Transport;
   const store = await openTestStore(directory, () => clock);
   api = createProductionApi({ store, registryProvider: async () => registry, registrySaver: async value => { events.push('save'); registry = { ...value, revision: value.revision + 1 }; return registry; }, transportProvider: () => transport, clock: () => clock });
   await api.start(); await api.requestRefresh({}); const snapshot = await api.getSnapshot(); expect(snapshot.tasks[0]?.autoStart).toMatchObject({ phase: 'countdown', idleElapsedSeconds: 25, selectedDeviceId: 'GPU 6', remoteConfirmed: true });
-  await api.requestRefresh({}); expect(ensure).toHaveBeenCalledTimes(1); expect((await store.getSnapshot()).tasks[0]?.autoStart).toBeUndefined();
+  const pollsBeforeManualRefresh = getServerWait.mock.calls.length;
+  await api.requestRefresh({});
+  expect(getServerWait).toHaveBeenCalledTimes(pollsBeforeManualRefresh + 1);
+  expect(ensure).toHaveBeenCalledTimes(1); expect((await store.getSnapshot()).tasks[0]?.autoStart).toBeUndefined();
   const disabled = structuredClone(registry); disabled.tasks[0]!.autoStart!.enabled = false; cancelFails = true;
   await expect(api.saveRegistry(disabled)).rejects.toThrow('原规则仍可能运行'); expect(registry.tasks[0]!.autoStart!.enabled).toBe(true); expect(events).not.toContain('save');
   cancelFails = false; await api.saveRegistry(disabled); expect(events.slice(-2)).toEqual(['cancel', 'save']); expect(registry.tasks[0]!.autoStart!.enabled).toBe(false);

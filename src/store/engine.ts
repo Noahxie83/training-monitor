@@ -1,6 +1,6 @@
 import type { PendingRemoteCancel } from '../launch/reconcile';
 import { DatabaseSync } from 'node:sqlite';
-import { statfs, stat, writeFile, mkdir } from 'node:fs/promises';
+import { statfs, stat, open, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import { Buffer } from 'node:buffer';
 import type {
@@ -10,6 +10,7 @@ import type {
   HostSnapshot,
   LogEvent,
   LogSourceSnapshot,
+  MetricRunSummary,
   MetricSeriesPoint,
   MetricSeriesResponse,
   TaskRegistration,
@@ -57,6 +58,8 @@ const BATCH_STORAGE_MULTIPLIER = 4n;
 const BATCH_STORAGE_FIXED = 64n * 1024n;
 const SEARCH_BATCH = 128;
 const SEARCH_RESULT_LIMIT = 500;
+const EXPORT_BATCH = 512;
+const EXPORT_LINE_LIMIT = 50_000;
 const CLEANUP_ROW_LIMIT = 64;
 const CLEANUP_BYTE_LIMIT = 4n * MiB;
 const EPOCH = 0;
@@ -568,22 +571,53 @@ export class StoreEngine {
     const rangeMs = Math.max(1000, Math.min(30 * 24 * 60 * 60 * 1000, query.rangeMs || 3600_000));
     const maxPoints = Math.max(10, Math.min(2000, query.maxPoints ?? DEFAULT_MAX_SERIES_POINTS));
     const sinceIso = new Date(nowMs - rangeMs).toISOString();
+    const untilIso = new Date(nowMs).toISOString();
+
+    const runRows = this.readDb.prepare(`
+      WITH recent_runs AS (
+        SELECT run_id AS runId, MIN(observed_at) AS firstObservedAt,
+          MAX(observed_at) AS lastObservedAt, COUNT(*) AS sampleCount, MAX(id) AS latestSampleId
+        FROM metric_samples
+        WHERE task_id = $taskId AND observed_at BETWEEN $sinceIso AND $untilIso
+        GROUP BY run_id
+        ORDER BY latestSampleId DESC
+        LIMIT 32
+      )
+      SELECT runId, firstObservedAt, lastObservedAt, sampleCount,
+        (SELECT stepped.step FROM metric_samples stepped
+         WHERE stepped.task_id = $taskId AND stepped.run_id IS recent_runs.runId
+           AND stepped.observed_at BETWEEN $sinceIso AND $untilIso AND stepped.step IS NOT NULL
+         ORDER BY stepped.observed_at DESC, stepped.id DESC LIMIT 1) AS lastStep
+      FROM recent_runs
+      ORDER BY latestSampleId DESC
+    `).all({ $taskId: query.taskId, $sinceIso: sinceIso, $untilIso: untilIso }) as unknown as MetricRunSummary[];
+    const runs = runRows.map((run) => ({ ...run }));
+
+    if (query.runId === undefined && runs.length === 0) {
+      return { taskId: query.taskId, series: {}, selectedRunId: null, runs };
+    }
+    const selectedRunId = query.runId === undefined ? runs[0]!.runId : query.runId;
+    const runFilter = selectedRunId === null ? 'run_id IS NULL' : 'run_id = ?';
+    const runParams = selectedRunId === null ? [] : [selectedRunId];
+    const where = `task_id = ? AND ${runFilter} AND observed_at BETWEEN ? AND ?`;
+    const params = [query.taskId, ...runParams, sinceIso, untilIso];
 
     const metricNames = query.metrics && query.metrics.length > 0
       ? query.metrics
-      : (this.readDb.prepare('SELECT DISTINCT metric_name FROM metric_samples WHERE task_id = ? AND observed_at >= ? ORDER BY metric_name')
-          .all(query.taskId, sinceIso) as { metric_name: string }[]).map((r) => r.metric_name);
+      : (this.readDb.prepare(`SELECT DISTINCT metric_name FROM metric_samples WHERE ${where} ORDER BY metric_name`)
+          .all(...params) as { metric_name: string }[]).map((r) => r.metric_name);
 
     const series: Record<string, MetricSeriesPoint[]> = {};
     const stmt = this.readDb.prepare(
-      'SELECT observed_at, step, value FROM metric_samples WHERE task_id = ? AND metric_name = ? AND observed_at >= ? ORDER BY observed_at ASC, id ASC',
+      `SELECT observed_at, step, value FROM metric_samples WHERE ${where} AND metric_name = ? ORDER BY observed_at ASC, id ASC`,
     );
     for (const metricName of metricNames) {
-      const rows = stmt.all(query.taskId, metricName, sinceIso) as { observed_at: string; step: number | null; value: number }[];
+      const rows = stmt.all(...params, metricName) as { observed_at: string; step: number | null; value: number }[];
       const points: MetricSeriesPoint[] = rows.map((row) => ({
         observedAt: row.observed_at,
         step: row.step,
         value: row.value,
+        runId: selectedRunId,
       }));
       series[metricName] = downsampleLttb(
         points,
@@ -592,7 +626,7 @@ export class StoreEngine {
         (pt) => pt.value,
       );
     }
-    return { taskId: query.taskId, series };
+    return { taskId: query.taskId, series, selectedRunId, runs };
   }
 
   async getGpuSeries(query: GpuSeriesQuery, now = new Date(this.now()).toISOString()): Promise<GpuSeriesResponse> {
@@ -662,54 +696,80 @@ export class StoreEngine {
     return { hostId: query.hostId, gpu: gpuPoints, host: hostPoints };
   }
 
+  private logFilter(pattern: string, mode: 'literal' | 'regex', caseSensitive: boolean, level?: string | null) {
+    let regex: RegExp | null = null;
+    if (mode === 'regex') {
+      if (!isSafeRegexPattern(pattern)) throw new Error('UNSAFE_REGEX_PATTERN');
+      try {
+        regex = new RegExp(pattern, caseSensitive ? '' : 'i');
+      } catch {
+        throw new Error('INVALID_REGEX_PATTERN');
+      }
+    }
+    const literal = caseSensitive ? pattern : pattern.toLowerCase();
+    const useFts = mode === 'literal' && pattern.length <= 256 && [...pattern].length >= 3
+      && !/[\u0000]/.test(pattern) && !hasPendingFtsBackfill(this.readDb);
+    return {
+      ftsQuery: useFts ? `"${pattern.replace(/"/g, '""')}"` : null,
+      matches: (text: string) => matchesLogLevel(text, level) && (regex
+        ? regex.test(text)
+        : !literal || (caseSensitive ? text : text.toLowerCase()).includes(literal)),
+    };
+  }
+
   async exportLogs(query: ExportLogsQuery, now = new Date(this.now()).toISOString()): Promise<ExportLogsResult> {
     this.assertOpen();
-    const maxLines = 50_000;
     const cutoff = isoMillis(now) - MAX_CACHE_AGE_MS;
-    if (!query.sourceIds.length) {
-      return { exportedCount: 0, path: query.destinationPath ?? null };
-    }
-    const mode = query.mode ?? 'literal';
-    const caseSensitive = query.caseSensitive ?? false;
     const pattern = query.literal ?? '';
-    let regex: RegExp | null = null;
-    if (pattern && mode === 'regex') {
-      if (!isSafeRegexPattern(pattern)) throw new Error('UNSAFE_REGEX_PATTERN');
-      regex = new RegExp(pattern, caseSensitive ? '' : 'i');
-    }
-    const literalLower = pattern && !caseSensitive ? pattern.toLowerCase() : null;
+    const mode = pattern ? (query.mode ?? 'literal') : 'literal';
+    const { ftsQuery, matches } = this.logFilter(pattern, mode, query.caseSensitive ?? false, query.level);
+    const { max_seq: highWater } = this.readDb.prepare('SELECT COALESCE(MAX(seq),0) AS max_seq FROM log_events').get() as { max_seq: number };
+    const sourceClause = query.sourceIds.length ? `e.source_id IN (${query.sourceIds.map(() => '?').join(',')})` : '0';
+    const columns = 'e.seq,e.event_id,e.source_id,e.task_id,e.generation,e.start_offset,e.end_offset,e.ingested_at,e.text,e.raw_ansi,e.event_json';
+    // FTS can emit matches in rowid order (equal to e.seq), so the outer sort sees only one batch.
+    const batch = this.readDb.prepare(ftsQuery === null ? `
+      SELECT ${columns} FROM log_events e
+      WHERE ${sourceClause} AND e.text IS NOT NULL AND e.seq>? AND e.seq<=?
+      ORDER BY e.seq ASC LIMIT ?
+    ` : `
+      SELECT * FROM (
+        SELECT ${columns} FROM log_events_fts f
+        CROSS JOIN log_events e ON e.seq=f.rowid
+        WHERE log_events_fts MATCH ? AND ${sourceClause} AND e.text IS NOT NULL AND f.rowid>? AND f.rowid<=?
+        ORDER BY f.rowid ASC LIMIT ?
+      ) e ORDER BY e.seq ASC
+    `);
+    const params = ftsQuery === null ? query.sourceIds : [ftsQuery, ...query.sourceIds];
 
-    const placeholders = query.sourceIds.map(() => '?').join(',');
-    const rows = this.readDb.prepare(
-      `SELECT seq,event_id,source_id,task_id,generation,start_offset,end_offset,ingested_at,text,raw_ansi,event_json FROM log_events WHERE source_id IN (${placeholders}) AND text IS NOT NULL ORDER BY seq ASC LIMIT ?`,
-    ).all(...query.sourceIds, maxLines * 2) as EventRow[];
-
-    const lines: string[] = [];
-    for (const row of rows) {
-      if (lines.length >= maxLines) break;
-      const event = eventFromRow(row);
-      if (event.text === null) continue;
-      if (!await this.visible(event, row.source_id, cutoff)) continue;
-      if (!matchesLogLevel(event.text, query.level)) continue;
-      if (pattern) {
-        if (regex) {
-          if (!regex.test(event.text)) continue;
-        } else if (literalLower !== null) {
-          if (!event.text.toLowerCase().includes(literalLower)) continue;
-        } else {
-          if (!event.text.includes(pattern)) continue;
+    const destination = query.destinationPath || null;
+    if (destination) await mkdir(path.dirname(destination), { recursive: true });
+    const file = destination ? await open(destination, 'w') : null;
+    try {
+      let lastSeq = 0;
+      let exportedCount = 0;
+      let truncated = false;
+      while (lastSeq < highWater) {
+        const rows = batch.all(...params, lastSeq, highWater, EXPORT_BATCH) as EventRow[];
+        const lines: string[] = [];
+        for (const row of rows) {
+          if (row.text === null || !matches(row.text)) continue;
+          if (!await this.visible(eventFromRow(row), row.source_id, cutoff)) continue;
+          if (exportedCount === EXPORT_LINE_LIMIT) {
+            truncated = true;
+            break;
+          }
+          exportedCount++;
+          if (file) lines.push(row.text);
         }
+        if (file && lines.length) await file.writeFile(`${lines.join('\n')}\n`, 'utf8');
+        if (truncated || rows.length < EXPORT_BATCH) break;
+        lastSeq = rows[rows.length - 1]!.seq;
+        if (lastSeq < highWater) await new Promise<void>((resolve) => setImmediate(resolve));
       }
-      lines.push(event.text);
+      return { exportedCount, path: destination, ...(truncated ? { truncated: true } : {}) };
+    } finally {
+      await file?.close();
     }
-
-    const content = lines.length > 0 ? `${lines.join('\n')}\n` : '';
-    if (query.destinationPath) {
-      await mkdir(path.dirname(query.destinationPath), { recursive: true });
-      await writeFile(query.destinationPath, content, 'utf8');
-      return { exportedCount: lines.length, path: query.destinationPath };
-    }
-    return { exportedCount: lines.length, path: null };
   }
 
   async purgeOrphans(activeHostIds: string[], activeTaskIds: string[]): Promise<void> {
@@ -1176,22 +1236,7 @@ export class StoreEngine {
     this.searchRequests.add(query.requestId);
     try {
       const token = this.searchToken(query);
-      const mode = token.mode;
-      const caseSensitive = token.caseSensitive;
-      let regex: RegExp | null = null;
-      if (mode === 'regex') {
-        if (!isSafeRegexPattern(query.literal)) throw new Error('UNSAFE_REGEX_PATTERN');
-        try {
-          regex = new RegExp(query.literal, caseSensitive ? '' : 'i');
-        } catch {
-          throw new Error('INVALID_REGEX_PATTERN');
-        }
-      }
-      const literalLower = !caseSensitive ? query.literal.toLowerCase() : null;
-      // FTS5 trigram accelerates any literal substring query >= 3 characters without false negatives!
-      const useFts = mode === 'literal' && query.literal.length <= 256 && [...query.literal].length >= 3
-        && !/[\u0000]/.test(query.literal) && !hasPendingFtsBackfill(this.readDb);
-      const ftsQuery = useFts ? `"${query.literal.replace(/"/g, '""')}"` : null;
+      const { ftsQuery, matches } = this.logFilter(query.literal, token.mode, token.caseSensitive, token.level);
 
       const events: LogEvent[] = [];
       const cutoff = isoMillis(now) - MAX_CACHE_AGE_MS;
@@ -1221,15 +1266,8 @@ export class StoreEngine {
         if (rows.length === 0) { scannedExhausted = true; break; }
         for (const row of rows) {
           beforeSeq = row.seq;
+          if (row.text === null || !matches(row.text)) continue;
           const event = eventFromRow(row);
-          if (event.text === null) continue;
-          if (!matchesLogLevel(event.text, token.level)) continue;
-          const matched = regex
-            ? regex.test(event.text)
-            : literalLower !== null
-              ? event.text.toLowerCase().includes(literalLower)
-              : event.text.includes(query.literal);
-          if (!matched) continue;
           if (!await this.visible(event, row.source_id, cutoff, query.requestId)) continue;
           const bytes = textBytes(event);
           if (used + bytes > PAGE_TEXT_BUDGET_BYTES) { truncated = true; break; }
@@ -1476,8 +1514,15 @@ export class StoreEngine {
     this.assertOpen();
     const nowMs = isoMillis(now); const cutoffMs = nowMs - MAX_CACHE_AGE_MS;
     const pausedForDisk = await this.diskFree() < MIN_FREE_BYTES;
-    this.begin();
+    let transactionStarted = false;
+    const beginRetention = () => {
+      if (!transactionStarted) {
+        this.begin();
+        transactionStarted = true;
+      }
+    };
     try {
+      if (!pending) beginRetention();
       let work = 0;
       let workBytes = 0n;
       const expired = this.db.prepare('SELECT chunk_id,source_id,generation,start_offset,end_offset,length(bytes) AS byte_length,ingested_at FROM raw_chunks WHERE ingested_at <= ? ORDER BY chunk_id LIMIT ?')
@@ -1486,7 +1531,10 @@ export class StoreEngine {
         const size = BigInt(row.byte_length);
         if (work > 0 && workBytes + size > CLEANUP_BYTE_LIMIT) break;
         const source = this.source(row.source_id);
-        if (source) await this.evictRaw(row, now, source.task_id);
+        if (source) {
+          beginRetention();
+          await this.evictRaw(row, now, source.task_id);
+        }
         work++; workBytes += size;
       }
       let total = BigInt(((this.db.prepare("SELECT raw_bytes AS bytes FROM raw_usage WHERE owner_type='global' AND owner_id='*'").get() as { bytes: number } | undefined)?.bytes) ?? 0);
@@ -1501,6 +1549,7 @@ export class StoreEngine {
           if (total + pendingBytes <= target || workBytes > 0 && workBytes + size > CLEANUP_BYTE_LIMIT) break;
           const source = this.source(row.source_id); if (!source) continue;
           total -= size;
+          beginRetention();
           await this.evictRaw(row, now, source.task_id);
           work++; workBytes += size;
         }
@@ -1516,16 +1565,23 @@ export class StoreEngine {
           const size = BigInt(row.byte_length);
           if (taskTotal + taskPending <= target || workBytes > 0 && workBytes + size > CLEANUP_BYTE_LIMIT) break;
           taskTotal -= size;
+          beginRetention();
           await this.evictRaw(row, now, taskId);
           work++; workBytes += size;
         }
       }
       // Offset keys for older legacy rows may still be filling in. Keep queued evictions
       // until the cleanup range can see every row. Reads already respect raw retention.
-      if (!hasPendingFtsBackfill(this.db)) this.processEventCleanup();
-      this.pruneSeriesAndContentChanges(nowMs);
+      if ((transactionStarted || this.db.prepare('SELECT 1 FROM cache_evictions LIMIT 1').get())
+        && !hasPendingFtsBackfill(this.db)) {
+        beginRetention();
+        this.processEventCleanup();
+      }
+      if (!pending) this.pruneSeriesAndContentChanges(nowMs);
+      if (!transactionStarted) return { pausedForDisk };
       this.db.exec('PRAGMA incremental_vacuum(128)');
       this.commit();
+      transactionStarted = false;
       await new Promise<void>((resolve) => setImmediate(resolve));
       const diag = await this.diagnostics();
       if (diag.walBytes > (this.hooks.walCheckpointThreshold?.() ?? 64 * 1024 * 1024)) {
@@ -1535,7 +1591,7 @@ export class StoreEngine {
         } catch { /* The committed store stays usable; retry during a later retain. */ }
       }
       return { pausedForDisk };
-    } catch (error) { this.rollback(); throw error; }
+    } catch (error) { if (transactionStarted) this.rollback(); throw error; }
   }
 
   async close(): Promise<void> {

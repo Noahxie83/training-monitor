@@ -463,6 +463,7 @@ export function TaskCockpit({
             >
               <TrainingChart
                 taskId={task.taskId}
+                currentRunId={task.currentRun?.runId ?? task.progress.runId ?? null}
                 refreshTick={task.progress.observedAt ?? task.statusObservedAt}
                 onHasDataChange={handleChartHasData}
               />

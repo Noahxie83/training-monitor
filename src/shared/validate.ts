@@ -872,8 +872,11 @@ export function validateRefreshScope(value: unknown): { hostId?: string; taskId?
 
 export function validateMetricSeriesQuery(value: unknown): MetricSeriesQuery {
   const q = object(value, 'INVALID_METRIC_QUERY');
-  exact(q, ['taskId', 'metrics', 'rangeMs', 'maxPoints'], 'INVALID_METRIC_QUERY');
+  exact(q, ['taskId', 'runId', 'metrics', 'rangeMs', 'maxPoints'], 'INVALID_METRIC_QUERY');
   if (!string(q.taskId)) throw new TypeError('INVALID_METRIC_QUERY');
+  if (q.runId !== undefined && q.runId !== null && (!string(q.runId) || q.runId.length > 256 || /\p{Cc}/u.test(q.runId))) {
+    throw new TypeError('INVALID_METRIC_QUERY');
+  }
   if (q.metrics !== undefined && (!Array.isArray(q.metrics) || q.metrics.length > 32 || q.metrics.some((m) => !string(m) || m.length > 64))) {
     throw new TypeError('INVALID_METRIC_QUERY');
   }

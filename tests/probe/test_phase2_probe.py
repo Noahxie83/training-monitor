@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -66,6 +67,207 @@ def _init_fake_proc_root(proc_root: Path, boot_id: str = "boot-phase2"):
     (proc_root / "meminfo").write_text(
         "MemTotal:       65536000 kB\nMemAvailable:   32768000 kB\n", encoding="ascii"
     )
+
+
+def _proc_entry_with_uid(name, uid):
+    return SimpleNamespace(name=name, stat=lambda *, follow_symlinks: SimpleNamespace(st_uid=uid))
+
+
+class HostAndTasksProbeTests(unittest.TestCase):
+    def setUp(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.root = Path(directory)
+        self.proc = self.root / "proc"
+        _init_fake_proc_root(self.proc)
+        self.request = {
+            "op": "probe_host_and_tasks", "proc": {"root": str(self.proc)},
+            "includeGpu": False, "includeSystemHealth": False,
+        }
+        self.enterContext(mock.patch.object(probe.os, "getuid", return_value=1000, create=True))
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX filesystem semantics")
+    def test_one_pass_matches_standalone_ownership_for_four_mixed_uid_tasks(self):
+        tasks = []
+        expected_pids = {}
+        foreign_pids = set()
+        for index in range(4):
+            task_id = f"run{index}"
+            task_dir = self.root / task_id
+            task_dir.mkdir()
+            entry = f"train{index}.py"
+            (task_dir / entry).touch()
+            log_file = task_dir / "train.log"
+            log_file.write_bytes(b"step=10\n")
+            cross_uid = index % 2 == 1
+            tasks.append({
+                "taskId": task_id, "hostAllowedRoots": [str(self.root)],
+                "allowedDirectories": [str(task_dir)], "entryPaths": [entry],
+                "allowCrossUidScan": cross_uid,
+                "sources": [{"sourceId": task_id, "kind": "log", "path": str(log_file)}],
+            })
+            pid = 100 + index * 4
+            foreign_pids.update((pid + 1, pid + 2))
+            expected_pids[task_id] = {pid, pid + 3} | ({pid + 1, pid + 2} if cross_uid else set())
+            for offset in range(4):
+                child = offset >= 2
+                _write_fake_proc(
+                    self.proc, pid + offset, ppid=pid if child else 1, pgid=pid,
+                    uid=2000 if offset in (1, 2) else 1000, cwd=task_dir,
+                    argv=["python3", "-c", "pass"] if child else ["python3", entry],
+                    fds={1: log_file},
+                )
+        for pid in range(200, 256):
+            # Four basename matches outside the registered cwd exercise exact entry matching.
+            entry = f"train{pid - 200}.py" if pid < 204 else "unrelated.py"
+            _write_fake_proc(self.proc, pid, ppid=1, pgid=pid, uid=1000, cwd=self.root,
+                             argv=["python3", entry], fds={})
+
+        real_scandir = os.scandir
+
+        def proc_entries_with_uids():
+            with real_scandir(self.proc) as entries:
+                for entry in entries:
+                    uid = 2000 if entry.name.isdecimal() and int(entry.name) in foreign_pids else 1000
+                    yield _proc_entry_with_uid(entry.name, uid)
+
+        def scandir_with_uids(path):
+            if path == str(self.proc):
+                return proc_entries_with_uids()
+            return real_scandir(path)
+
+        with mock.patch.object(probe.os, "scandir", side_effect=scandir_with_uids) as scandir, \
+             mock.patch.object(probe, "_read_script_argv_prefix", wraps=probe._read_script_argv_prefix) as read_cmdline, \
+             mock.patch.object(probe.time, "time_ns", return_value=1_000_000), \
+             mock.patch.object(probe.time, "monotonic", return_value=1.0), \
+             mock.patch.object(probe, "_PREV_PROC_CPU", {}):
+            batched = probe._dispatch(dict(self.request, tasks=tasks))["tasks"]
+            self.assertEqual(scandir.call_args_list.count(mock.call(str(self.proc))), 1)
+            self.assertCountEqual(read_cmdline.call_args_list, [
+                mock.call(str(self.proc / str(pid) / "cmdline"))
+                for pid in (*range(100, 116), *range(200, 256))
+            ])
+            standalone = {
+                task["taskId"]: probe._dispatch(dict(self.request, op="probe_task", task=task))
+                for task in tasks
+            }
+            self.assertEqual(batched, standalone)
+            for task_id, pids in expected_pids.items():
+                payload = batched[task_id]
+                self.assertTrue(payload["scanComplete"], payload)
+                self.assertEqual({row["processKey"]["pid"] for row in payload["processes"]}, pids)
+                for row in payload["processes"]:
+                    self.assertEqual(row["writerSourceIds"], [task_id])
+                    self.assertTrue(row["writerEvidenceComplete"])
+                    expected_evidence = "inferred_tree" if row["processKey"]["pid"] % 4 >= 2 else "exact_entry_and_direct_writer_fd"
+                    self.assertEqual(row["roleEvidence"], expected_evidence)
+
+            scandir.reset_mock()
+            read_cmdline.reset_mock()
+            (self.proc / "100" / "cmdline").write_bytes(b"python3\0unrelated.py\0")
+            refreshed = probe._dispatch(dict(self.request, tasks=tasks[:1]))["tasks"]["run0"]
+            self.assertTrue(refreshed["scanComplete"], refreshed)
+            self.assertEqual(refreshed["processes"], [])
+            self.assertEqual(scandir.call_args_list.count(mock.call(str(self.proc))), 1)
+            self.assertCountEqual(read_cmdline.call_args_list, [
+                mock.call(str(self.proc / str(pid) / "cmdline"))
+                for pid in (*range(100, 116), *range(200, 256)) if pid not in foreign_pids
+            ])
+
+    def test_no_enumeration_without_tasks_or_host_identity(self):
+        with mock.patch.object(probe.os, "scandir") as scandir:
+            empty = probe._dispatch(dict(self.request, tasks=[]))
+            self.assertTrue(empty["host"]["scanComplete"])
+            self.assertEqual(empty["tasks"], {})
+            (self.proc / "sys/kernel/random/boot_id").unlink()
+            failed = probe._dispatch(dict(self.request, tasks=[{"taskId": "run"}]))
+            self.assertEqual(failed["host"]["errorCode"], "HOST_IDENTITY_UNAVAILABLE")
+            self.assertEqual(failed["tasks"], {})
+        scandir.assert_not_called()
+
+    def test_snapshot_oserror_is_reported_once_to_each_task(self):
+        tasks = [{"taskId": "a"}, {"taskId": "b"}]
+
+        def failing_iteration():
+            raise OSError("cannot read process directory")
+            yield
+
+        for kwargs in ({"side_effect": OSError}, {"return_value": failing_iteration()}):
+            with self.subTest(kwargs=kwargs), mock.patch.object(probe.os, "scandir", **kwargs) as scandir:
+                payload = probe._dispatch(dict(self.request, tasks=tasks))
+                self.assertTrue(payload["host"]["scanComplete"])
+                for task in tasks:
+                    result = payload["tasks"][task["taskId"]]
+                    self.assertFalse(result["scanComplete"])
+                    self.assertEqual(result["errorCode"], "PROC_UNAVAILABLE")
+                    self.assertEqual(result["processes"], [])
+                scandir.assert_called_once_with(str(self.proc))
+
+    def test_shared_snapshot_cap_and_budget_propagate_incomplete(self):
+        for pid in (10, 11, 12):
+            (self.proc / str(pid)).mkdir()
+            (self.proc / str(pid) / "cmdline").touch()
+        tasks = [{"taskId": task_id, "allowCrossUidScan": True} for task_id in ("a", "b")]
+        request = dict(self.request, tasks=tasks)
+        real_read = probe._read_script_argv_prefix
+        max_processes = probe.MAX_PROCESSES
+        now = 0.0
+
+        def read_cmdline_then_expire_snapshot(path):
+            nonlocal now
+            now += probe.SCAN_BUDGET_SECONDS + 1
+            return real_read(path)
+
+        for limit, read in (("cap", real_read), ("budget", read_cmdline_then_expire_snapshot)):
+            with self.subTest(limit=limit), \
+                 mock.patch.object(probe, "MAX_PROCESSES", 1 if limit == "cap" else max_processes), \
+                 mock.patch.object(probe.time, "monotonic", side_effect=lambda: now), \
+                 mock.patch.object(probe, "_read_script_argv_prefix", side_effect=read) as read_cmdline:
+                payload = probe._dispatch(request)
+                self.assertTrue(payload["host"]["scanComplete"])
+                for result in payload["tasks"].values():
+                    self.assertFalse(result["scanComplete"])
+                    self.assertEqual(result["errorCode"], "PROC_SCAN_INCOMPLETE")
+                self.assertEqual(read_cmdline.call_count, 1)
+
+    def test_tasks_apply_their_own_cap_and_budget_to_a_complete_snapshot(self):
+        entries = (_proc_entry_with_uid(str(pid), uid) for pid, uid in ((10, 2000), (11, 1000), (12, 1000)))
+        for pid in (10, 11):
+            (self.proc / str(pid)).mkdir()
+            (self.proc / str(pid) / "cmdline").touch()
+        # PID 12 disappears before its cmdline can be read and still consumes an eligible slot.
+        with mock.patch.object(probe.os, "scandir", return_value=entries):
+            snapshot = probe._collect_proc_cmdline_snapshot(str(self.proc), include_cross_uid=True)
+        self.assertTrue(snapshot["scanComplete"])
+
+        with mock.patch.object(probe.os, "scandir") as scandir:
+            local = probe.scan_registered_processes(str(self.proc), "boot-phase2", {},
+                                                    max_processes=2, proc_snapshot=snapshot)
+            cross = probe.scan_registered_processes(str(self.proc), "boot-phase2", {"allowCrossUidScan": True},
+                                                    max_processes=2, proc_snapshot=snapshot)
+            clock = iter((0.0,))
+            with mock.patch.object(probe.time, "monotonic", side_effect=lambda: next(clock, 1.0)):
+                expired = probe.scan_registered_processes(str(self.proc), "boot-phase2", {},
+                                                          time_budget=0.5, proc_snapshot=snapshot)
+        scandir.assert_not_called()
+        self.assertTrue(local["scanComplete"], local)
+        for result in (cross, expired):
+            self.assertFalse(result["scanComplete"])
+            self.assertEqual(result["errorCode"], "PROC_SCAN_INCOMPLETE")
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX filesystem semantics")
+    def test_shared_snapshot_still_rejects_pid_changed_during_exact_inspection(self):
+        entry = self.root / "train.py"
+        entry.touch()
+        _write_fake_proc(self.proc, 42, ppid=1, pgid=42, uid=1000, cwd=self.root,
+                         argv=["python3", str(entry)], fds={}, start_ticks="12345")
+        task = {"taskId": "run", "hostAllowedRoots": [str(self.root)], "allowedDirectories": [str(self.root)],
+                "entryPaths": [str(entry)], "allowCrossUidScan": True}
+        with mock.patch.object(probe, "_proc_identity", return_value={"bootId": "boot-phase2", "pid": 42, "startTicks": "12346"}) as reread:
+            result = probe._dispatch(dict(self.request, tasks=[task]))["tasks"]["run"]
+        reread.assert_called_once_with(str(self.proc), 42, "boot-phase2")
+        self.assertFalse(result["scanComplete"])
+        self.assertEqual(result["errorCode"], "PROC_SCAN_INCOMPLETE")
+        self.assertEqual(result["processes"], [])
 
 
 class Phase2ProbeTests(unittest.TestCase):

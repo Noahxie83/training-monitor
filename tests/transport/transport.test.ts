@@ -594,6 +594,30 @@ describe('bounded child execution and WSL behavior', () => {
     child.finish(1);
   });
 
+  test('distinguishes process discovery failures, malformed replies, and successful empty scans', async () => {
+    const registry = makeRegistry();
+    const host = registry.hosts[0]!;
+    let payload: Record<string, unknown> = { processes: [], errorCode: 'PROC_UNAVAILABLE' };
+    const spawn = () => {
+      const child = new FakeChild();
+      attachServeHandler(child, () => payload);
+      return child;
+    };
+    const transport = createTransport({ hostId: host.hostId, host, registry }, { probeSource: 'print(1)', spawn: spawn as never });
+    const signal = new AbortController().signal;
+    try {
+      await expect(transport.discoverProcesses!(signal)).rejects.toMatchObject({
+        code: 'PROC_UNAVAILABLE', message: 'PROC_UNAVAILABLE', errorScope: 'host', phase: 'process_scan',
+      });
+      payload = { errorCode: null };
+      await expect(transport.discoverProcesses!(signal)).rejects.toMatchObject({ code: 'PROTOCOL_INVALID' });
+      payload = { processes: [], errorCode: null };
+      await expect(transport.discoverProcesses!(signal)).resolves.toEqual([]);
+    } finally {
+      await transport.close?.();
+    }
+  });
+
   test('mints a current registry reference and reuses persistent session across reads and scans', async () => {
     const registry: Registry = {
       version: 2, revision: 4,

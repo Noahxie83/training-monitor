@@ -46,7 +46,14 @@ import type { BindingState, TrainerOutputObservation } from '../domain/bindings'
 import { projectStatusRecord } from '../domain/status-record';
 import { evaluateCheckpoint, type CheckpointRecord } from '../domain/checkpoints';
 import { projectRegistrySnapshot } from '../shared/registry-snapshot';
-import { PAGE_EVENT_LIMIT, PAGE_TEXT_BUDGET_BYTES } from '../shared/budgets';
+import {
+  EVENT_PREVIEW_BYTES,
+  PAGE_EVENT_LIMIT,
+  PAGE_TEXT_BUDGET_BYTES,
+  SUBSCRIPTION_TEXT_BUDGET_BYTES,
+  UI_EVENT_LIMIT,
+  UI_TEXT_BUDGET_BYTES,
+} from '../shared/budgets';
 import { createInitialBindingState, ingestCompleteRecord, interruptBindingObservation, isTimestampValid, updateBindings } from '../domain/bindings';
 import { parseRegisteredRecord } from '../parsers/registered';
 import { projectTask } from '../domain/lifecycle';
@@ -62,6 +69,11 @@ import { AlertEngine, sendTestWebhook } from './alerts';
 type Scope = { hostId?: string; taskId?: string };
 type MaybePromise<T> = T | Promise<T>;
 type CommittedLogBatch = { ingestedAt: string; events: LogEvent[] };
+type LogSamplingCache = {
+  cursors: Map<string, CursorState>;
+  tails: Map<string, LogEvent[]>;
+  trainingOutputs: WeakMap<LogEvent, boolean>;
+};
 type HostRetryState = { consecutiveFailures: number; backoffMs: number | null; nextRetryAtMs: number | null };
 type BoundedSignatureCache = { generation: string | null; entries: Map<string, string> };
 
@@ -229,16 +241,48 @@ function extractMetricSampleRows(snapshot: TaskSnapshot, observedAt: string): Me
 
 function eventSignature(event: LogEvent): string { return JSON.stringify(event); }
 
-function boundedLogBatch(events: LogEvent[]): LogEvent[] {
-  const selected: LogEvent[] = [];
-  let bytes = 0;
-  for (const event of events.slice(-PAGE_EVENT_LIMIT)) {
+function* splitBoundedLogBatches(events: LogEvent[]): Generator<LogEvent[]> {
+  let start = events.length;
+  let windowBytes = 0;
+  while (start > 0 && events.length - start < UI_EVENT_LIMIT) {
+    const next = Buffer.byteLength(events[start - 1]!.text ?? '', 'utf8');
+    if (windowBytes + next > UI_TEXT_BUDGET_BYTES) break;
+    windowBytes += next;
+    start--;
+  }
+
+  let batch: LogEvent[] = [];
+  let batchBytes = 0;
+  for (let index = start; index < events.length; index++) {
+    const event = events[index]!;
     const next = Buffer.byteLength(event.text ?? '', 'utf8');
-    if (selected.length > 0 && bytes + next > PAGE_TEXT_BUDGET_BYTES) break;
-    selected.push(event);
+    // Decoder previews fit these limits. An oversized event cannot be published as-is.
+    if (next > Math.min(EVENT_PREVIEW_BYTES, SUBSCRIPTION_TEXT_BUDGET_BYTES) ||
+        Buffer.byteLength(event.rawAnsi ?? '', 'utf8') > EVENT_PREVIEW_BYTES) continue;
+    if (batch.length === PAGE_EVENT_LIMIT || batchBytes + next > SUBSCRIPTION_TEXT_BUDGET_BYTES) {
+      yield batch;
+      batch = [];
+      batchBytes = 0;
+    }
+    batch.push(event);
+    batchBytes += next;
+  }
+  if (batch.length > 0) yield batch;
+}
+
+function mergeLogTail(tail: LogEvent[], committed: LogEvent[]): LogEvent[] {
+  const newest: LogEvent[] = [];
+  const seen = new Set<string>();
+  let bytes = 0;
+  for (const event of committed.slice().reverse().concat(tail)) {
+    if (seen.has(event.eventId)) continue;
+    const next = Buffer.byteLength(event.text ?? '', 'utf8');
+    if (newest.length === PAGE_SIZE || bytes + next > PAGE_TEXT_BUDGET_BYTES) break;
+    newest.push(event);
+    seen.add(event.eventId);
     bytes += next;
   }
-  return selected;
+  return newest;
 }
 
 function iso(ms: number): string {
@@ -961,7 +1005,7 @@ class ProductionMonitor implements ProductionMonitorApi {
       const latestHost = latestRegistry.hosts.find((item) => item.hostId === hostId);
       if (!latestHost || !latestHost.enabled) return;
       const tasks = latestRegistry.tasks.filter((task) => task.enabled && task.hostId === hostId);
-      await this.refreshHost(latestHost, tasks, latestRegistry);
+      await this.refreshHost(latestHost, tasks, latestRegistry, false);
       await this.publishSnapshot(latestRegistry);
     });
   }
@@ -988,7 +1032,7 @@ class ProductionMonitor implements ProductionMonitorApi {
     registry: Registry,
     hostIds: string[],
     scope: Scope,
-    publishAtEnd: boolean,
+    manual: boolean,
   ): Promise<void> {
     const selected = registry.hosts.filter((host) => hostIds.includes(host.hostId));
     // All hosts execute independently in parallel!
@@ -999,11 +1043,11 @@ class ProductionMonitor implements ProductionMonitorApi {
       );
       await this.enqueueHostWork(host.hostId, async () => {
         if (this.abort.signal.aborted || this.stopped) return;
-        await this.refreshHost(host, tasks, registry);
+        await this.refreshHost(host, tasks, registry, manual);
         await this.publishSnapshot(registry);
       });
     }));
-    if (publishAtEnd && !this.stopped) {
+    if (manual && !this.stopped) {
       await this.publishSnapshot(registry);
     }
   }
@@ -1130,7 +1174,7 @@ class ProductionMonitor implements ProductionMonitorApi {
     }
   }
 
-  private async refreshHost(host: HostRegistration, tasks: TaskRegistration[], registry: Registry): Promise<void> {
+  private async refreshHost(host: HostRegistration, tasks: TaskRegistration[], registry: Registry, manual: boolean): Promise<void> {
     let transport: Transport | null = null;
     let hostObservation: HostObservation;
     let batchTaskObservations: Map<string, TaskObservation> | null = null;
@@ -1186,7 +1230,7 @@ class ProductionMonitor implements ProductionMonitorApi {
         });
         const snapshot = this.storeSnapshotFor(withTaskGpu(projected, prior, task, taskObservation, iso(this.options.clock())), task);
         await this.save(task, host.target.kind, disconnected, taskObservation, snapshot, {}, {});
-        await this.autoStart.evaluate(host, task, disconnected, transport, this.abort.signal);
+        await this.autoStart.evaluate(host, task, disconnected, transport, this.abort.signal, { force: manual });
       }
       return;
     }
@@ -1229,7 +1273,7 @@ class ProductionMonitor implements ProductionMonitorApi {
         ?? await transport.probeTask(task, this.abort.signal);
       this.lastTaskObservation.set(task.taskId, taskObservation);
       await this.collectTask(transport, task, host.target.kind, hostObservation, taskObservation);
-      await this.autoStart.evaluate(host, task, hostObservation, transport, this.abort.signal);
+      await this.autoStart.evaluate(host, task, hostObservation, transport, this.abort.signal, { force: manual });
     }
     const nowMs = this.options.clock();
     this.lastHostAttemptAtMs.set(host.hostId, nowMs);
@@ -1296,6 +1340,7 @@ class ProductionMonitor implements ProductionMonitorApi {
     const sourceGenerations: Record<string, string> = {};
 
     const logSources = task.sources.filter((source) => source.kind === 'log');
+    const logCache: LogSamplingCache = { cursors: new Map(), tails: new Map(), trainingOutputs: new WeakMap() };
     const newlyCommittedEvents: LogEvent[] = [];
     for (const source of logSources) {
       let cursor = await this.options.store.getCursor(source.sourceId);
@@ -1314,10 +1359,22 @@ class ProductionMonitor implements ProductionMonitorApi {
         sourceStates[source.sourceId] = { observedAt, freshness: taskObservation.freshness, state: 'unobserved', errorCode: null };
         continue;
       }
+      logCache.cursors.set(source.sourceId, cursor);
+    }
 
-      bindingState = await this.applyBindings(task, taskObservation, bindingState, observedAt);
-      const result = await this.refreshSource(transport, task, source.sourceId, taskObservation, cursor);
-      cursor = result.cursor;
+    for (const sourceId of logCache.cursors.keys()) logCache.tails.set(sourceId, await this.readLogTail(task.taskId, sourceId));
+    if (logCache.cursors.size > 0) {
+      bindingState = this.applyBindings(task, taskObservation, bindingState, observedAt, logCache);
+    }
+
+    for (const source of logSources) {
+      const initialCursor = logCache.cursors.get(source.sourceId);
+      if (!initialCursor) continue;
+      const result = await this.refreshSource(transport, task, source.sourceId, taskObservation, initialCursor);
+      const { cursor } = result;
+      logCache.cursors.set(source.sourceId, cursor);
+      const rotated = cursor.generation !== initialCursor.generation;
+      if (rotated) logCache.tails.set(source.sourceId, await this.readLogTail(task.taskId, source.sourceId));
       const sourceEvents = result.batches.flatMap((batch) => batch.events);
       if (sourceEvents.length > 0) newlyCommittedEvents.push(...sourceEvents);
       await this.publishCommittedLogs(source.sourceId, cursor.generation, sourceEvents);
@@ -1329,7 +1386,11 @@ class ProductionMonitor implements ProductionMonitorApi {
         errorCode: result.error,
       };
       for (const batch of result.batches) {
-        bindingState = await this.applyBindings(task, taskObservation, bindingState, batch.ingestedAt, batch.events);
+        if (!rotated) {
+          const tail = logCache.tails.get(source.sourceId) ?? [];
+          logCache.tails.set(source.sourceId, mergeLogTail(tail, batch.events));
+        }
+        bindingState = this.applyBindings(task, taskObservation, bindingState, batch.ingestedAt, logCache, batch.events);
         for (const event of batch.events) {
           bindingState = ingestCompleteRecord(event, bindingState).state;
         }
@@ -1370,7 +1431,7 @@ class ProductionMonitor implements ProductionMonitorApi {
 
     this.bindings.set(task.taskId, bindingState);
     const prior = this.previousTasks.get(task.taskId) ?? null;
-    const { outputSamples, tailLogLines } = await this.sampleLogOutputs(task, taskObservation, newlyCommittedEvents, bindingState.completeRecords);
+    const { outputSamples, tailLogLines } = this.sampleLogOutputs(task, taskObservation, logCache, newlyCommittedEvents, bindingState.completeRecords);
     observedAt = iso(this.options.clock());
 
     // Evaluate directory/file-level checkpoint scan when present
@@ -1430,16 +1491,17 @@ class ProductionMonitor implements ProductionMonitorApi {
     this.alertEngine.inspectTaskSnapshot(prior, snapshot, tailLogLines.length > 0 ? tailLogLines : undefined);
   }
 
-  private async applyBindings(
+  private applyBindings(
     task: TaskRegistration,
     taskObservation: TaskObservation,
     state: BindingState,
     observedAt: string,
+    logCache: LogSamplingCache,
     committedEvents: LogEvent[] = [],
-  ): Promise<BindingState> {
+  ): BindingState {
     const sourceInfo: Record<string, { generation: string; eofBytes: string; fileIdentity: { dev: string; inode: string } | null; committedOffset: string }> = {};
     for (const source of taskObservation.sources) {
-      const cursor = await this.options.store.getCursor(source.sourceId);
+      const cursor = logCache.cursors.get(source.sourceId);
       if (!cursor) continue;
       sourceInfo[source.sourceId] = {
         generation: cursor.generation,
@@ -1450,7 +1512,7 @@ class ProductionMonitor implements ProductionMonitorApi {
     }
     const observerEpoch = this.hostEpochs.get(task.hostId);
     if (!observerEpoch) return state;
-    const { outputSamples } = await this.sampleLogOutputs(task, taskObservation, committedEvents, state.completeRecords);
+    const { outputSamples } = this.sampleLogOutputs(task, taskObservation, logCache, committedEvents, state.completeRecords);
     return updateBindings(state, {
       task,
       taskId: task.taskId,
@@ -1470,7 +1532,7 @@ class ProductionMonitor implements ProductionMonitorApi {
     taskObservation: TaskObservation,
     initialCursor: CursorState,
   ): Promise<{ cursor: CursorState; error: string | null; batches: CommittedLogBatch[] }> {
-    let cursor = (await this.options.store.getCursor(sourceId)) ?? initialCursor;
+    let cursor = initialCursor;
     const batches: CommittedLogBatch[] = [];
     const observed = taskObservation.sources.find((source) => source.sourceId === sourceId);
     let attempts = 0;
@@ -1619,44 +1681,56 @@ class ProductionMonitor implements ProductionMonitorApi {
       this.recordBoundedSignature(cache, event.eventId, signature);
       changed.push(event);
     }
-    const batch = boundedLogBatch(changed);
-    if (batch.length === 0 || !hasListeners) return;
-    const update: MonitorUpdate = { kind: 'logs', sourceId, events: structuredClone(batch) };
-    for (const listener of [...this.listeners]) listener(structuredClone(update));
+    if (!hasListeners) return;
+    for (const batch of splitBoundedLogBatches(changed)) {
+      const update: MonitorUpdate = { kind: 'logs', sourceId, events: structuredClone(batch) };
+      for (const listener of [...this.listeners]) listener(structuredClone(update));
+    }
   }
 
-  private async sampleLogOutputs(
+  private async readLogTail(taskId: string, sourceId: string): Promise<LogEvent[]> {
+    const page = await this.options.store.getLogs({
+      requestId: `collector-sample-${taskId}-${sourceId}-${randomUUID()}`,
+      sourceId,
+      before: null,
+      limit: PAGE_SIZE,
+    });
+    return page.events;
+  }
+
+  private sampleLogOutputs(
     task: TaskRegistration,
     taskObservation: TaskObservation,
+    logCache: LogSamplingCache,
     committedEvents: LogEvent[] = [],
     retainedRecords: LogEvent[] = [],
-  ): Promise<{ outputSamples: Record<string, TrainerOutputObservation>; tailLogLines: string[] }> {
+  ): { outputSamples: Record<string, TrainerOutputObservation>; tailLogLines: string[] } {
     const logSources = task.sources.filter((item) => item.kind === 'log');
     const outputSamples: Record<string, TrainerOutputObservation> = {};
     const tailLogLines: string[] = [];
 
     for (const source of logSources) {
       const observed = taskObservation.sources.find((item) => item.sourceId === source.sourceId);
-      const cursor = await this.options.store.getCursor(source.sourceId);
+      const cursor = logCache.cursors.get(source.sourceId);
       if (!cursor) continue;
-      const page = await this.options.store.getLogs({
-        requestId: `collector-sample-${task.taskId}-${source.sourceId}-${randomUUID()}`,
-        sourceId: source.sourceId,
-        before: null,
-        limit: PAGE_SIZE,
-      });
-      for (const item of page.events.slice(0, 30).reverse()) {
+      const tail = logCache.tails.get(source.sourceId) ?? [];
+      for (const item of tail.slice(0, 30).reverse()) {
         if (item.text) tailLogLines.push(item.text);
       }
       if (!observed?.fileIdentity || !observed.observedAt) continue;
       const batchSamples = committedEvents.filter((item) => item.sourceId === source.sourceId).reverse();
       const history = retainedRecords.filter((item) => item.sourceId === source.sourceId).reverse();
-      const event = [...batchSamples, ...page.events, ...history].find((item) =>
-        item.generation === cursor.generation &&
-        item.recordComplete === true && item.text && !item.displayTruncated && !item.prefixIncomplete && !item.reason &&
-        item.startOffset !== null && item.endOffset !== null &&
-        isTimestampValid(item.ingestedAt, this.options.clock()) &&
-        parseRegisteredRecord(task, item.text, source.sourceId).isTrainingOutput);
+      const event = [...batchSamples, ...tail, ...history].find((item) => {
+        if (!(item.generation === cursor.generation &&
+          item.recordComplete === true && item.text && !item.displayTruncated && !item.prefixIncomplete && !item.reason &&
+          item.startOffset !== null && item.endOffset !== null &&
+          isTimestampValid(item.ingestedAt, this.options.clock()))) return false;
+        const cached = logCache.trainingOutputs.get(item);
+        if (cached !== undefined) return cached;
+        const matches = parseRegisteredRecord(task, item.text, source.sourceId).isTrainingOutput;
+        logCache.trainingOutputs.set(item, matches);
+        return matches;
+      });
       if (!event) continue;
       const rawByteLength = Buffer.byteLength(event.rawAnsi ?? event.text!, 'utf8');
       const terminatorBytes = Number(BigInt(event.endOffset!) - BigInt(event.frameStartOffset ?? event.startOffset!)) - rawByteLength;

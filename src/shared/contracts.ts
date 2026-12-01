@@ -516,11 +516,22 @@ export interface MetricSeriesPoint {
   observedAt: string;
   step: number | null;
   value: number;
+  runId?: string | null;
+}
+
+export interface MetricRunSummary {
+  runId: string | null;
+  firstObservedAt: string;
+  lastObservedAt: string;
+  sampleCount: number;
+  lastStep: number | null;
 }
 
 export interface MetricSeriesResponse {
   taskId: string;
   series: Record<string, MetricSeriesPoint[]>;
+  selectedRunId?: string | null;
+  runs?: MetricRunSummary[];
 }
 
 export interface GpuSeriesPoint {

@@ -50,6 +50,7 @@ export interface LogSearchPage { events: LogEvent[]; continuation: string | null
 
 export interface MetricSeriesQuery {
   taskId: string;
+  runId?: string | null;
   metrics?: string[];
   rangeMs?: number;
   maxPoints?: number;
@@ -81,6 +82,7 @@ export interface ExportLogsResult {
   cancelled?: boolean;
   exportedCount: number;
   path: string | null;
+  truncated?: boolean;
 }
 
 export interface ControlTaskRequest {

@@ -4,9 +4,11 @@ import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CollectorScheduler } from '../../src/collector/scheduler';
 import { createInitialBindingState } from '../../src/domain/bindings';
-import type { MonitorSnapshot } from '../../src/shared/api';
+import * as lifecycle from '../../src/domain/lifecycle';
+import type { MonitorSnapshot, MonitorUpdate } from '../../src/shared/api';
 import type { LogEvent, Registry, ResourceMetric, TaskRegistration } from '../../src/shared/contracts';
 import { projectRegistrySnapshot } from '../../src/shared/registry-snapshot';
+import { validateMonitorUpdate } from '../../src/shared/validate';
 import type { ReadReply, SourceObservation } from '../../src/logs/types';
 import type { ProductionMonitorApi } from '../../src/collector/service';
 import type { StoreClient } from '../../src/store/protocol';
@@ -536,6 +538,103 @@ describe('production monitor API core path', () => {
     expect((await api.getLogs({ requestId: 'page-once', sourceId: 'source-a', before: null, limit: 20 })).events.filter((event) => event.text === '100/1000 [00:10<01:30, 10.0it/s]')).toHaveLength(1);
     await api.stop();
     await reopened.close();
+  });
+
+  it.each([
+    { name: 'splits a 600-line burst without dropping the first 100 lines', count: 600, skip: 0, batchSizes: [500, 100] },
+    { name: 'bounds a burst to the newest 10,000 lines', count: 10_005, skip: 5, batchSizes: Array<number>(20).fill(500) },
+    { name: 'splits multibyte text across the subscription byte budget', count: 20, skip: 0, batchSizes: null },
+  ])('$name', async ({ count, skip, batchSizes }) => {
+    const { createProductionApi } = await import('../../src/collector/service');
+    const { client } = await store();
+    const transport = new SimulatedTransport();
+    transport.synthesizeAnchors = false;
+    transport.bytes = Buffer.from('seed\n');
+    const api = trackApi(createProductionApi({
+      store: client, registryProvider: async () => registry(), transportProvider: () => transport, clock: () => Date.parse(NOW),
+    }));
+    await api.requestRefresh({});
+
+    const updates: Extract<MonitorUpdate, { kind: 'logs' }>[] = [];
+    const unsubscribe = api.subscribe((update) => { if (update.kind === 'logs') updates.push(update); });
+    const padding = batchSizes === null ? '界'.repeat(20_000) : '';
+    const lines = Array.from({ length: count }, (_, index) => `burst-${index} ${padding}`);
+    transport.bytes = Buffer.concat([transport.bytes, Buffer.from(`${lines.join('\n')}\n`)]);
+    try {
+      await api.requestRefresh({});
+      if (batchSizes) expect(updates.map(({ events }) => events.length)).toEqual(batchSizes);
+      else expect(updates.length).toBeGreaterThan(1);
+      for (const update of updates) expect(validateMonitorUpdate(update).kind).toBe('logs');
+      const received = updates.flatMap(({ events }) => events.filter((event) => event.recordComplete).map((event) => event.text));
+      expect(received).toEqual(lines.slice(skip));
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('samples each of four log tails once per round and projects newly committed records from the cache', async () => {
+    const { createProductionApi } = await import('../../src/collector/service');
+    const { client } = await store();
+    const current = registry();
+    const task = current.tasks[0]!;
+    task.sources.push(...['b', 'c', 'd'].map((name) => ({
+      sourceId: `source-${name}`, path: `/allowed/task-a/${name}.log`, kind: 'log' as const,
+    })));
+    const initial = '100/1000 [00:10<01:30, 10.0it/s]';
+    const added = '155/1000 [00:11<01:29, 10.0it/s]';
+    const otherTails = ['worker-b', 'worker-c', 'worker-d'];
+    const sources = new Map(task.sources.map(({ sourceId }, index) => {
+      const transport = new SimulatedTransport();
+      transport.identity = { dev: '1', inode: String(index + 2) };
+      transport.synthesizeAnchors = false;
+      transport.bytes = Buffer.from(`${index === 0 ? initial : otherTails[index - 1]}\n`);
+      return [sourceId, transport];
+    }));
+    const main = sources.get('source-a')!;
+    const transport: Transport = {
+      probeHost: (signal) => main.probeHost(signal),
+      probeTask: async (registered, signal) => {
+        const primary = await main.probeTask(registered, signal);
+        const observed = await Promise.all([...sources].map(async ([sourceId, source]) => ({
+          ...(await source.probeTask(registered, signal)).sources[0]!, sourceId,
+        })));
+        return { ...primary, sources: observed };
+      },
+      readLog: async (request, signal) => ({
+        ...await sources.get(request.sourceId)!.readLog(request, signal), sourceId: request.sourceId,
+      }),
+      scanArchiveCandidates: () => main.scanArchiveCandidates(),
+      createRegistrationReference: (taskId) => main.createRegistrationReference(taskId),
+    };
+    const api = trackApi(createProductionApi({
+      store: client, registryProvider: async () => current, transportProvider: () => transport, clock: () => Date.parse(NOW),
+    }));
+    await api.requestRefresh({}); // Seed store pages and the committed-log publisher.
+
+    const getLogs = vi.spyOn(client, 'getLogs');
+    const projectTask = vi.spyOn(lifecycle, 'projectTask');
+    try {
+      const expectedSources = task.sources.map(({ sourceId }) => sourceId).sort();
+      await api.requestRefresh({});
+      expect(getLogs.mock.calls.map(([query]) => query.sourceId).sort()).toEqual(expectedSources);
+      getLogs.mockClear();
+      projectTask.mockClear();
+
+      main.bytes = Buffer.concat([main.bytes, Buffer.from(`${added}\ntrailing message\n`)]);
+      await api.requestRefresh({});
+      expect(getLogs.mock.calls.map(([query]) => query.sourceId).sort()).toEqual(expectedSources);
+      const projection = projectTask.mock.lastCall?.[1];
+      expect(projection?.bindingState?.bindings).toContainEqual(expect.objectContaining({ sourceId: 'source-a' }));
+      expect(projection?.bindingState?.completeRecords).toContainEqual(expect.objectContaining({
+        sourceId: 'source-a', text: added, bindingId: expect.any(String),
+      }));
+      expect(projection?.outputSamples).toMatchObject({ 'source-a': { text: added } });
+      expect(projection?.tailLogLines).toEqual([initial, added, 'trailing message', ...otherTails]);
+      expect((await client.getSnapshot()).tasks[0]?.progress.session.completedCount).toBe(155);
+    } finally {
+      getLogs.mockRestore();
+      projectTask.mockRestore();
+    }
   });
 
   it('continues from the persisted cursor after restart and reads bytes appended while stopped', async () => {

@@ -10,11 +10,13 @@ import { AutoStartPanel } from '../../src/renderer/components/AutoStartPanel';
 import { EvidenceDrawer } from '../../src/renderer/components/EvidenceDrawer';
 import { GpuMonitor } from '../../src/renderer/components/GpuMonitor';
 import { LogConsole } from '../../src/renderer/components/LogConsole';
+import { ProcessDiscoveryModal } from '../../src/renderer/components/ProcessDiscoveryModal';
 import { SettingsModal } from '../../src/renderer/components/SettingsModal';
 import { Sparkline } from '../../src/renderer/components/Sparkline';
 import { TaskCockpit } from '../../src/renderer/components/TaskCockpit';
 import { TaskEditor } from '../../src/renderer/components/TaskEditor';
 import { TaskFleetTree } from '../../src/renderer/components/TaskFleetTree';
+import { TrainingChart, computeEma, splitRunSegments } from '../../src/renderer/components/TrainingChart';
 import { parseAndValidateTaskForm } from '../../src/renderer/components/task-form';
 import { I18nProvider } from '../../src/renderer/i18n';
 import { enUS } from '../../src/renderer/i18n/en-US';
@@ -779,5 +781,193 @@ describe('Phase 5b Polish & Wiring Verification', () => {
     expect(areaD).toContain('L133.3,25.0 L66.7,25.0 Z');
     expect(areaD).not.toContain('L200,');
     expect(areaD).not.toContain('L0,');
+  });
+
+  it('Batch 1: preserves non-form customPatterns on task edit, flags truncated exports, and surfaces PROC_UNAVAILABLE in ProcessDiscoveryModal', async () => {
+    // 1. Editing only task label preserves reward regex and jsonFields while allowing progress/loss updates
+    const existingWithPatterns = structuredClone(testRegistry.tasks);
+    const targetTask = existingWithPatterns[0]!;
+    targetTask.customPatterns = {
+      progressRegex: 'step=(?<current>\\d+)/(?<total>\\d+)',
+      metricRegexes: { loss: 'loss=([0-9.]+)', reward: 'reward=([0-9.+-]+)' },
+      jsonFields: { loss: 'metrics.loss', reward: 'metrics.reward' },
+    };
+    const baseEditFields = {
+      taskId: targetTask.taskId,
+      hostId: targetTask.hostId,
+      label: 'Renamed Task Only',
+      algorithm: targetTask.algorithm,
+      logFormat: 'generic' as const,
+      progressRegex: targetTask.customPatterns.progressRegex,
+      lossRegex: targetTask.customPatterns.metricRegexes!.loss,
+      allowedDirsStr: targetTask.allowedDirectories.join('; '),
+      entryPathsStr: targetTask.entryPaths.join('; '),
+      ckptDirsStr: targetTask.checkpointDirectories.join('; '),
+      logPath: targetTask.sources.find((s) => s.kind === 'log')!.path,
+      statusPath: targetTask.sources.find((s) => s.kind === 'status_json')?.path ?? '',
+      lockPath: targetTask.sources.find((s) => s.kind === 'queue_lock')?.path ?? '',
+    };
+
+    const renamed = parseAndValidateTaskForm(baseEditFields, testRegistry.hosts, existingWithPatterns, targetTask.taskId, 'en-US');
+    expect(renamed.error).toBeNull();
+    expect(renamed.task?.customPatterns).toEqual({
+      progressRegex: 'step=(?<current>\\d+)/(?<total>\\d+)',
+      metricRegexes: { loss: 'loss=([0-9.]+)', reward: 'reward=([0-9.+-]+)' },
+      jsonFields: { loss: 'metrics.loss', reward: 'metrics.reward' },
+    });
+
+    const clearedLossOnly = parseAndValidateTaskForm(
+      { ...baseEditFields, progressRegex: '', lossRegex: '' },
+      testRegistry.hosts,
+      existingWithPatterns,
+      targetTask.taskId,
+      'en-US',
+    );
+    expect(clearedLossOnly.error).toBeNull();
+    expect(clearedLossOnly.task?.customPatterns).toEqual({
+      metricRegexes: { reward: 'reward=([0-9.+-]+)' },
+      jsonFields: { loss: 'metrics.loss', reward: 'metrics.reward' },
+    });
+
+    // 2. LogConsole displays explicit limit-reached notice when exportLogs returns truncated: true
+    const exportLogs = vi.fn().mockResolvedValue({
+      exportedCount: 50_000,
+      path: '/tmp/exports/capped.log',
+      truncated: true,
+    });
+    const api = createControlledMockApi();
+    api.exportLogs = exportLogs;
+    window.monitor = api;
+    window.desktop = createMockDesktop();
+
+    const sampleEvent: LogEvent = {
+      version: 1,
+      eventId: 'e-cap',
+      taskId: 'flow-cifar10',
+      sourceId: 'flow-log',
+      generation: 'g1',
+      kind: 'line',
+      startOffset: '0',
+      endOffset: '12',
+      ingestedAt: '2026-10-18T20:30:00Z',
+      text: 'step 1 ok',
+      reason: null,
+      displayTruncated: false,
+      recordComplete: true,
+      prefixIncomplete: false,
+      runId: null,
+      bindingId: null,
+    };
+    render(<LogConsoleHarness events={[sampleEvent]} />);
+    await screen.findByText('step 1 ok');
+    fireEvent.click(screen.getByRole('button', { name: 'Export logs' }));
+    const truncatedNotice = await screen.findByText(/limit reached/i);
+    expect(truncatedNotice.textContent).toContain('50000');
+    expect(truncatedNotice.textContent).toContain('capped.log');
+    cleanup();
+
+    // 3. ProcessDiscoveryModal shows platform unavailable message instead of empty list on PROC_UNAVAILABLE
+    const discoverProcesses = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("Error invoking remote method 'monitor:discover-processes': Error: PROC_UNAVAILABLE"))
+      .mockResolvedValueOnce([]);
+    api.discoverProcesses = discoverProcesses;
+
+    render(
+      <I18nProvider locale="zh-CN">
+        <ProcessDiscoveryModal hostId="local-win" hostLabel="本机" onClose={vi.fn()} onImport={vi.fn()} />
+      </I18nProvider>,
+    );
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('/proc');
+    expect(screen.queryByText(/未在宿主/)).toBeNull();
+
+    // Rescan returning valid empty list clears error and shows empty state
+    fireEvent.click(screen.getByRole('button', { name: '重新扫描' }));
+    await screen.findByText(/未在宿主 本机 上发现可导入的运行中训练进程/);
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('Batch 3: TrainingChart isolates runs by default, switches historical runs, resets on task switch, and segments EMA across run boundaries', async () => {
+    // 1. Segmented EMA and path boundaries never bleed across runId restart points
+    const mixedPoints = [
+      { observedAt: '2026-10-18T19:00:00Z', step: 898, value: 0.1, runId: 'run-1' },
+      { observedAt: '2026-10-18T19:01:00Z', step: 899, value: 0.1, runId: 'run-1' },
+      { observedAt: '2026-10-18T19:02:00Z', step: 900, value: 0.1, runId: 'run-1' },
+      { observedAt: '2026-10-18T20:00:00Z', step: 1, value: 2.5, runId: 'run-2' },
+      { observedAt: '2026-10-18T20:01:00Z', step: 2, value: 2.3, runId: 'run-2' },
+      { observedAt: '2026-10-18T20:02:00Z', step: 3, value: 2.1, runId: 'run-2' },
+    ];
+    expect(splitRunSegments(mixedPoints)).toEqual([
+      { start: 0, end: 2 },
+      { start: 3, end: 5 },
+    ]);
+    const smoothed = computeEma(mixedPoints, 0.25);
+    expect(smoothed[2]!.value).toBeCloseTo(0.1, 6);
+    // First point of run-2 resets accumulator to 2.5 instead of smoothing from run-1's 0.1
+    expect(smoothed[3]!.value).toBeCloseTo(2.5, 6);
+    expect(smoothed[4]!.value).toBeCloseTo(0.25 * 2.3 + 0.75 * 2.5, 6);
+
+    // 2. Interactive run switcher defaults to latest/current run and queries historical runId on demand
+    const runs = [
+      { runId: 'run-2', firstObservedAt: '2026-10-18T20:00:00Z', lastObservedAt: '2026-10-18T20:02:00Z', sampleCount: 3, lastStep: 3 },
+      { runId: 'run-1', firstObservedAt: '2026-10-18T19:00:00Z', lastObservedAt: '2026-10-18T19:02:00Z', sampleCount: 3, lastStep: 900 },
+      { runId: null, firstObservedAt: '2026-10-18T18:00:00Z', lastObservedAt: '2026-10-18T18:01:00Z', sampleCount: 2, lastStep: null },
+    ];
+    const run2Loss = mixedPoints.slice(3);
+    const run1Loss = mixedPoints.slice(0, 3);
+    const nullLoss = [
+      { observedAt: '2026-10-18T18:00:00Z', step: null, value: 1.8, runId: null },
+      { observedAt: '2026-10-18T18:01:00Z', step: null, value: 1.6, runId: null },
+    ];
+    const getMetricSeries = vi.fn().mockImplementation(async (q: { taskId: string; runId?: string | null }) => {
+      if (q.taskId === 'other-task') {
+        return { taskId: q.taskId, series: {}, selectedRunId: null, runs: [] };
+      }
+      if (q.runId === 'run-1') {
+        return { taskId: q.taskId, series: { loss: run1Loss }, selectedRunId: 'run-1', runs };
+      }
+      if (q.runId === null) {
+        return { taskId: q.taskId, series: { loss: nullLoss }, selectedRunId: null, runs };
+      }
+      return { taskId: q.taskId, series: { loss: run2Loss }, selectedRunId: 'run-2', runs };
+    });
+    const api = createControlledMockApi();
+    api.getMetricSeries = getMetricSeries;
+    window.monitor = api;
+
+    const { rerender, container } = render(
+      <I18nProvider locale="en-US">
+        <TrainingChart taskId="flow-cifar10" currentRunId="run-2" />
+      </I18nProvider>,
+    );
+
+    const runSelect = (await screen.findByRole('combobox', { name: 'Select training run' })) as HTMLSelectElement;
+    expect(getMetricSeries).toHaveBeenCalledTimes(1);
+    expect(getMetricSeries.mock.calls[0]![0]).not.toHaveProperty('runId');
+    expect(runSelect.value).toBe('id:run-2');
+    expect(container.querySelector('.chart-x-axis')?.textContent).toContain('Step 1');
+    expect(container.querySelector('.chart-x-axis')?.textContent).toContain('Step 3');
+
+    // Switch to historical run-1
+    fireEvent.change(runSelect, { target: { value: 'id:run-1' } });
+    await waitFor(() => expect(getMetricSeries).toHaveBeenLastCalledWith(expect.objectContaining({ taskId: 'flow-cifar10', runId: 'run-1' })));
+    await waitFor(() => {
+      expect(container.querySelector('.chart-x-axis')?.textContent).toContain('Step 898');
+      expect(container.querySelector('.chart-x-axis')?.textContent).toContain('Step 900');
+    });
+
+    // Switch to unbound null run
+    fireEvent.change(runSelect, { target: { value: '__run_null__' } });
+    await waitFor(() => expect(getMetricSeries).toHaveBeenLastCalledWith(expect.objectContaining({ taskId: 'flow-cifar10', runId: null })));
+
+    // Switching taskId synchronously resets selection so previous task's runId is never queried on the new task
+    rerender(
+      <I18nProvider locale="en-US">
+        <TrainingChart taskId="other-task" currentRunId={null} />
+      </I18nProvider>,
+    );
+    await waitFor(() => expect(getMetricSeries).toHaveBeenLastCalledWith(expect.objectContaining({ taskId: 'other-task' })));
+    expect(getMetricSeries.mock.calls.at(-1)![0]).not.toHaveProperty('runId');
   });
 });

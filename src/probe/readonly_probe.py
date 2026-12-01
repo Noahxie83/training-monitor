@@ -3,6 +3,7 @@
 import base64
 import binascii
 import ctypes
+from contextlib import closing
 import datetime
 import glob
 import hashlib
@@ -1000,6 +1001,63 @@ def _page_size():
         return 4096
 
 
+def _iter_proc_cmdlines(iterator, proc_root, current_uid, include_cross_uid, cap, started, budget, status):
+    inspected = 0
+    for entry in iterator:
+        if not entry.name.isdecimal():
+            continue
+        if time.monotonic() - started > budget:
+            status.update(scanComplete=False, hitBudget=True)
+            break
+        try:
+            owner_uid = entry.stat(follow_symlinks=False).st_uid
+        except (FileNotFoundError, PermissionError):
+            # Tolerate disappearing PIDs and hidepid/EACCES on foreign processes.
+            continue
+        except OSError:
+            status["scanComplete"] = False
+            continue
+        if not include_cross_uid and current_uid is not None and owner_uid != current_uid:
+            continue
+        inspected += 1
+        if inspected > cap:
+            status.update(scanComplete=False, hitCap=True)
+            break
+        pid = int(entry.name)
+        proc_dir = os.path.join(proc_root, str(pid))
+        try:
+            argv = _read_script_argv_prefix(os.path.join(proc_dir, "cmdline")).get("argv", [])
+        except OSError:
+            argv = []
+        # Even an empty or unreadable cmdline consumed a slot in Pass 1.
+        yield pid, proc_dir, argv, owner_uid
+
+
+def _collect_proc_cmdline_snapshot(proc_root, include_cross_uid):
+    started = time.monotonic()
+    budget = min(SCAN_BUDGET_SECONDS, MAX_SCAN_BUDGET_SECONDS)
+    getuid = getattr(os, "getuid", None)
+    current_uid = getuid() if callable(getuid) else None
+    snapshot = {
+        "processes": [], "scanComplete": current_uid is not None, "errorCode": None,
+        "hitCap": False, "hitBudget": False,
+        "current_uid": current_uid, "include_cross_uid": include_cross_uid,
+    }
+    try:
+        with closing(os.scandir(proc_root)) as iterator:
+            snapshot["processes"] = list(_iter_proc_cmdlines(
+                iterator, proc_root, current_uid, include_cross_uid, MAX_PROCESSES, started, budget, snapshot,
+            ))
+    except OSError:
+        snapshot.update(processes=[], scanComplete=False, errorCode="PROC_UNAVAILABLE")
+        return snapshot
+    if time.monotonic() - started > budget:
+        snapshot.update(scanComplete=False, hitBudget=True)
+    if not snapshot["scanComplete"]:
+        snapshot["errorCode"] = "PROC_SCAN_INCOMPLETE"
+    return snapshot
+
+
 def scan_registered_processes(
     proc_root="/proc",
     boot_id=None,
@@ -1007,22 +1065,27 @@ def scan_registered_processes(
     max_processes=MAX_PROCESSES,
     time_budget=SCAN_BUDGET_SECONDS,
     max_fds=None,
+    *,
+    proc_snapshot=None,
 ):
     started = time.monotonic()
     budget = max(0.0, min(float(time_budget), MAX_SCAN_BUDGET_SECONDS))
-    if not boot_id:
+    snapshot_error = proc_snapshot["errorCode"] if proc_snapshot is not None else None
+    if not boot_id or snapshot_error == "PROC_UNAVAILABLE":
         return {"scanComplete": False, "errorCode": "PROC_UNAVAILABLE", "candidates": []}
-    try:
-        iterator = os.scandir(proc_root)
-    except OSError:
-        return {"scanComplete": False, "errorCode": "PROC_UNAVAILABLE", "candidates": []}
+    if proc_snapshot is None:
+        try:
+            iterator = os.scandir(proc_root)
+        except OSError:
+            return {"scanComplete": False, "errorCode": "PROC_UNAVAILABLE", "candidates": []}
     cap = max(0, min(int(max_processes), MAX_PROCESSES))
-    scan_complete = True
-    inspected = 0
-    getuid = getattr(os, "getuid", None)
-    current_uid = getuid() if callable(getuid) else None
-    if current_uid is None:
-        scan_complete = False
+    if proc_snapshot is None:
+        getuid = getattr(os, "getuid", None)
+        current_uid = getuid() if callable(getuid) else None
+        scan_complete = current_uid is not None
+    else:
+        current_uid = proc_snapshot["current_uid"]
+        scan_complete = proc_snapshot["scanComplete"]
     registration = task if isinstance(task, dict) else {}
     allow_cross_uid = bool(registration.get("allowCrossUidScan") is True)
     raw_sources = registration.get("sources", [])
@@ -1083,50 +1146,36 @@ def scan_registered_processes(
 
     # Pass 1: fast lightweight cmdline scan without touching cwd/realpath on unrelated processes.
     matched_raw = []
-    tree_index = {}  # pid -> {ppid, pgid, startTicks, argv, proc_dir, uid}
     all_pids_meta = []  # for tree expansion only when we have matches
+    if proc_snapshot is None:
+        pass1_status = {"scanComplete": True}
+        proc_rows = _iter_proc_cmdlines(
+            iterator, proc_root, current_uid, allow_cross_uid, cap, started, budget, pass1_status,
+        )
+    else:
+        proc_rows = proc_snapshot["processes"]
+    inspected = 0
     try:
-        for entry in iterator:
-            if not entry.name.isdecimal():
-                continue
-            if time.monotonic() - started > budget:
-                scan_complete = False
-                break
-            try:
-                owner_uid = entry.stat(follow_symlinks=False).st_uid
-            except FileNotFoundError:
-                continue
-            except PermissionError:
-                # Tolerate hidepid/EACCES on foreign processes.
-                continue
-            except OSError:
-                scan_complete = False
-                continue
-            if not allow_cross_uid and current_uid is not None and owner_uid != current_uid:
-                continue
-            inspected += 1
-            if inspected > cap:
-                scan_complete = False
-                break
-            pid = int(entry.name)
-            proc_dir = os.path.join(proc_root, str(pid))
-            cmdline_path = os.path.join(proc_dir, "cmdline")
-            try:
-                prefix = _read_script_argv_prefix(cmdline_path)
-            except FileNotFoundError:
-                continue
-            except PermissionError:
-                continue
-            except OSError:
-                continue
-            argv = prefix.get("argv", [])
+        for pid, proc_dir, argv, owner_uid in proc_rows:
+            if proc_snapshot is not None:
+                if time.monotonic() - started > budget:
+                    scan_complete = False
+                    break
+                if not allow_cross_uid and current_uid is not None and owner_uid != current_uid:
+                    continue
+                inspected += 1
+                if inspected > cap:
+                    scan_complete = False
+                    break
             if not argv:
                 continue
             all_pids_meta.append((pid, proc_dir, argv, owner_uid))
             if _argv_coarse_matches_registration(argv, entries):
                 matched_raw.append((pid, proc_dir, argv, owner_uid))
     finally:
-        iterator.close()
+        if proc_snapshot is None:
+            iterator.close()
+            scan_complete = scan_complete and pass1_status["scanComplete"]
 
     # Build parent/child & PGID index only for processes if we found any matched root/worker!
     matched_pids = {pid for pid, _, _, _ in matched_raw}
@@ -1420,7 +1469,7 @@ def scan_registered_processes(
     scan_complete = scan_complete and bounded["scanComplete"]
     return {
         "scanComplete": scan_complete,
-        "errorCode": None if scan_complete else (bounded["errorCode"] or "PROC_SCAN_INCOMPLETE"),
+        "errorCode": None if scan_complete else (bounded["errorCode"] or snapshot_error or "PROC_SCAN_INCOMPLETE"),
         "candidates": bounded["candidates"],
     }
 
@@ -2718,7 +2767,7 @@ def _read_host_boot_id(proc_root="/proc"):
     return "local-host-" + hashlib.sha256(socket.gethostname().encode("utf-8", "replace")).hexdigest()[:16]
 
 
-def _probe_task_impl(request, boot_id_override=None, gpu_devices_override=None):
+def _probe_task_impl(request, boot_id_override=None, gpu_devices_override=None, *, proc_snapshot=None):
     proc = request.get("proc", {})
     proc_root = proc.get("root", "/proc")
     boot_id = boot_id_override
@@ -2801,7 +2850,10 @@ def _probe_task_impl(request, boot_id_override=None, gpu_devices_override=None):
     scan_task = dict(task)
     scan_task["sources"] = scan_sources
     scan_task["sourceObservations"] = source_observations
-    scan = scan_registered_processes(proc_root, boot_id, scan_task)
+    if proc_snapshot is None:
+        scan = scan_registered_processes(proc_root, boot_id, scan_task)
+    else:
+        scan = scan_registered_processes(proc_root, boot_id, scan_task, proc_snapshot=proc_snapshot)
 
     process_rows = []
     source_ids = {}
@@ -2967,13 +3019,20 @@ def _dispatch(request):
             gpu_devices = _gpu_devices_from_csv(gpu.get("csv")) if isinstance(gpu, dict) and gpu.get("status") == "ok" else []
             include_process_gpu = bool(request.get("includeProcessGpu") is True and host_payload.get("acceleratorAvailability") != "none")
             raw_tasks = request.get("tasks", [])
-            if isinstance(raw_tasks, list):
-                for task_item in raw_tasks[:64]:
-                    if not isinstance(task_item, dict) or not isinstance(task_item.get("taskId"), str):
-                        continue
+            tasks = [
+                task for task in raw_tasks[:64]
+                if isinstance(task, dict) and isinstance(task.get("taskId"), str)
+            ] if isinstance(raw_tasks, list) else []
+            if tasks:
+                proc = request.get("proc", {})
+                proc_snapshot = _collect_proc_cmdline_snapshot(
+                    proc.get("root", "/proc"),
+                    include_cross_uid=any(task.get("allowCrossUidScan") is True for task in tasks),
+                )
+                for task_item in tasks:
                     sub_request = {
                         "op": "probe_task",
-                        "proc": request.get("proc", {}),
+                        "proc": proc,
                         "includeProcessGpu": include_process_gpu,
                         "gpuDevices": gpu_devices,
                         "task": task_item,
@@ -2982,6 +3041,7 @@ def _dispatch(request):
                         sub_request,
                         boot_id_override=host_payload["hostBootId"],
                         gpu_devices_override=gpu_devices,
+                        proc_snapshot=proc_snapshot,
                     )
         return {"host": host_payload, "tasks": task_results}
     if op == "scan_rotation":

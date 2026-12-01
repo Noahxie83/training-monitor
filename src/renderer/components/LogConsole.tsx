@@ -495,7 +495,10 @@ export function LogConsole({
         if (res.cancelled || !res.path) return;
         const fileName = res.path.split(/[/\\]/).filter(Boolean).pop() || res.path;
         showExportNotice({
-          text: t('logs.exportSuccessWithPath', { count: res.exportedCount, file: fileName }),
+          text: t(res.truncated ? 'logs.exportTruncatedWithPath' : 'logs.exportSuccessWithPath', {
+            count: res.exportedCount,
+            file: fileName,
+          }),
           title: res.path,
         });
         return;

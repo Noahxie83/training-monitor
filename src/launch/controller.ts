@@ -16,12 +16,24 @@ export function launchConfigHash(host: HostRegistration, task: TaskRegistration)
   })).digest('hex');
 }
 
-type State = { hash: string; status: AutoStartStatus };
+type State = { hash: string; status: AutoStartStatus; lastPolledAtMs: number | null };
 interface Options {
   clock: () => number;
   monotonicClock?: () => number;
   registryProvider: () => Promise<Registry>;
   onChange?: () => Promise<void>;
+}
+
+function pollIntervalMs(status: AutoStartStatus, retryOnExit: boolean | undefined): number | null {
+  const { phase, errorCode, exitCode } = status;
+  if (
+    phase === 'failed' || errorCode === 'SERVER_WAIT_CANCELLED' || exitCode === 0 ||
+    (phase === 'started' && !retryOnExit)
+  ) return 60_000;
+  if (phase === 'starting') return 5_000;
+  if (phase === 'countdown') return 15_000;
+  if (phase === 'waiting' || phase === 'started') return 30_000;
+  return null;
 }
 
 function formatServerWaitMessage(result: ServerWaitResult): string {
@@ -58,6 +70,7 @@ export class AutoStartController {
       if (!state || state.hash !== hash) {
         state = {
           hash,
+          lastPolledAtMs: null,
           status: {
             armId: config.armId,
             phase: 'waiting',
@@ -88,6 +101,7 @@ export class AutoStartController {
   }
 
   private unconfirmed(state: State, code: string, message: string): void {
+    state.lastPolledAtMs = null;
     Object.assign(state.status, { phase: 'blocked', remoteConfirmed: false, errorCode: code, errorParams: undefined, message });
   }
 
@@ -122,6 +136,7 @@ export class AutoStartController {
     observation: HostObservation,
     transport: Transport | null,
     signal: AbortSignal,
+    options?: { force?: boolean },
   ): Promise<void> {
     const c = task.autoStart;
     const state = this.states.get(task.taskId);
@@ -131,6 +146,11 @@ export class AutoStartController {
     if (!transport?.getServerWait || !transport.ensureServerWait) { this.unconfirmed(state, 'SERVER_WAIT_UNAVAILABLE', '服务器托管服务不可用'); return; }
     if (observation.connection !== 'connected' || observation.freshness !== 'fresh' || !observation.scanComplete || observation.errorCode) {
       this.unconfirmed(state, 'SERVER_WAIT_UNCONFIRMED', '连接中断，服务器上的等待可能仍在继续；重新连接后确认'); return;
+    }
+    const clock = this.options.monotonicClock ?? this.options.clock;
+    if (options?.force !== true && state.status.remoteConfirmed && state.lastPolledAtMs !== null) {
+      const intervalMs = pollIntervalMs(state.status, c.retryOnExit);
+      if (intervalMs !== null && clock() - state.lastPolledAtMs < intervalMs) return;
     }
     this.active.add(task.taskId);
     try {
@@ -162,6 +182,7 @@ export class AutoStartController {
         throw new Error('SERVER_WAIT_RESPONSE_MISMATCH');
       }
       this.project(state, result);
+      state.lastPolledAtMs = clock();
     } catch {
       this.unconfirmed(state, 'SERVER_WAIT_UNCONFIRMED', '无法确认服务器托管状态；若已提交，关闭本机不会停止等待，请重连确认');
     } finally { this.active.delete(task.taskId); }

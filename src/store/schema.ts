@@ -138,6 +138,7 @@ function ensureBaseTables(db: DatabaseSync): void {
       value REAL NOT NULL
     );
     CREATE INDEX IF NOT EXISTS metric_samples_lookup ON metric_samples(task_id, metric_name, observed_at);
+    CREATE INDEX IF NOT EXISTS metric_samples_run_lookup ON metric_samples(task_id, run_id, metric_name, observed_at);
     CREATE INDEX IF NOT EXISTS metric_samples_age ON metric_samples(observed_at);
     CREATE TABLE IF NOT EXISTS gpu_samples (
       id INTEGER PRIMARY KEY AUTOINCREMENT,

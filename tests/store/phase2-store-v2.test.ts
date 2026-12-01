@@ -14,6 +14,21 @@ afterEach(async () => {
   await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
+function seedExportEvents(dbPath: string, count: number, firstError: number): void {
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.prepare(`
+      WITH RECURSIVE rows(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM rows WHERE i<?)
+      INSERT INTO log_events(event_id, source_id, task_id, generation, ingested_at, text, event_json)
+      SELECT 'export-' || i, 's', 'task-a', 'g1', ?,
+        CASE WHEN i>=? THEN '[ERROR] Export row ' ELSE '[INFO] Export row ' END || i, '{}'
+      FROM rows
+    `).run(count, NOW, firstError);
+  } finally {
+    db.close();
+  }
+}
+
 function seedLargeV1(dbPath: string): void {
   const db = new DatabaseSync(dbPath);
   try {
@@ -320,6 +335,54 @@ describe('Phase 2 SQLite v2 store, FTS5, time-series, and worker resilience', ()
     await engine.close();
   });
 
+  it('exports a match beyond the first 100,000 events with literal and regex filters', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'monitor-export-late-'));
+    dirs.push(dir);
+    const dbPath = path.join(dir, 'monitor.sqlite');
+    const destinationPath = path.join(dir, 'exported.log');
+    const engine = new StoreEngine(dbPath, () => Date.parse(NOW));
+    try {
+      seedExportEvents(dbPath, 100_001, 100_001);
+      for (const filter of [
+        { mode: 'literal', literal: 'error' },
+        { mode: 'regex', literal: 'error.*\\d+$' },
+      ] as const) {
+        expect(await engine.exportLogs({ sourceIds: ['s'], destinationPath, level: 'error', ...filter }))
+          .toEqual({ exportedCount: 1, path: destinationPath });
+        expect(await readFile(destinationPath, 'utf8')).toBe('[ERROR] Export row 100001\n');
+      }
+      expect(await engine.exportLogs({ sourceIds: ['s'], destinationPath, literal: 'error', caseSensitive: true }))
+        .toEqual({ exportedCount: 0, path: destinationPath });
+      expect(await readFile(destinationPath, 'utf8')).toBe('');
+      await expect(engine.exportLogs({ sourceIds: ['s'], mode: 'regex', literal: '(a+)+$' }))
+        .rejects.toThrow('UNSAFE_REGEX_PATTERN');
+      await expect(engine.exportLogs({ sourceIds: ['s'], mode: 'regex', literal: '[' })).rejects.toThrow();
+    } finally {
+      await engine.close();
+    }
+  });
+
+  it('reports truncation only when more than 50,000 rows match the export filters', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'monitor-export-limit-'));
+    dirs.push(dir);
+    const dbPath = path.join(dir, 'monitor.sqlite');
+    const destinationPath = path.join(dir, 'exported.log');
+    const engine = new StoreEngine(dbPath, () => Date.parse(NOW));
+    try {
+      seedExportEvents(dbPath, 50_002, 2);
+      const query = { sourceIds: ['s'], level: 'error', destinationPath } satisfies Parameters<StoreEngine['exportLogs']>[0];
+      expect(await engine.exportLogs({ ...query, literal: 'Export row' }))
+        .toEqual({ exportedCount: 50_000, path: destinationPath, truncated: true });
+      const lines = (await readFile(destinationPath, 'utf8')).trimEnd().split('\n');
+      expect(lines).toEqual(Array.from({ length: 50_000 }, (_, i) => `[ERROR] Export row ${i + 2}`));
+
+      expect(await engine.exportLogs({ ...query, mode: 'regex', literal: ' (?!50002$)\\d+$' }))
+        .toEqual({ exportedCount: 50_000, path: destinationPath });
+    } finally {
+      await engine.close();
+    }
+  }, 15_000);
+
   it('persists time-series samples with LTTB downsampling and 0-task host snapshots', async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), 'monitor-series-'));
     dirs.push(dir);
@@ -362,15 +425,150 @@ describe('Phase 2 SQLite v2 store, FTS5, time-series, and worker resilience', ()
     await engine.close();
   });
 
-  it('keeps a sample per true five-minute boundary when retaining old metrics', async () => {
+  it('defaults metric series to the latest run after a restart and can select a historical run', async () => {
     const engine = new StoreEngine(':memory:', () => Date.parse(NOW));
+    const taskId = 'task-a';
+    const beforeRestart = '2026-10-18T23:59:50.000Z';
+    const restart = '2026-10-18T23:59:55.000Z';
+    try {
+      await engine.saveMetricSamples([
+        { taskId, runId: 'run-1', observedAt: beforeRestart, step: 899, metricName: 'loss', value: 0.4 },
+        { taskId, runId: 'run-1', observedAt: beforeRestart, step: 900, metricName: 'loss', value: 0.3 },
+        { taskId, runId: 'run-1', observedAt: beforeRestart, step: 900, metricName: 'accuracy', value: 0.6 },
+        { taskId, runId: 'run-2', observedAt: restart, step: 1, metricName: 'loss', value: 0.9 },
+        { taskId, runId: 'run-2', observedAt: NOW, step: 2, metricName: 'loss', value: 0.8 },
+        { taskId, runId: 'run-2', observedAt: NOW, step: 2, metricName: 'lr', value: 0.01 },
+      ]);
+
+      const latest = await engine.getMetricSeries({ taskId });
+      expect(latest).toEqual({
+        taskId,
+        selectedRunId: 'run-2',
+        runs: [
+          { runId: 'run-2', firstObservedAt: restart, lastObservedAt: NOW, sampleCount: 3, lastStep: 2 },
+          { runId: 'run-1', firstObservedAt: beforeRestart, lastObservedAt: beforeRestart, sampleCount: 3, lastStep: 900 },
+        ],
+        series: {
+          loss: [
+            { runId: 'run-2', observedAt: restart, step: 1, value: 0.9 },
+            { runId: 'run-2', observedAt: NOW, step: 2, value: 0.8 },
+          ],
+          lr: [{ runId: 'run-2', observedAt: NOW, step: 2, value: 0.01 }],
+        },
+      });
+      expect(await engine.getMetricSeries({ taskId, runId: 'run-1', metrics: ['loss'] })).toEqual({
+        taskId,
+        selectedRunId: 'run-1',
+        runs: latest.runs,
+        series: {
+          loss: [
+            { runId: 'run-1', observedAt: beforeRestart, step: 899, value: 0.4 },
+            { runId: 'run-1', observedAt: beforeRestart, step: 900, value: 0.3 },
+          ],
+        },
+      });
+    } finally {
+      await engine.close();
+    }
+  });
+
+  it('selects null runs within the inclusive metric range and orders runs by latest insertion', async () => {
+    const engine = new StoreEngine(':memory:', () => Date.parse(NOW));
+    const taskId = 'task-a';
+    const since = '2026-10-18T23:59:00.000Z';
+    const middle = '2026-10-18T23:59:30.000Z';
+    const last = '2026-10-18T23:59:59.000Z';
+    const query = { taskId, rangeMs: 60_000 };
+    try {
+      await engine.saveMetricSamples([
+        { runId: 'named', observedAt: NOW, step: null, value: 1 },
+        { runId: null, observedAt: middle, step: 6, value: 2 },
+        { runId: null, observedAt: middle, step: 7, value: 3 },
+        { runId: null, observedAt: last, step: null, value: 4 },
+        { runId: null, observedAt: since, step: 5, value: 5 },
+        { runId: null, observedAt: '2026-10-18T23:58:59.999Z', step: 99, value: 6 },
+        { runId: null, observedAt: '2026-10-19T00:00:00.001Z', step: 99, value: 7 },
+        { runId: 'outside', observedAt: '2026-10-19T00:00:00.001Z', step: 99, value: 8 },
+      ].map((sample) => ({ taskId, metricName: 'loss', ...sample })));
+
+      const latest = await engine.getMetricSeries(query);
+      expect(latest.selectedRunId).toBeNull();
+      expect(latest.runs).toEqual([
+        { runId: null, firstObservedAt: since, lastObservedAt: last, sampleCount: 4, lastStep: 7 },
+        { runId: 'named', firstObservedAt: NOW, lastObservedAt: NOW, sampleCount: 1, lastStep: null },
+      ]);
+      expect(latest.series.loss?.map(({ runId, step }) => [runId, step]))
+        .toEqual([[null, 5], [null, 6], [null, 7], [null, null]]);
+      expect(await engine.getMetricSeries(query, '2026-10-19T00:00:00Z')).toEqual(latest);
+      expect(await engine.getMetricSeries({ ...query, runId: null })).toEqual(latest);
+      expect(await engine.getMetricSeries({ ...query, runId: 'named' })).toEqual({
+        taskId,
+        selectedRunId: 'named',
+        runs: latest.runs,
+        series: { loss: [{ runId: 'named', observedAt: NOW, step: null, value: 1 }] },
+      });
+    } finally {
+      await engine.close();
+    }
+  });
+
+  it('caps metric run history without limiting explicit run selection', async () => {
+    const engine = new StoreEngine(':memory:', () => Date.parse(NOW));
+    const taskId = 'task-a';
+    try {
+      await engine.saveMetricSamples(Array.from({ length: 33 }, (_, step) => ({
+        taskId, runId: 'run-' + step, observedAt: NOW, step, metricName: 'loss', value: step,
+      })));
+
+      const unlisted = await engine.getMetricSeries({ taskId, runId: 'run-0' });
+      expect(unlisted.selectedRunId).toBe('run-0');
+      expect(unlisted.series.loss).toEqual([{ runId: 'run-0', observedAt: NOW, step: 0, value: 0 }]);
+      expect(unlisted.runs?.map(({ runId }) => runId))
+        .toEqual(Array.from({ length: 32 }, (_, index) => 'run-' + (32 - index)));
+      expect(await engine.getMetricSeries({ taskId, runId: null })).toEqual({
+        taskId, selectedRunId: null, runs: unlisted.runs, series: {},
+      });
+      expect(await engine.getMetricSeries({ taskId: 'no-samples', runId: 'missing' })).toEqual({
+        taskId: 'no-samples', selectedRunId: 'missing', runs: [], series: {},
+      });
+      expect(await engine.getMetricSeries({ taskId: 'no-samples', metrics: ['loss'] })).toEqual({
+        taskId: 'no-samples', selectedRunId: null, runs: [], series: {},
+      });
+    } finally {
+      await engine.close();
+    }
+  });
+
+  it('keeps old metrics unbucketed on log writes and applies five-minute buckets during explicit retention', async () => {
+    const now = '2026-10-21T00:00:00.000Z';
+    const engine = new StoreEngine(':memory:', () => Date.parse(now), {
+      rawGlobalLimit: () => 10n,
+      rawTaskLimit: () => 10n,
+    });
     try {
       await engine.saveMetricSamples(['00:04:10', '00:05:10', '00:09:10', '00:10:10'].map((time, step) => ({
         taskId: 'task', runId: 'run', observedAt: `2026-10-19T${time}.000Z`, step, metricName: 'loss', value: step,
       })));
-      await engine.retain('2026-10-21T00:00:00.000Z');
-      const result = await engine.getMetricSeries({ taskId: 'task', rangeMs: 3 * 86_400_000 }, '2026-10-21T00:00:00.000Z');
-      expect(result.series.loss?.map((point) => point.value)).toEqual([0, 2, 3]);
+      const query = { taskId: 'task', rangeMs: 3 * 86_400_000 };
+      const prefix = Buffer.from('secret');
+      const cursor = await engine.registerSource('s', observation(), 'task');
+      const diagnostics = vi.spyOn(engine, 'diagnostics');
+      expect(await engine.commitRead({ expected: cursor, reply: readReply(cursor, prefix, now), ingestedAt: now })).toBe('committed');
+      expect((await engine.getMetricSeries(query, now)).series.loss?.map((point) => point.value)).toEqual([0, 1, 2, 3]);
+      expect(diagnostics).not.toHaveBeenCalled();
+
+      const next = (await engine.getCursor('s'))!;
+      const tail = Buffer.from('-tail');
+      const reply = readReply(next, tail, now, Buffer.concat([prefix, tail]));
+      expect(await engine.commitRead({ expected: next, reply, ingestedAt: now })).toBe('committed');
+      expect(await engine.diagnostics()).toMatchObject({ rawBytes: 5 });
+      expect((await engine.getCursor('s'))?.parserState).toMatchObject({
+        recordStartOffset: '6', boundedPreview: '-tail', prefixIncomplete: true, displayTruncated: true,
+      });
+      expect((await engine.getMetricSeries(query, now)).series.loss?.map((point) => point.value)).toEqual([0, 1, 2, 3]);
+
+      await engine.retain(now);
+      expect((await engine.getMetricSeries(query, now)).series.loss?.map((point) => point.value)).toEqual([0, 2, 3]);
     } finally {
       await engine.close();
     }

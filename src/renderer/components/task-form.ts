@@ -121,23 +121,38 @@ export function parseAndValidateTaskForm(
     }
   }
 
-  let customPatterns: CustomPatternConfig | undefined;
+  const existingTask = isEditingTaskId ? existingTasks.find((t) => t.taskId === isEditingTaskId) : null;
+
   const progressRe = fields.progressRegex?.trim();
   const lossRe = fields.lossRegex?.trim();
-  if (progressRe) {
-    if (!isSafeRegexPattern(progressRe)) {
-      return { task: null, error: tr('progressRegexInvalid') };
-    }
-    customPatterns = { ...(customPatterns ?? {}), progressRegex: progressRe };
+  if (progressRe && !isSafeRegexPattern(progressRe)) {
+    return { task: null, error: tr('progressRegexInvalid') };
   }
-  if (lossRe) {
-    if (!isSafeRegexPattern(lossRe)) {
-      return { task: null, error: tr('lossRegexInvalid') };
-    }
-    customPatterns = { ...(customPatterns ?? {}), metricRegexes: { loss: lossRe } };
+  if (lossRe && !isSafeRegexPattern(lossRe)) {
+    return { task: null, error: tr('lossRegexInvalid') };
   }
 
-  const existingTask = isEditingTaskId ? existingTasks.find((t) => t.taskId === isEditingTaskId) : null;
+  const mergedPatterns: CustomPatternConfig = existingTask?.customPatterns
+    ? structuredClone(existingTask.customPatterns)
+    : {};
+  if (progressRe) {
+    mergedPatterns.progressRegex = progressRe;
+  } else {
+    delete mergedPatterns.progressRegex;
+  }
+  if (lossRe) {
+    mergedPatterns.metricRegexes = { ...(mergedPatterns.metricRegexes ?? {}), loss: lossRe };
+  } else if (mergedPatterns.metricRegexes) {
+    delete mergedPatterns.metricRegexes.loss;
+    if (Object.keys(mergedPatterns.metricRegexes).length === 0) {
+      delete mergedPatterns.metricRegexes;
+    }
+  }
+  if (mergedPatterns.jsonFields && Object.keys(mergedPatterns.jsonFields).length === 0) {
+    delete mergedPatterns.jsonFields;
+  }
+  const customPatterns = Object.keys(mergedPatterns).length > 0 ? mergedPatterns : undefined;
+
   const retainLegacyProfile =
     existingTask &&
     existingTask.logFormat === undefined &&

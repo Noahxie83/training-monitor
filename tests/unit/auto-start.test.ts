@@ -11,7 +11,7 @@ export function autoRegistry(): Registry {
         armId: '12345678-1234-4234-8234-123456789abc', gpuDeviceIds: [], idleSeconds: 60, maxUtilizationPercent: 5, maxMemoryMiB: 1024,
         launch: { pythonPath: '/usr/bin/python3', entryPath: 'train.py', cwd: '/allowed/run', arguments: '--name "test run"', logSourceId: 'log' } } }] };
 }
-function fixture() {
+function fixture({ useMonotonicClock = false } = {}) {
   const registry = autoRegistry();
   const hash = () => launchConfigHash(registry.hosts[0]!, registry.tasks[0]!);
   let remote: ServerWaitResult = { state: 'missing', armId: registry.tasks[0]!.autoStart!.armId, configHash: hash(), idleElapsedSeconds: 0, requiredIdleSeconds: 60,
@@ -20,21 +20,37 @@ function fixture() {
   const ensure = vi.fn(async () => { remote = { ...remote, state: 'waiting', sessionName: 'tm-wait-' + 'a'.repeat(40) }; return structuredClone(remote); });
   const launch = vi.fn();
   const transport = { getServerWait: get, ensureServerWait: ensure, launchTask: launch } as unknown as Transport;
-  const options = { clock: () => Date.parse('2026-11-11T00:00:00Z'), registryProvider: async () => registry };
+  let wallTime = Date.parse('2026-11-11T00:00:00Z');
+  let monotonicTime = 0;
+  const options = {
+    clock: () => wallTime,
+    ...(useMonotonicClock ? { monotonicClock: () => monotonicTime } : {}),
+    registryProvider: async () => registry,
+  };
   let controller = new AutoStartController(options);
   const host: HostObservation = { hostId: 'h', connection: 'connected', freshness: 'fresh', observedAt: '2026-11-11T00:00:00Z', scanComplete: true,
     hostBootId: 'boot', phase: null, errorCode: null };
-  async function tick(signal = new AbortController().signal) { controller.synchronize(registry); await controller.evaluate(registry.hosts[0]!, registry.tasks[0]!, host, transport, signal); }
+  async function tick(signal = new AbortController().signal, options?: { force?: boolean }) {
+    controller.synchronize(registry);
+    await controller.evaluate(registry.hosts[0]!, registry.tasks[0]!, host, transport, signal, options);
+  }
   return { registry, get, ensure, launch, host, tick, status: () => controller.getStatus('t'), restart: () => { controller = new AutoStartController(options); },
+    advanceClock: (ms: number) => { wallTime += ms; },
+    advanceMonotonicClock: (ms: number) => { monotonicTime += ms; },
     remote: (patch: Partial<ServerWaitResult>) => { remote = { ...remote, ...patch }; } };
 }
 
 describe('server-owned GPU wait controller', () => {
-  it('recreates a lost session for an enabled persistent waiter', async () => {
+  it('recreates a lost session on the next due poll for an enabled persistent waiter', async () => {
     const f = fixture();
     f.registry.tasks[0]!.autoStart!.retryOnExit = true;
-    f.remote({ state: 'failed', errorCode: 'SERVER_WAITER_LOST',
-      configHash: launchConfigHash(f.registry.hosts[0]!, f.registry.tasks[0]!) });
+    f.remote({ state: 'started', configHash: launchConfigHash(f.registry.hosts[0]!, f.registry.tasks[0]!) });
+    await f.tick();
+    f.remote({ state: 'failed', errorCode: 'SERVER_WAITER_LOST' });
+    f.advanceClock(29_999);
+    await f.tick();
+    expect(f.ensure).not.toHaveBeenCalled();
+    f.advanceClock(1);
     await f.tick();
     expect(f.ensure).toHaveBeenCalledTimes(1);
     expect(f.status()?.phase).toBe('waiting');
@@ -50,6 +66,104 @@ describe('server-owned GPU wait controller', () => {
     const f = fixture(); await f.tick(); await f.tick(); expect(f.ensure).toHaveBeenCalledTimes(1); expect(f.launch).not.toHaveBeenCalled();
     expect(f.status()).toMatchObject({ remoteConfirmed: true, execution: 'server_tmux', phase: 'waiting' });
   });
+  it('polls waiting jobs every 30 seconds using the monotonic clock when supplied', async () => {
+    const f = fixture({ useMonotonicClock: true });
+    await f.tick();
+    expect(f.status()).toMatchObject({ phase: 'waiting', remoteConfirmed: true });
+    f.advanceClock(60_000);
+    for (let round = 0; round < 4; round++) {
+      f.advanceMonotonicClock(5_000);
+      await f.tick();
+    }
+    expect(f.get).toHaveBeenCalledTimes(1);
+    f.advanceMonotonicClock(10_000);
+    await f.tick();
+    expect(f.get).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ['starting', 'starting', false, undefined, 5_000],
+    ['countdown', 'countdown', false, undefined, 15_000],
+    ['started with retry on exit', 'started', true, 1, 30_000],
+    ['started without retry on exit', 'started', false, undefined, 60_000],
+    ['successful exit with retry on exit', 'started', true, 0, 60_000],
+    ['failed', 'failed', false, undefined, 60_000],
+    ['cancelled', 'cancelled', true, undefined, 60_000],
+  ] as const)('polls %s at the configured interval', async (_label, state, retryOnExit, exitCode, intervalMs) => {
+    const f = fixture();
+    const task = f.registry.tasks[0]!;
+    task.autoStart!.retryOnExit = retryOnExit;
+    f.remote({ state, exitCode, configHash: launchConfigHash(f.registry.hosts[0]!, task) });
+    await f.tick();
+    f.advanceClock(intervalMs - 1);
+    await f.tick();
+    expect(f.get).toHaveBeenCalledTimes(1);
+    f.advanceClock(1);
+    await f.tick();
+    expect(f.get).toHaveBeenCalledTimes(2);
+  });
+
+  it('forces an immediate query and starts the next interval when the response is projected', async () => {
+    const f = fixture();
+    await f.tick();
+    const readRemote = f.get.getMockImplementation()!;
+    f.get.mockImplementationOnce(async () => {
+      f.advanceClock(4_000);
+      return readRemote();
+    });
+    f.remote({ state: 'countdown', idleElapsedSeconds: 10 });
+    await f.tick(undefined, { force: true });
+    expect(f.get).toHaveBeenCalledTimes(2);
+    expect(f.status()).toMatchObject({ phase: 'countdown', idleElapsedSeconds: 10 });
+
+    f.advanceClock(14_999);
+    await f.tick();
+    expect(f.get).toHaveBeenCalledTimes(2);
+    f.advanceClock(1);
+    await f.tick();
+    expect(f.get).toHaveBeenCalledTimes(3);
+  });
+
+  it('polls a changed configuration immediately at the same time', async () => {
+    const f = fixture();
+    await f.tick();
+    const task = f.registry.tasks[0]!;
+    task.autoStart!.idleSeconds = 90;
+    f.remote({ requiredIdleSeconds: 90, configHash: launchConfigHash(f.registry.hosts[0]!, task) });
+    await f.tick();
+    expect(f.get).toHaveBeenCalledTimes(2);
+    expect(f.status()).toMatchObject({ requiredIdleSeconds: 90, remoteConfirmed: true });
+  });
+
+  it('retries immediately after a failed query leaves a confirmed job unconfirmed', async () => {
+    const f = fixture();
+    await f.tick();
+    f.get.mockRejectedValueOnce(new Error('timeout'));
+    await f.tick(undefined, { force: true });
+    expect(f.status()?.remoteConfirmed).toBe(false);
+    await f.tick();
+    expect(f.get).toHaveBeenCalledTimes(3);
+    expect(f.status()?.remoteConfirmed).toBe(true);
+  });
+
+  it('keeps a poll due when its response is discarded after an abort', async () => {
+    const f = fixture();
+    await f.tick();
+    f.advanceClock(30_000);
+    const abort = new AbortController();
+    const readRemote = f.get.getMockImplementation()!;
+    f.get.mockImplementationOnce(async () => {
+      abort.abort();
+      return readRemote();
+    });
+    f.remote({ state: 'starting' });
+    await f.tick(abort.signal);
+    expect(f.status()?.phase).toBe('waiting');
+    await f.tick();
+    expect(f.get).toHaveBeenCalledTimes(3);
+    expect(f.status()?.phase).toBe('starting');
+  });
+
   it('reads continued server countdown after the desktop restarts', async () => {
     const f = fixture(); await f.tick(); f.remote({ state: 'countdown', idleElapsedSeconds: 45, selectedDeviceId: 'GPU 6' }); f.restart(); await f.tick();
     expect(f.status()).toMatchObject({ phase: 'countdown', idleElapsedSeconds: 45, selectedDeviceId: 'GPU 6' }); expect(f.ensure).toHaveBeenCalledTimes(1);
@@ -67,7 +181,7 @@ describe('server-owned GPU wait controller', () => {
     f.remote({ idleElapsedSeconds: 55 }); f.host.connection = 'connected'; await f.tick(); expect(f.status()).toMatchObject({ remoteConfirmed: true, idleElapsedSeconds: 55 });
   });
   it.each(['cancelled', 'failed', 'started'] as const)('does not resubmit a %s job', async state => {
-    const f = fixture(); f.remote({ state }); await f.tick(); await f.tick(); expect(f.ensure).not.toHaveBeenCalled();
+    const f = fixture(); f.remote({ state }); await f.tick(); await f.tick(undefined, { force: true }); expect(f.ensure).not.toHaveBeenCalled();
   });
   it('does not silently turn an old desktop rule into a server deployment', async () => {
     const f = fixture(); delete f.registry.tasks[0]!.autoStart!.execution; await f.tick(); expect(f.get).not.toHaveBeenCalled(); expect(f.ensure).not.toHaveBeenCalled();

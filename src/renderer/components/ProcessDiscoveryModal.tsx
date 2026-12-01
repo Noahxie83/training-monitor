@@ -12,6 +12,10 @@ interface ProcessDiscoveryModalProps {
   onImport: (proc: DiscoveredProcess) => void;
 }
 
+type DiscoveryError =
+  | { kind: 'proc_unavailable' }
+  | { kind: 'generic'; message: string };
+
 export function ProcessDiscoveryModal({
   hostId,
   hostLabel,
@@ -21,7 +25,7 @@ export function ProcessDiscoveryModal({
   const { t } = useI18n();
   const [processes, setProcesses] = useState<DiscoveredProcess[]>([]);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<DiscoveryError | null>(null);
   const containerRef = useFocusTrap(true, onClose);
 
   const scan = useCallback(async () => {
@@ -35,7 +39,13 @@ export function ProcessDiscoveryModal({
       const list = await window.monitor.discoverProcesses(hostId);
       setProcesses(list);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setProcesses([]);
+      const rawMessage = err instanceof Error ? err.message : String(err);
+      if (/\bPROC_UNAVAILABLE\b/.test(rawMessage)) {
+        setError({ kind: 'proc_unavailable' });
+      } else {
+        setError({ kind: 'generic', message: rawMessage });
+      }
     } finally {
       setLoading(false);
     }
@@ -78,7 +88,9 @@ export function ProcessDiscoveryModal({
         <div className="modal-body">
           {error && (
             <div className="alert alert-danger" role="alert">
-              {t('discovery.errorPrefix', { error })}
+              {error.kind === 'proc_unavailable'
+                ? t('discovery.procUnavailable')
+                : t('discovery.errorPrefix', { error: error.message })}
             </div>
           )}
 
@@ -87,7 +99,7 @@ export function ProcessDiscoveryModal({
               <Icon name="refresh" size={20} className="is-spinning text-info" />
               <p className="empty-text">{t('discovery.scanning')}</p>
             </div>
-          ) : processes.length === 0 ? (
+          ) : error ? null : processes.length === 0 ? (
             <div className="empty-state-card" style={{ alignSelf: 'center', width: '100%' }}>
               <div className="empty-icon">
                 <Icon name="radar" size={20} />

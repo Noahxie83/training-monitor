@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import type { MetricSeriesPoint } from '../../shared/contracts';
+import type { MetricRunSummary, MetricSeriesPoint } from '../../shared/contracts';
 import { formatScalarValue, formatTimeOnly } from '../utils/format';
 import { useI18n } from '../i18n';
 
@@ -15,53 +15,125 @@ const SERIES_COLORS: Record<string, string> = {
 
 const PREFERRED_ORDER = ['loss', 'train_loss', 'eval_loss', 'val_loss', 'lr', 'learning_rate', 'iterations_per_second'];
 
-function computeEma(points: MetricSeriesPoint[], alpha = 0.25): MetricSeriesPoint[] {
+const NULL_RUN_OPTION = '__run_null__';
+
+function encodeRunOption(runId: string | null): string {
+  return runId === null ? NULL_RUN_OPTION : `id:${runId}`;
+}
+
+function decodeRunOption(value: string): string | null {
+  return value === NULL_RUN_OPTION ? null : value.slice(3);
+}
+
+function hasRunBoundary(prev: MetricSeriesPoint, next: MetricSeriesPoint): boolean {
+  if (prev.runId === undefined && next.runId === undefined) return false;
+  return prev.runId !== next.runId;
+}
+
+export function splitRunSegments(points: MetricSeriesPoint[]): Array<{ start: number; end: number }> {
+  if (points.length === 0) return [];
+  const segments: Array<{ start: number; end: number }> = [];
+  let start = 0;
+  for (let i = 1; i < points.length; i++) {
+    if (hasRunBoundary(points[i - 1]!, points[i]!)) {
+      segments.push({ start, end: i - 1 });
+      start = i;
+    }
+  }
+  segments.push({ start, end: points.length - 1 });
+  return segments;
+}
+
+export function computeEma(points: MetricSeriesPoint[], alpha = 0.25): MetricSeriesPoint[] {
   if (points.length <= 2) return points;
+  const segments = splitRunSegments(points);
   const out: MetricSeriesPoint[] = [];
-  let acc = points[0]!.value;
-  for (const pt of points) {
-    acc = alpha * pt.value + (1 - alpha) * acc;
-    out.push({ ...pt, value: acc });
+  for (const seg of segments) {
+    const segLen = seg.end - seg.start + 1;
+    if (segLen <= 2) {
+      for (let i = seg.start; i <= seg.end; i++) out.push(points[i]!);
+      continue;
+    }
+    let acc = points[seg.start]!.value;
+    for (let i = seg.start; i <= seg.end; i++) {
+      const pt = points[i]!;
+      acc = alpha * pt.value + (1 - alpha) * acc;
+      out.push({ ...pt, value: acc });
+    }
   }
   return out;
 }
 
+type RunSelection = { taskId: string; runId: string | null } | null;
+
 interface TrainingChartProps {
   taskId: string;
+  currentRunId?: string | null;
   refreshTick?: string | null;
   onHasDataChange?: (hasData: boolean) => void;
 }
 
-export function TrainingChart({ taskId, refreshTick, onHasDataChange }: TrainingChartProps) {
+export function TrainingChart({ taskId, currentRunId, refreshTick, onHasDataChange }: TrainingChartProps) {
   const { t } = useI18n();
   const [seriesMap, setSeriesMap] = useState<Record<string, MetricSeriesPoint[]>>({});
+  const [runs, setRuns] = useState<MetricRunSummary[]>([]);
+  const [resolvedRunId, setResolvedRunId] = useState<string | null | undefined>(undefined);
+  const [runSelection, setRunSelection] = useState<RunSelection>(null);
   const [loading, setLoading] = useState(false);
   const [selectedMetric, setSelectedMetric] = useState<string>('');
   const [smoothed, setSmoothed] = useState(true);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+
+  const scopedSelection = runSelection && runSelection.taskId === taskId ? runSelection : null;
+  const selectedExplicitRunId = scopedSelection ? scopedSelection.runId : undefined;
+
+  useEffect(() => {
+    setRuns([]);
+    setResolvedRunId(undefined);
+    setHoverIdx(null);
+  }, [taskId]);
 
   useEffect(() => {
     let active = true;
     const getter = window.monitor?.getMetricSeries;
     if (!getter) {
       setSeriesMap({});
+      setRuns([]);
+      setResolvedRunId(undefined);
       onHasDataChange?.(false);
       return;
     }
     setLoading(true);
-    getter({ taskId, rangeMs: 6 * 60 * 60 * 1000, maxPoints: 240 })
+    const query = selectedExplicitRunId === undefined
+      ? { taskId, rangeMs: 6 * 60 * 60 * 1000, maxPoints: 240 }
+      : { taskId, runId: selectedExplicitRunId, rangeMs: 6 * 60 * 60 * 1000, maxPoints: 240 };
+    getter(query)
       .then((res) => {
         if (!active) return;
         const cleaned: Record<string, MetricSeriesPoint[]> = {};
         for (const [key, pts] of Object.entries(res.series ?? {})) {
           if (Array.isArray(pts) && pts.length > 0) cleaned[key] = pts;
         }
+        const nextRuns = Array.isArray(res.runs) ? res.runs : [];
+        if (
+          selectedExplicitRunId !== undefined &&
+          nextRuns.length > 0 &&
+          Object.keys(cleaned).length === 0 &&
+          !nextRuns.some((r) => r.runId === selectedExplicitRunId)
+        ) {
+          setRunSelection(null);
+          return;
+        }
         setSeriesMap(cleaned);
-        onHasDataChange?.(Object.keys(cleaned).length > 0);
+        setRuns(nextRuns);
+        setResolvedRunId(res.selectedRunId);
+        onHasDataChange?.(Object.keys(cleaned).length > 0 || nextRuns.length > 0);
       })
       .catch(() => {
         if (active) {
           setSeriesMap({});
+          setRuns([]);
+          setResolvedRunId(undefined);
           onHasDataChange?.(false);
         }
       })
@@ -71,7 +143,7 @@ export function TrainingChart({ taskId, refreshTick, onHasDataChange }: Training
     return () => {
       active = false;
     };
-  }, [taskId, refreshTick, onHasDataChange]);
+  }, [taskId, selectedExplicitRunId, refreshTick, onHasDataChange]);
 
   const metricKeys = useMemo(() => {
     const keys = Object.keys(seriesMap);
@@ -99,6 +171,31 @@ export function TrainingChart({ taskId, refreshTick, onHasDataChange }: Training
     return key;
   };
 
+  const labelForRun = (run: MetricRunSummary, index: number) => {
+    const isCurrent = run.runId !== null && Boolean(currentRunId) && run.runId === currentRunId;
+    const base = isCurrent
+      ? t('chart.runCurrent')
+      : run.runId === null
+        ? t('chart.runUnbound')
+        : index === 0
+          ? t('chart.runLatest')
+          : t('chart.runHistory');
+    const detail = run.lastStep != null
+      ? `${t('chart.stepPrefix')}${run.lastStep}`
+      : formatTimeOnly(run.lastObservedAt);
+    const timeTag = run.lastStep != null ? formatTimeOnly(run.lastObservedAt) : '';
+    if (isCurrent || index === 0) {
+      return detail ? `${base} · ${detail}` : base;
+    }
+    if (timeTag && detail) return `${base} · ${timeTag} · ${detail}`;
+    return detail ? `${base} · ${detail}` : base;
+  };
+
+  const activeRunId = selectedExplicitRunId === undefined
+    ? (resolvedRunId !== undefined ? resolvedRunId : (runs[0]?.runId ?? null))
+    : selectedExplicitRunId;
+  const activeRunOptionValue = encodeRunOption(activeRunId);
+
   const W = 400;
   const H = 100;
   const padL = 4;
@@ -124,11 +221,27 @@ export function TrainingChart({ taskId, refreshTick, onHasDataChange }: Training
     }
     const xOf = (idx: number) => padL + (idx / Math.max(1, rawPoints.length - 1)) * plotW;
     const yOf = (val: number) => padT + (1 - (val - minV) / (maxV - minV)) * plotH;
+    const segments = splitRunSegments(rawPoints);
     const toPath = (pts: MetricSeriesPoint[]) =>
-      pts.map((p, idx) => `${idx === 0 ? 'M' : 'L'}${xOf(idx).toFixed(1)},${yOf(p.value).toFixed(1)}`).join(' ');
-    const areaPath =
-      toPath(plotPoints) +
-      ` L${xOf(plotPoints.length - 1).toFixed(1)},${(padT + plotH).toFixed(1)} L${xOf(0).toFixed(1)},${(padT + plotH).toFixed(1)} Z`;
+      segments
+        .map((seg) => {
+          const cmds: string[] = [];
+          for (let i = seg.start; i <= seg.end; i++) {
+            cmds.push(`${i === seg.start ? 'M' : 'L'}${xOf(i).toFixed(1)},${yOf(pts[i]!.value).toFixed(1)}`);
+          }
+          return cmds.join(' ');
+        })
+        .join(' ');
+    const areaPath = segments
+      .filter((seg) => seg.end > seg.start)
+      .map((seg) => {
+        const cmds: string[] = [];
+        for (let i = seg.start; i <= seg.end; i++) {
+          cmds.push(`${i === seg.start ? 'M' : 'L'}${xOf(i).toFixed(1)},${yOf(plotPoints[i]!.value).toFixed(1)}`);
+        }
+        return `${cmds.join(' ')} L${xOf(seg.end).toFixed(1)},${(padT + plotH).toFixed(1)} L${xOf(seg.start).toFixed(1)},${(padT + plotH).toFixed(1)} Z`;
+      })
+      .join(' ');
     return {
       minV,
       maxV,
@@ -165,15 +278,42 @@ export function TrainingChart({ taskId, refreshTick, onHasDataChange }: Training
           ))}
         </div>
 
-        {rawPoints.length >= 2 && (
-          <button
-            type="button"
-            className={`chart-metric-chip ${smoothed ? 'is-active' : ''}`}
-            aria-pressed={smoothed}
-            onClick={() => setSmoothed((v) => !v)}
-          >
-            {t('chart.smooth')}
-          </button>
+        {(runs.length > 1 || rawPoints.length >= 2) && (
+          <div className="chart-controls-right">
+            {runs.length > 1 && (
+              <select
+                className="chart-run-select"
+                aria-label={t('chart.runSelectAria')}
+                value={activeRunOptionValue}
+                onChange={(event) => {
+                  const chosen = decodeRunOption(event.target.value);
+                  setHoverIdx(null);
+                  if (runs[0] && chosen === runs[0].runId) {
+                    setRunSelection(null);
+                  } else {
+                    setRunSelection({ taskId, runId: chosen });
+                  }
+                }}
+              >
+                {runs.map((run, idx) => (
+                  <option key={encodeRunOption(run.runId)} value={encodeRunOption(run.runId)}>
+                    {labelForRun(run, idx)}
+                  </option>
+                ))}
+              </select>
+            )}
+
+            {rawPoints.length >= 2 && (
+              <button
+                type="button"
+                className={`chart-metric-chip ${smoothed ? 'is-active' : ''}`}
+                aria-pressed={smoothed}
+                onClick={() => setSmoothed((v) => !v)}
+              >
+                {t('chart.smooth')}
+              </button>
+            )}
+          </div>
         )}
       </div>
 
