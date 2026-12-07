@@ -207,10 +207,11 @@ class ServerAgentTests(unittest.TestCase):
         self.assertEqual(argv[5], str(self.host / agent.STATE_DIRECTORY))
 
         completed = types.SimpleNamespace(returncode=0, stdout=b"tmux 3.4\n")
+        uid = launcher._current_uid()
         with mock.patch.object(agent.subprocess, "run", return_value=completed) as run:
             self.original_new_session(
                 "/usr/bin/tmux",
-                1000,
+                uid,
                 "tm-wait-test",
                 "/state/.server-worker-v1-test.py",
                 "a" * 64,
@@ -218,7 +219,7 @@ class ServerAgentTests(unittest.TestCase):
             )
         command = run.call_args.args[0]
         self.assertFalse(run.call_args.kwargs["shell"])
-        expected_socket = os.path.join(agent._runtime_socket_dir(1000), "tmux.sock")
+        expected_socket = os.path.join(agent._runtime_socket_dir(uid), "tmux.sock")
         self.assertEqual(command[:5], [
             "/usr/bin/tmux", "-S", expected_socket, "-f", "/dev/null",
         ])
@@ -487,7 +488,7 @@ class ServerAgentTests(unittest.TestCase):
              mock.patch.object(launcher, "launch_task") as launch:
             self.assertTrue(agent._worker_iteration(key, state_root, launcher, agent._new_idle_state()))
         launch.assert_not_called()
-        self.assertEqual(self.session_exists.call_args.args[:3], ("/usr/bin/tmux", os.getuid(), older["sessionName"]))
+        self.assertEqual(self.session_exists.call_args.args[:3], ("/usr/bin/tmux", launcher._current_uid(), older["sessionName"]))
         self.assertIsNone(agent._read_json(agent._job_path(state_root, key), launcher)["selectedDeviceId"])
 
     def test_worker_keeps_running_after_disk_full_state_write(self):

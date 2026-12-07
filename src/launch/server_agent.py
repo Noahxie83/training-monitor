@@ -18,6 +18,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import types
 import uuid
@@ -141,6 +142,8 @@ def _worker_source_name(source):
 
 
 def _runtime_path(uid):
+    if os.name == "nt":
+        return os.path.join(tempfile.gettempdir(), f"training-monitor-{uid}")
     return f"/tmp/training-monitor-{uid}"
 
 
@@ -189,6 +192,15 @@ def _open_runtime_directory(path, uid, *, create=False, private=True):
 
 def _runtime_socket_dir(uid):
     directory = _runtime_path(uid)
+    if os.name == "nt":
+        try:
+            os.makedirs(directory, mode=0o700, exist_ok=True)
+            info = os.lstat(directory)
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode) or info.st_uid != uid:
+                raise _AgentError("RUNTIME_DIRECTORY_INVALID")
+        except OSError as exc:
+            raise _AgentError("RUNTIME_DIRECTORY_INVALID") from exc
+        return directory
     if len(os.fsencode(os.path.join(directory, "tmux.sock"))) >= 108:
         raise _AgentError("RUNTIME_DIRECTORY_INVALID")
     try:
@@ -200,6 +212,35 @@ def _runtime_socket_dir(uid):
 
 def _tmux_socket_candidates(uid, saved_socket):
     canonical = _runtime_path(uid)
+    if os.name == "nt":
+        if saved_socket is not None:
+            if (not isinstance(saved_socket, str) or os.path.basename(saved_socket) != "tmux.sock"
+                    or os.path.normpath(os.path.dirname(saved_socket)) != os.path.normpath(canonical)):
+                raise _AgentError("RUNTIME_DIRECTORY_INVALID")
+        try:
+            info = os.lstat(canonical)
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode) or info.st_uid != uid:
+                if saved_socket is not None:
+                    raise _AgentError("RUNTIME_DIRECTORY_INVALID")
+                return [], True
+        except FileNotFoundError:
+            return [], saved_socket is not None
+        except OSError as exc:
+            if saved_socket is not None:
+                raise _AgentError("RUNTIME_DIRECTORY_INVALID") from exc
+            return [], True
+        sock = os.path.join(canonical, "tmux.sock")
+        try:
+            sock_info = os.lstat(sock)
+            if stat.S_ISSOCK(sock_info.st_mode) and sock_info.st_uid == uid:
+                return [sock], False
+            if saved_socket is not None:
+                raise _AgentError("RUNTIME_DIRECTORY_INVALID")
+            return [], True
+        except FileNotFoundError:
+            return [], False
+        except OSError:
+            return [], True
     legacy_roots = _legacy_runtime_roots(uid)
     allowed = {canonical, *(os.path.join(root, "training-monitor") for root in legacy_roots)}
     if saved_socket is not None:
@@ -280,7 +321,7 @@ def _diagnostic(state_root, backend, op, target, duration, code, stderr=b"", dir
             "op": op, "target": safe_target, "durationMs": round(duration * 1000),
             "code": code, "stderr": reason,
         }
-        flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
         fd = os.open(_diag_log_path(state_root), flags, 0o600)
         try:
             info = os.fstat(fd)
@@ -1061,7 +1102,7 @@ def _release_file_lock(fd):
 def _probe_lifetime_lock(state_root, job_key, launcher):
     path = _lifetime_lock_path(state_root, job_key)
     try:
-        fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
+        fd = os.open(path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0))
     except FileNotFoundError:
         return "missing"
     except OSError:
@@ -1637,6 +1678,23 @@ def _state_directory(host_root, launcher, *, create, state_dir=None):
         if not candidate:
             continue
         candidate = os.path.normpath(candidate)
+        if os.name == "nt":
+            try:
+                if create:
+                    os.makedirs(candidate, mode=0o700, exist_ok=True)
+                info = os.lstat(candidate)
+                bound = os.lstat(candidate)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise _AgentError("STATE_DIRECTORY_INVALID") from exc
+            if (stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode)
+                    or info.st_uid != launcher._current_uid()
+                    or (info.st_dev, info.st_ino) != (bound.st_dev, bound.st_ino)):
+                raise _AgentError("STATE_DIRECTORY_INVALID")
+            if candidate == legacy and os.path.dirname(os.path.realpath(candidate)) != os.path.realpath(host_root):
+                raise _AgentError("STATE_DIRECTORY_INVALID")
+            return candidate
         flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
         try:
             if create:
@@ -2838,6 +2896,8 @@ def _claim_worker(job_key, state_root, launcher, supplied_generation):
 
 
 def _lock_worker_runtime(record, launcher):
+    if os.name == "nt":
+        return None
     socket_path = record.get("tmuxSocketPath")
     if not socket_path:
         return None

@@ -84,19 +84,22 @@ class Phase2LaunchTests(unittest.TestCase):
     def _spawn_validated(self, req):
         validated = launcher._validate_request(req)
         log_fd = os.open(str(self.log), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        with mock.patch.object(launcher.subprocess, "Popen") as popen_mock, \
-             mock.patch.object(launcher, "_process_key", return_value={"hostBootId": "boot-1", "pid": 999, "startTicks": "123"}):
-            popen_mock.return_value = types.SimpleNamespace(pid=999)
-            launcher._spawn_process(
-                validated,
-                str(self.script),
-                str(self.task),
-                log_fd,
-                "boot-1",
-                [],
-                state_directory=str(self.state),
-            )
-            return popen_mock.call_args.args[0], popen_mock.call_args.kwargs
+        try:
+            with mock.patch.object(launcher.subprocess, "Popen") as popen_mock, \
+                 mock.patch.object(launcher, "_process_key", return_value={"hostBootId": "boot-1", "pid": 999, "startTicks": "123"}):
+                popen_mock.return_value = types.SimpleNamespace(pid=999)
+                launcher._spawn_process(
+                    validated,
+                    str(self.script),
+                    str(self.task),
+                    log_fd,
+                    "boot-1",
+                    [],
+                    state_directory=str(self.state),
+                )
+                return popen_mock.call_args.args[0], popen_mock.call_args.kwargs
+        finally:
+            os.close(log_fd)
 
     @unittest.skipUnless(os.name == "posix", "requires POSIX process, permission, or runtime directory semantics")
     def test_ngpu_simultaneous_idle_wait_and_index_vs_uuid_mode(self):

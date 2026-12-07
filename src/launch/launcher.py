@@ -19,6 +19,7 @@ import signal as _signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import types
 import uuid
@@ -129,6 +130,23 @@ def _ensure_private_dir(target_path, *, create=True, uid=None):
     """Ensure a 0700 non-symlink directory owned by current UID."""
     uid = _current_uid() if uid is None else uid
     target_path = os.path.normpath(target_path)
+    if os.name == "nt":
+        try:
+            if create:
+                os.makedirs(target_path, mode=0o700, exist_ok=True)
+            before = os.lstat(target_path)
+            if stat.S_ISLNK(before.st_mode) or not stat.S_ISDIR(before.st_mode) or before.st_uid != uid:
+                raise _LaunchError("STATE_DIRECTORY_INVALID")
+            after = os.lstat(target_path)
+            if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
+                raise _LaunchError("STATE_DIRECTORY_INVALID")
+        except FileNotFoundError as exc:
+            if not create:
+                return None
+            raise _LaunchError("STATE_DIRECTORY_INVALID") from exc
+        except OSError as exc:
+            raise _LaunchError("STATE_DIRECTORY_INVALID") from exc
+        return target_path
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
         if create:
@@ -138,7 +156,7 @@ def _ensure_private_dir(target_path, *, create=True, uid=None):
             info = os.fstat(fd)
             bound = os.lstat(target_path)
             if (not stat.S_ISDIR(info.st_mode) or info.st_uid != uid
-                    or (os.name != "nt" and stat.S_IMODE(info.st_mode) != 0o700)
+                    or stat.S_IMODE(info.st_mode) != 0o700
                     or (info.st_dev, info.st_ino) != (bound.st_dev, bound.st_ino)):
                 raise _LaunchError("STATE_DIRECTORY_INVALID")
         finally:
@@ -154,6 +172,12 @@ def _ensure_private_dir(target_path, *, create=True, uid=None):
 
 def _runtime_lock_dir(uid=None, *, create=True):
     uid = _current_uid() if uid is None else uid
+    if os.name == "nt":
+        directory = os.path.join(tempfile.gettempdir(), f"training-monitor-{uid}")
+        try:
+            return _ensure_private_dir(directory, create=create, uid=uid)
+        except (OSError, _LaunchError) as exc:
+            raise _LaunchError("RUNTIME_DIRECTORY_INVALID") from exc
     directory = f"/tmp/training-monitor-{uid}"
     try:
         info = os.lstat("/tmp")
@@ -168,7 +192,10 @@ def _runtime_lock_dir(uid=None, *, create=True):
 
 def _trusted_runtime_ancestors(path, uid):
     ancestor = os.path.dirname(path)
-    while ancestor != "/":
+    while True:
+        parent = os.path.dirname(ancestor)
+        if parent == ancestor:
+            break
         try:
             info = os.lstat(ancestor)
         except OSError:
@@ -176,7 +203,7 @@ def _trusted_runtime_ancestors(path, uid):
         if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in {0, uid}
                 or (info.st_mode & 0o022 and not (info.st_uid == 0 and info.st_mode & stat.S_ISVTX))):
             return False
-        ancestor = os.path.dirname(ancestor)
+        ancestor = parent
     return True
 
 
@@ -187,6 +214,8 @@ def _gpu_lock_directories(state_directory, *, create=False):
     runtime = _runtime_lock_dir(uid, create=create)
     if runtime:
         directories.add(runtime)
+    if os.name == "nt":
+        return tuple(sorted(directories))
     roots = {f"/run/user/{uid}"}
     xdg = os.environ.get("XDG_RUNTIME_DIR")
     if xdg and os.path.isabs(xdg):
@@ -781,9 +810,9 @@ def _acquire_gpu_locks(lock_directories, gpu_uuids, *, shared=False, state_direc
     ordered_uuids = sorted(gpu_uuids, key=_lock_filename)
     try:
         for directory in sorted(directories):
-            if state_directory is not None and directory != os.path.realpath(state_directory):
+            if os.name != "nt" and hasattr(os, "O_DIRECTORY") and state_directory is not None and directory != os.path.realpath(state_directory):
                 # tmpfiles respects a locked runtime directory, including after the waiter exits.
-                flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+                flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
                 fd = os.open(directory, flags)
                 handles.append((fd, lock_module))
                 _flock_gpu_nonblocking(fd, lock_module.LOCK_SH)
@@ -819,7 +848,7 @@ def _is_gpu_locked(lock_directory, gpu_uuid):
     try:
         fd = os.open(path, flags)
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != _current_uid() or stat.S_IMODE(info.st_mode) != 0o600:
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != _current_uid() or (os.name != "nt" and stat.S_IMODE(info.st_mode) != 0o600):
             return True
         try:
             _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
@@ -855,7 +884,7 @@ def _sharing_prefix(sharing):
 def _sharing_lock(state_directory, name):
     fd = os.open(os.path.join(state_directory, name), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
     info = os.fstat(fd)
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != _current_uid() or stat.S_IMODE(info.st_mode) != 0o600:
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != _current_uid() or (os.name != "nt" and stat.S_IMODE(info.st_mode) != 0o600):
         os.close(fd)
         raise _LaunchError("GPU_LOCK_INVALID")
     return fd
@@ -1327,21 +1356,22 @@ def publish_exit(exit_path, result):
     delay = 0.1
     while True:
         try:
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)
             try:
                 write_all(fd, body)
                 os.fsync(fd)
             finally:
                 os.close(fd)
             os.replace(tmp, exit_path)
-            try:
-                fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            if os.name != 'nt' and hasattr(os, 'O_DIRECTORY'):
                 try:
-                    os.fsync(fd)
-                finally:
-                    os.close(fd)
-            except OSError:
-                pass
+                    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_NOFOLLOW', 0))
+                    try:
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+                except OSError:
+                    pass
             return True
         except OSError as exc:
             if exc.errno not in {errno.ENOSPC, errno.EDQUOT} or time.monotonic() >= deadline:
@@ -1402,7 +1432,7 @@ if __name__ == '__main__':
     if not os.path.exists(script_path):
         tmp = script_path + ".tmp-" + str(os.getpid()) + "-" + str(time.time_ns())
         try:
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
             try:
                 _write_all(fd, code)
                 os.fsync(fd)
