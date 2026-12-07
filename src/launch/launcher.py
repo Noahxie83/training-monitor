@@ -588,7 +588,7 @@ def _open_state_readonly(path):
     try:
         info = os.fstat(fd)
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != _current_uid()
-                or stat.S_IMODE(info.st_mode) != 0o600):
+                or (os.name != "nt" and stat.S_IMODE(info.st_mode) != 0o600)):
             raise _LaunchError("UNKNOWN_LAUNCH_RESULT")
         data = os.read(fd, 4097)
         if len(data) > 4096 or os.read(fd, 1):

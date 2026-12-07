@@ -103,6 +103,14 @@ class ServerAgentTests(unittest.TestCase):
         self.tmux_patch = mock.patch.object(agent, "_check_tmux", return_value="/usr/bin/tmux")
         self.tmux_patch.start()
         self.addCleanup(self.tmux_patch.stop)
+        if os.name == "nt":
+            self.identity_patch = mock.patch.object(
+                agent,
+                "_current_process_identity",
+                side_effect=lambda pid: {"hostBootId": "test-boot", "pid": pid, "startTicks": "1"},
+            )
+            self.identity_patch.start()
+            self.addCleanup(self.identity_patch.stop)
 
     def launch_request(self, **overrides):
         request = {
