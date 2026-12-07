@@ -29,7 +29,7 @@ TMUX = shutil.which("tmux")
 @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux /proc and flock")
 class WaiterResilienceTests(unittest.TestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory(prefix="tm-test-")
+        temporary = tempfile.TemporaryDirectory(prefix="tm-test-", dir=os.path.realpath("/tmp"))
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         self.state = self.root / "state"
