@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { spawn as nodeSpawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
+import { deflateSync } from 'node:zlib';
 import type {
   AcceleratorAvailability,
   DiscoveredProcess,
@@ -36,6 +37,7 @@ import type {
   HostObservation,
   LaunchResult,
   ReadRequest,
+  ServerWaitCancelScope,
   ServerWaitResult,
   SpawnLike,
   TaskObservation,
@@ -501,6 +503,12 @@ function sourceFor(registry: Registry, taskId: string, sourceId: string): { task
 function encodeOneShotScript(source: string, request: Record<string, unknown>): Buffer {
   if (!source.includes('__MONITOR_REQUEST_B64__')) throw coded('PROBE_TEMPLATE_INVALID');
   const encoded = Buffer.from(JSON.stringify(request), 'utf8').toString('base64');
+  if (request.op === 'get_server_wait' || request.op === 'ensure_server_wait' || request.op === 'cancel_server_wait') {
+    const packed = deflateSync(source).toString('base64');
+    return Buffer.from(`import base64, zlib\nREQUEST_B64 = "${encoded}"\n` +
+      `AGENT_ZLIB_B64 = "${packed}"\n` +
+      'exec(compile(zlib.decompress(base64.b64decode(AGENT_ZLIB_B64)).replace(b"__MONITOR_REQUEST_B64__", REQUEST_B64.encode("ascii"), 1), "<training-monitor-waiter>", "exec"))\n');
+  }
   return Buffer.from(source.replace('__MONITOR_REQUEST_B64__', encoded), 'utf8');
 }
 
@@ -1114,7 +1122,7 @@ export function createTransport(context: TransportHostContext, options: CreateTr
 
   const parseServerWaitPayload = (data: Record<string, unknown>, armId: string, configHash: string): ServerWaitResult => {
     const requiredKeys = ['state', 'armId', 'configHash', 'idleElapsedSeconds', 'requiredIdleSeconds', 'lastCheckedAt', 'startedAt', 'pid', 'errorCode', 'message', 'sessionName', 'selectedDeviceId'];
-    const optionalKeys = ['errorParams', 'selectedDeviceIds', 'retryCount', 'maxRetries', 'exitCode', 'backend'];
+    const optionalKeys = ['errorParams', 'selectedDeviceIds', 'retryCount', 'maxRetries', 'exitCode', 'backend', 'unconfirmed'];
     const allowedKeys = new Set([...requiredKeys, ...optionalKeys]);
     if (
       !data ||
@@ -1133,6 +1141,7 @@ export function createTransport(context: TransportHostContext, options: CreateTr
       !(data.selectedDeviceId === null || (typeof data.selectedDeviceId === 'string' && /^GPU (0|[1-9]\d{0,3})$/.test(data.selectedDeviceId))) ||
       (data.selectedDeviceIds !== undefined && (!Array.isArray(data.selectedDeviceIds) || data.selectedDeviceIds.some(d => typeof d !== 'string' || !/^GPU (0|[1-9]\d{0,3})$/.test(d)))) ||
       (data.backend !== undefined && !['tmux', 'systemd_run', 'setsid'].includes(String(data.backend))) ||
+      ('unconfirmed' in data && data.unconfirmed !== true) ||
       (data.state === 'started' && (data.pid === null || data.startedAt === null))
     ) {
       throw coded('SERVER_WAIT_PROTOCOL_INVALID');
@@ -1145,17 +1154,21 @@ export function createTransport(context: TransportHostContext, options: CreateTr
     task: TaskRegistration,
     configHash: string,
     signal: AbortSignal,
+    originalScope?: ServerWaitCancelScope,
   ): Promise<ServerWaitResult> => {
     if (context.host.target.kind !== 'ssh') throw coded('SERVER_WAIT_SSH_ONLY');
     const { registry, host } = await currentContext();
-    const registered = registry.tasks.find(item => item.taskId === task.taskId);
-    if (!registered?.autoStart || registered.hostId !== host.hostId || fingerprint(task, host) !== fingerprint(registered, host) || !/^[a-f0-9]{64}$/.test(configHash)) {
+    const originalCancel = op === 'cancel_server_wait' && originalScope !== undefined;
+    const registered = originalCancel ? task : registry.tasks.find(item => item.taskId === task.taskId);
+    if (!registered?.autoStart || registered.hostId !== host.hostId ||
+        (!originalCancel && fingerprint(task, host) !== fingerprint(registered, host)) || !/^[a-f0-9]{64}$/.test(configHash)) {
       throw coded('REGISTRY_CHANGED');
     }
     const config = registered.autoStart;
     if (config.execution !== 'server_tmux') throw coded('SERVER_WAIT_CONFIRMATION_REQUIRED');
     if (op === 'ensure_server_wait' && (!host.enabled || !registered.enabled || !config.enabled)) throw coded('REGISTRY_CHANGED');
-    const scopes = pathScopes(host, registered);
+    const scopes = pathScopes(originalScope?.hostAllowedRoots ? { ...host, allowedRoots: originalScope.hostAllowedRoots } : host, registered);
+    const stateDir = originalCancel ? originalScope.stateDir : host.stateDir;
     if (!scopes.taskAllowedDirectories.length || !options.launcherSource || !options.serverAgentSource) throw coded('SERVER_WAIT_UNAVAILABLE');
 
     const baseRequest = (requestId: string): Record<string, unknown> => {
@@ -1168,7 +1181,7 @@ export function createTransport(context: TransportHostContext, options: CreateTr
         armId: config.armId,
         configHash,
         ...scopes,
-        ...(host.stateDir ? { stateDir: host.stateDir } : {}),
+        ...(stateDir ? { stateDir } : {}),
       };
       if (op === 'ensure_server_wait') {
         Object.assign(req, {
@@ -1222,7 +1235,7 @@ export function createTransport(context: TransportHostContext, options: CreateTr
     const probeReq = { ...baseRequest(randomUUID()), workerSha256: bundle.sha256 };
     const first = await invokeOneShotScript({ ...context, host, registry }, options.serverAgentSource, probeReq, signal, spawnChild, { timeoutMs: 20_000 }) as Record<string, unknown>;
     const firstResult = parseServerWaitPayload(first, config.armId, configHash);
-    if (firstResult.state === 'failed' && firstResult.errorCode === 'WORKER_SOURCE_REQUIRED') {
+    if (firstResult.errorCode === 'WORKER_SOURCE_REQUIRED' && !firstResult.unconfirmed) {
       const fullScript = bundle.template.replace('__SERVER_AGENT_SOURCE_B64__', Buffer.from(bundle.template).toString('base64'));
       const deployReq = baseRequest(randomUUID());
       const deployed = await invokeOneShotScript({ ...context, host, registry }, fullScript, deployReq, signal, spawnChild, { timeoutMs: 20_000 }) as Record<string, unknown>;
@@ -1368,7 +1381,7 @@ export function createTransport(context: TransportHostContext, options: CreateTr
   return {
     ensureServerWait: (task, hash, signal) => serverWait('ensure_server_wait', task, hash, signal),
     getServerWait: (task, hash, signal) => serverWait('get_server_wait', task, hash, signal),
-    cancelServerWait: (task, hash, signal) => serverWait('cancel_server_wait', task, hash, signal),
+    cancelServerWait: (task, hash, signal, originalScope) => serverWait('cancel_server_wait', task, hash, signal, originalScope),
     async close() {
       if (ownsPool) await sessionPool.closeAll();
       else await sessionPool.invalidate(context.hostId);

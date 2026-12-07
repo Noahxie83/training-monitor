@@ -201,18 +201,20 @@ class Phase2LaunchTests(unittest.TestCase):
         self.assertFalse(sock_dir.startswith(str(self.host)))
         self.assertLess(len(os.path.join(sock_dir, "tmux.sock")), 108)
 
-        # Populate 280 old terminal wait files (.server-wait-<64hex>.json) — GC cleans them automatically!
+        # Durable terminal results do not count against admission and must survive GC.
         old_mtime = 1_000_000_000
         for i in range(280):
-            p = self.state / f".server-wait-{i:064x}.json"
-            p.write_text(json.dumps({"state": "started", "taskId": f"t{i}"}), encoding="utf-8")
+            common = {"taskId": f"t{i}", "armId": self.arm, "configHash": self.config_hash,
+                      "hostAllowedRoots": [str(self.host)], "taskAllowedDirectories": [str(self.task)], "idleSeconds": 10}
+            record = agent._base_record(common, {})
+            record.update(state="started", retryFinished=True)
+            p = Path(agent._job_path(str(self.state), record["jobKey"]))
+            p.write_text(json.dumps(record), encoding="utf-8")
             os.chmod(p, 0o600)
             os.utime(p, (old_mtime, old_mtime))
 
-        removed = agent._gc_state_directory(str(self.state), launcher)
-        self.assertGreaterEqual(removed, 280)
-        remaining = list(self.state.glob(".server-wait-*.json"))
-        self.assertEqual(len(remaining), 0)
+        agent._gc_state_directory(str(self.state), launcher)
+        self.assertEqual(len(list(self.state.glob(".server-wait-*.json"))), 280)
 
     @unittest.skipUnless(os.name == "posix", "requires POSIX process, permission, or runtime directory semantics")
     def test_retry_on_exit_stops_at_max_retries_and_on_zero_exit_code(self):

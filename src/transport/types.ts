@@ -201,12 +201,18 @@ export interface ServerWaitResult {
   maxRetries?: number;
   exitCode?: number | null;
   backend?: 'tmux' | 'systemd_run' | 'setsid';
+  unconfirmed?: boolean;
+}
+
+export interface ServerWaitCancelScope {
+  stateDir?: string;
+  hostAllowedRoots?: string[];
 }
 
 export interface Transport {
   ensureServerWait?(task: TaskRegistration, configHash: string, signal: AbortSignal): Promise<ServerWaitResult>;
   getServerWait?(task: TaskRegistration, configHash: string, signal: AbortSignal): Promise<ServerWaitResult>;
-  cancelServerWait?(task: TaskRegistration, configHash: string, signal: AbortSignal): Promise<ServerWaitResult>;
+  cancelServerWait?(task: TaskRegistration, configHash: string, signal: AbortSignal, originalScope?: ServerWaitCancelScope): Promise<ServerWaitResult>;
   checkTaskStopped?(task: TaskRegistration, signal: AbortSignal): Promise<{ scanComplete: boolean; running: boolean; errorCode: string | null }>;
   launchTask?(task: TaskRegistration, armId: string, configHash: string, signal: AbortSignal, options?: { restart?: boolean }): Promise<LaunchResult>;
   discoverProcesses?(signal: AbortSignal): Promise<DiscoveredProcess[]>;

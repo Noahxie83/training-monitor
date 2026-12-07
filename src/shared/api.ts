@@ -134,6 +134,8 @@ export type CopyCommandKind = 'ssh' | 'tmux_attach' | 'tail_log';
 export interface OpenSshTerminalRequest {
   hostId: string;
   command?: string;
+  taskId?: string;
+  kind?: 'ssh' | 'tmux_attach';
 }
 
 export interface CopyCommandRequest {

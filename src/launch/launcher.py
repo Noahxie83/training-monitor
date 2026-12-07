@@ -4,6 +4,7 @@ import ast
 import base64
 import csv
 import datetime
+import errno
 import hashlib
 import io
 import json
@@ -11,6 +12,7 @@ import math
 import os
 import posixpath
 import re
+import select
 import shlex
 import shutil
 import signal as _signal
@@ -123,46 +125,83 @@ def _require_fcntl():
     return _fcntl
 
 
-def _ensure_private_dir(target_path, *, create=True):
+def _ensure_private_dir(target_path, *, create=True, uid=None):
     """Ensure a 0700 non-symlink directory owned by current UID."""
-    uid = _current_uid()
+    uid = _current_uid() if uid is None else uid
+    target_path = os.path.normpath(target_path)
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
-        before = os.lstat(target_path)
-    except FileNotFoundError:
+        if create:
+            os.makedirs(target_path, mode=0o700, exist_ok=True)
+        fd = os.open(target_path, flags)
+        try:
+            info = os.fstat(fd)
+            bound = os.lstat(target_path)
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != uid
+                    or (os.name != "nt" and stat.S_IMODE(info.st_mode) != 0o700)
+                    or (info.st_dev, info.st_ino) != (bound.st_dev, bound.st_ino)):
+                raise _LaunchError("STATE_DIRECTORY_INVALID")
+        finally:
+            os.close(fd)
+    except FileNotFoundError as exc:
         if not create:
             return None
-        try:
-            os.makedirs(target_path, mode=0o700, exist_ok=True)
-            os.chmod(target_path, 0o700)
-        except OSError as exc:
-            raise _LaunchError("STATE_DIRECTORY_INVALID") from exc
-        before = os.lstat(target_path)
+        raise _LaunchError("STATE_DIRECTORY_INVALID") from exc
     except OSError as exc:
         raise _LaunchError("STATE_DIRECTORY_INVALID") from exc
-    if stat.S_ISLNK(before.st_mode) or not stat.S_ISDIR(before.st_mode):
-        raise _LaunchError("STATE_DIRECTORY_INVALID")
-    if before.st_uid != uid or (os.name != "nt" and stat.S_IMODE(before.st_mode) != 0o700):
-        raise _LaunchError("STATE_DIRECTORY_INVALID")
-    after = os.lstat(target_path)
-    if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
-        raise _LaunchError("STATE_DIRECTORY_INVALID")
     return target_path
 
 
-def _runtime_lock_dir(uid=None):
-    """Return a short local-tmpfs directory for Unix sockets and flock locks (never NFS)."""
-    resolved_uid = _current_uid() if uid is None else uid
-    xdg_runtime = os.environ.get("XDG_RUNTIME_DIR")
-    candidates = []
-    if xdg_runtime and os.path.isabs(xdg_runtime) and len(xdg_runtime) < 70:
-        candidates.append(os.path.join(xdg_runtime, "training-monitor"))
-    candidates.append(f"/tmp/training-monitor-{resolved_uid}")
-    for candidate in candidates:
+def _runtime_lock_dir(uid=None, *, create=True):
+    uid = _current_uid() if uid is None else uid
+    directory = f"/tmp/training-monitor-{uid}"
+    try:
+        info = os.lstat("/tmp")
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != 0
+                or (info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX)
+                or len(os.fsencode(os.path.join(directory, "tmux.sock"))) >= 108):
+            raise _LaunchError("RUNTIME_DIRECTORY_INVALID")
+        return _ensure_private_dir(directory, create=create, uid=uid)
+    except (OSError, _LaunchError) as exc:
+        raise _LaunchError("RUNTIME_DIRECTORY_INVALID") from exc
+
+
+def _trusted_runtime_ancestors(path, uid):
+    ancestor = os.path.dirname(path)
+    while ancestor != "/":
         try:
-            return _ensure_private_dir(candidate, create=True)
+            info = os.lstat(ancestor)
+        except OSError:
+            return False
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in {0, uid}
+                or (info.st_mode & 0o022 and not (info.st_uid == 0 and info.st_mode & stat.S_ISVTX))):
+            return False
+        ancestor = os.path.dirname(ancestor)
+    return True
+
+
+def _gpu_lock_directories(state_directory, *, create=False):
+    """New launches participate in the state-root and existing per-user lock domains."""
+    uid = _current_uid()
+    directories = {os.path.realpath(state_directory)}
+    runtime = _runtime_lock_dir(uid, create=create)
+    if runtime:
+        directories.add(runtime)
+    roots = {f"/run/user/{uid}"}
+    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg and os.path.isabs(xdg):
+        roots.add(os.path.normpath(xdg))
+    for root in sorted(roots):
+        if os.path.realpath(root) != root or not _trusted_runtime_ancestors(root, uid):
+            continue
+        try:
+            if _ensure_private_dir(root, create=False, uid=uid):
+                legacy = _ensure_private_dir(os.path.join(root, "training-monitor"), create=False, uid=uid)
+                if legacy:
+                    directories.add(legacy)
         except _LaunchError:
             continue
-    raise _LaunchError("RUNTIME_DIRECTORY_INVALID")
+    return tuple(sorted(directories))
 
 
 def _string(value, *, allow_empty=False, max_length=MAX_STRING_BYTES):
@@ -479,7 +518,7 @@ def _state_directory(host_root, state_dir=None):
     if state_dir:
         return _ensure_private_dir(state_dir, create=True)
     legacy_path = os.path.join(host_root, STATE_DIRECTORY)
-    if os.path.exists(legacy_path):
+    if os.path.lexists(legacy_path):
         resolved_dir = _ensure_private_dir(legacy_path, create=False)
         if os.path.dirname(os.path.realpath(resolved_dir)) != os.path.realpath(host_root):
             raise _LaunchError("STATE_DIRECTORY_INVALID")
@@ -519,7 +558,8 @@ def _open_state_readonly(path):
     fd = os.open(path, flags)
     try:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != _current_uid():
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != _current_uid()
+                or stat.S_IMODE(info.st_mode) != 0o600):
             raise _LaunchError("UNKNOWN_LAUNCH_RESULT")
         data = os.read(fd, 4097)
         if len(data) > 4096 or os.read(fd, 1):
@@ -602,7 +642,9 @@ def _inspect_existing_attempt(state_directory, task_id, arm_id, config_hash):
     claim_path, receipt_path = _attempt_paths(state_directory, task_id, arm_id)
     receipt = _read_state_json(receipt_path)
     if receipt is not None:
-        if receipt.get("version") != VERSION or receipt.get("configHash") != config_hash:
+        if receipt.get("version") != VERSION or not isinstance(receipt.get("configHash"), str):
+            raise _LaunchError("UNKNOWN_LAUNCH_RESULT")
+        if receipt["configHash"] != config_hash:
             raise _LaunchError("CONFIG_CHANGED")
         result = _sanitize_result(receipt.get("result"), receipt=True)
         if result is None:
@@ -611,7 +653,9 @@ def _inspect_existing_attempt(state_directory, task_id, arm_id, config_hash):
     claim = _read_state_json(claim_path)
     if claim is None:
         return None
-    if claim.get("version") != VERSION or claim.get("configHash") != config_hash:
+    if claim.get("version") != VERSION or not isinstance(claim.get("configHash"), str):
+        raise _LaunchError("UNKNOWN_LAUNCH_RESULT")
+    if claim["configHash"] != config_hash:
         raise _LaunchError("CONFIG_CHANGED")
     raise _LaunchError("UNKNOWN_LAUNCH_RESULT")
 
@@ -636,7 +680,7 @@ def _fsync_directory(path):
         os.close(fd)
 
 
-def _atomic_write_json(target_path, directory, payload_obj):
+def _atomic_write_json(target_path, directory, payload_obj, *, raise_on_space=False):
     body = json.dumps(payload_obj, separators=(",", ":"), ensure_ascii=True).encode("ascii")
     key = os.path.basename(target_path)
     temporary = os.path.join(directory, key + ".tmp-" + str(os.getpid()) + "-" + str(time.time_ns()))
@@ -659,7 +703,9 @@ def _atomic_write_json(target_path, directory, payload_obj):
         except OSError:
             pass
         return True
-    except OSError:
+    except OSError as exc:
+        if raise_on_space and exc.errno in {errno.ENOSPC, errno.EDQUOT}:
+            raise _LaunchError("STATE_DISK_SPACE_LOW") from exc
         return False
     finally:
         if fd is not None:
@@ -674,45 +720,53 @@ def _atomic_write_json(target_path, directory, payload_obj):
 
 
 def _create_claim(claim_path, state_directory, config_hash):
+    temporary = claim_path + f".tmp-{os.getpid()}-{time.time_ns()}"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    linked = False
     try:
-        fd = os.open(claim_path, flags, 0o600)
-    except FileExistsError:
-        return False
-    except OSError as exc:
-        raise _LaunchError("CLAIM_CREATE_FAILED") from exc
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != _current_uid():
-            raise _LaunchError("CLAIM_CREATE_FAILED")
         body = json.dumps({"version": VERSION, "configHash": config_hash},
                           separators=(",", ":"), ensure_ascii=True).encode("ascii")
-        _write_all(fd, body)
-        os.fsync(fd)
-    except _LaunchError:
-        raise
-    except OSError as exc:
-        raise _LaunchError("CLAIM_CREATE_FAILED") from exc
-    finally:
-        os.close(fd)
-    try:
+        fd = os.open(temporary, flags, 0o600)
+        try:
+            _write_all(fd, body)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        try:
+            os.link(temporary, claim_path, follow_symlinks=False)
+        except FileExistsError:
+            return False
+        linked = True
         _fsync_directory(state_directory)
     except OSError as exc:
-        raise _LaunchError("CLAIM_CREATE_FAILED") from exc
+        if linked:
+            try:
+                os.unlink(claim_path)
+            except OSError as cleanup_error:
+                raise _LaunchError("UNKNOWN_LAUNCH_RESULT") from cleanup_error
+        code = "STATE_DISK_SPACE_LOW" if exc.errno in {errno.ENOSPC, errno.EDQUOT} else "CLAIM_CREATE_FAILED"
+        raise _LaunchError(code) from exc
+    finally:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
     return True
 
 
-def _write_receipt(receipt_path, state_directory, config_hash, result):
+def _write_receipt(receipt_path, state_directory, config_hash, result, *, supervisor_key=None):
     safe_result = _sanitize_result(result, receipt=True)
     if safe_result is None:
         return False
-    return _atomic_write_json(receipt_path, state_directory, {
+    payload = {
         "version": VERSION,
         "configHash": config_hash,
         "result": safe_result,
-    })
+    }
+    if supervisor_key:
+        payload["supervisorKey"] = supervisor_key
+    return _atomic_write_json(receipt_path, state_directory, payload)
 
 
 def _lock_filename(gpu_uuid):
@@ -720,39 +774,37 @@ def _lock_filename(gpu_uuid):
     return ".gpu-" + digest + ".lock"
 
 
-def _acquire_gpu_locks(lock_directory, gpu_uuids, *, shared=False):
+def _acquire_gpu_locks(lock_directories, gpu_uuids, *, shared=False, state_directory=None):
     lock_module = _require_fcntl()
     handles = []
+    directories = (lock_directories,) if isinstance(lock_directories, str) else lock_directories
+    ordered_uuids = sorted(gpu_uuids, key=_lock_filename)
     try:
-        for gpu_uuid in sorted(gpu_uuids, key=lambda item: hashlib.sha256(item.encode("utf-8")).hexdigest()):
-            path = os.path.join(lock_directory, _lock_filename(gpu_uuid))
-            flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0)
-            if hasattr(os, "O_NOFOLLOW"):
-                flags |= os.O_NOFOLLOW
-            fd = os.open(path, flags, 0o600)
-            try:
-                info = os.fstat(fd)
-                if not stat.S_ISREG(info.st_mode) or info.st_uid != _current_uid():
-                    raise _LaunchError("GPU_LOCK_INVALID")
-                try:
-                    lock_module.flock(fd, (lock_module.LOCK_SH if shared else lock_module.LOCK_EX) | lock_module.LOCK_NB)
-                except (BlockingIOError, PermissionError) as exc:
-                    raise _GpuLockBusy() from exc
-                except OSError as exc:
-                    if exc.errno in {11, 13, 35}:
-                        raise _GpuLockBusy() from exc
-                    raise _LaunchError("GPU_LOCK_FAILED") from exc
+        for directory in sorted(directories):
+            if state_directory is not None and directory != os.path.realpath(state_directory):
+                # tmpfiles respects a locked runtime directory, including after the waiter exits.
+                flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+                fd = os.open(directory, flags)
                 handles.append((fd, lock_module))
-            except Exception:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-                raise
+                _flock_gpu_nonblocking(fd, lock_module.LOCK_SH)
+            for gpu_uuid in ordered_uuids:
+                fd = _sharing_lock(directory, _lock_filename(gpu_uuid))
+                handles.append((fd, lock_module))
+                _flock_gpu_nonblocking(fd, lock_module.LOCK_SH if shared else lock_module.LOCK_EX)
         return handles
     except Exception:
         _close_gpu_locks(handles)
         raise
+
+
+def _flock_gpu_nonblocking(fd, mode):
+    locks = _require_fcntl()
+    try:
+        locks.flock(fd, mode | locks.LOCK_NB)
+    except OSError as exc:
+        if exc.errno in {errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK}:
+            raise _GpuLockBusy() from exc
+        raise _LaunchError("GPU_LOCK_FAILED") from exc
 
 
 def _is_gpu_locked(lock_directory, gpu_uuid):
@@ -766,15 +818,20 @@ def _is_gpu_locked(lock_directory, gpu_uuid):
     fd = None
     try:
         fd = os.open(path, flags)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != _current_uid() or stat.S_IMODE(info.st_mode) != 0o600:
+            return True
         try:
             _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
             return False
         except (BlockingIOError, PermissionError):
             return True
-        except OSError as exc:
-            return exc.errno in {11, 13, 35}
-    except OSError:
+        except OSError:
+            return True
+    except FileNotFoundError:
         return False
+    except OSError:
+        return True
     finally:
         if fd is not None:
             try:
@@ -798,7 +855,7 @@ def _sharing_prefix(sharing):
 def _sharing_lock(state_directory, name):
     fd = os.open(os.path.join(state_directory, name), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
     info = os.fstat(fd)
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != _current_uid():
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != _current_uid() or stat.S_IMODE(info.st_mode) != 0o600:
         os.close(fd)
         raise _LaunchError("GPU_LOCK_INVALID")
     return fd
@@ -858,7 +915,9 @@ def _sharing_occupancy(state_directory, sharing):
         try:
             try:
                 locks.flock(fd, locks.LOCK_EX | locks.LOCK_NB)
-            except BlockingIOError:
+            except OSError as exc:
+                if exc.errno not in {errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK}:
+                    raise
                 data = _read_sharing_slot_data(slot_path, fd)
                 ready = False
                 status_path = data.get("statusPath")
@@ -880,36 +939,59 @@ def _sharing_occupancy(state_directory, sharing):
                     if _pid_is_alive(pid) and isinstance(started_epoch, (int, float)):
                         ready = (time.time() - float(started_epoch)) >= grace_seconds
                 gpu_hash = name[len(prefix):].rsplit("-", 1)[0]
-                occupied.setdefault(gpu_hash, []).append({"name": name, "ready": ready})
+                admission_id = data.get("admissionId")
+                identity = admission_id if isinstance(admission_id, str) else (slot_path,)
+                occupied.setdefault(gpu_hash, []).append({"name": name, "ready": ready, "identity": identity})
         finally:
             os.close(fd)
     return occupied
 
 
-def _sharing_candidate_allowed(state_directory, request, gpu_uuid):
-    sharing = request.get("gpuSharing")
-    if not sharing:
-        return True
-    occupied = _sharing_occupancy(state_directory, sharing)
-    here = occupied.get(hashlib.sha256(gpu_uuid.encode()).hexdigest(), [])
-    return (len(here) < sharing["maxWorkersPerDevice"] and all(slot["ready"] for slot in here)
+def _combined_sharing_occupancy(directories, sharing):
+    occupied = {}
+    for directory in directories:
+        for gpu_hash, slots in _sharing_occupancy(directory, sharing).items():
+            unique = occupied.setdefault(gpu_hash, {})
+            for slot in slots:
+                ready, names = unique.get(slot["identity"], (True, set()))
+                unique[slot["identity"]] = ready and slot["ready"], names | {slot["name"]}
+    return occupied
+
+
+def _sharing_slot_available(occupied, sharing, gpu_hash):
+    here = occupied.get(gpu_hash, {})
+    return (len(here) < sharing["maxWorkersPerDevice"] and all(ready for ready, _names in here.values())
             and (bool(here) or len(occupied) < sharing["maxDevices"]))
 
 
-def _acquire_shared_gpu_locks(state_directory, request):
+def _sharing_candidate_allowed(directories, request, gpu_uuid):
+    sharing = request.get("gpuSharing")
+    if not sharing:
+        return True
+    if isinstance(directories, str):
+        directories = (directories,)
+    occupied = _combined_sharing_occupancy(directories, sharing)
+    return _sharing_slot_available(occupied, sharing, hashlib.sha256(gpu_uuid.encode()).hexdigest())
+
+
+def _acquire_shared_gpu_locks(lock_directories, request, *, state_directory=None):
     locks = _require_fcntl()
     sharing = request["gpuSharing"]
     gpu_uuid = request["_gpuUuids"][0]
-    control = _sharing_lock(state_directory, _sharing_prefix(sharing) + ".control")
+    directories = (lock_directories,) if isinstance(lock_directories, str) else tuple(sorted(lock_directories))
+    controls = []
     handles = []
     try:
-        locks.flock(control, locks.LOCK_EX)
-        if not _sharing_candidate_allowed(state_directory, request, gpu_uuid):
-            raise _GpuLockBusy()
-        handles = _acquire_gpu_locks(state_directory, [gpu_uuid], shared=True)
-        occupied = _sharing_occupancy(state_directory, sharing)
+        for directory in directories:
+            fd = _sharing_lock(directory, _sharing_prefix(sharing) + ".control")
+            controls.append((fd, locks))
+            locks.flock(fd, locks.LOCK_EX)
+        occupied = _combined_sharing_occupancy(directories, sharing)
         gpu_hash = hashlib.sha256(gpu_uuid.encode()).hexdigest()
-        used = {slot["name"] for slot in occupied.get(gpu_hash, [])}
+        if not _sharing_slot_available(occupied, sharing, gpu_hash):
+            raise _GpuLockBusy()
+        handles = _acquire_gpu_locks(directories, [gpu_uuid], shared=True, state_directory=state_directory)
+        used = {name for _ready, names in occupied.get(gpu_hash, {}).values() for name in names}
         status_path = next(
             (s["path"] for s in request.get("sources", []) if isinstance(s, dict) and s.get("kind") == "status_json"),
             None,
@@ -918,34 +1000,41 @@ def _acquire_shared_gpu_locks(state_directory, request):
             name = _sharing_prefix(sharing) + "-" + gpu_hash + "-" + str(slot) + ".slot"
             if name in used:
                 continue
-            slot_path = os.path.join(state_directory, name)
-            fd = _sharing_lock(state_directory, name)
-            try:
-                locks.flock(fd, locks.LOCK_EX | locks.LOCK_NB)
-                data = {
-                    "gpuUuid": gpu_uuid,
-                    "pid": None,
-                    "statusPath": status_path,
-                    "startedAtEpoch": time.time(),
-                }
-                encoded = json.dumps(data, separators=(",", ":")).encode("utf-8")
-                os.lseek(fd, 0, os.SEEK_SET)
+            slot_paths = []
+            data = {
+                "gpuUuid": gpu_uuid,
+                "admissionId": str(uuid.uuid4()),
+                "pid": None,
+                "statusPath": status_path,
+                "startedAtEpoch": time.time(),
+            }
+            encoded = json.dumps(data, separators=(",", ":")).encode("utf-8")
+            for directory in directories:
+                slot_path = os.path.join(directory, name)
+                fd = _sharing_lock(directory, name)
+                handles.append((fd, locks))
+                _flock_gpu_nonblocking(fd, locks.LOCK_EX)
                 os.ftruncate(fd, 0)
                 _write_all(fd, encoded)
                 os.fsync(fd)
-                _atomic_write_json(_sharing_meta_path(slot_path), os.path.dirname(slot_path), data)
-                request["_sharingSlotPath"] = slot_path
-                handles.append((fd, locks))
-                return handles
-            except Exception:
-                os.close(fd)
-                raise
+                _atomic_write_json(_sharing_meta_path(slot_path), directory, data)
+                slot_paths.append(slot_path)
+            request["_sharingSlotPaths"] = slot_paths
+            return handles
         raise _GpuLockBusy()
     except Exception:
         _close_gpu_locks(handles)
         raise
     finally:
-        os.close(control)
+        _close_gpu_locks(controls)
+
+
+def _state_disk_ready(state_directory):
+    if not hasattr(os, "statvfs"):
+        return True
+    info = os.statvfs(state_directory)
+    return (info.f_bavail * (info.f_frsize or info.f_bsize) >= 4 * 1024**2
+            and (info.f_files == 0 or info.f_favail >= 8))
 
 
 def _output_disk_ready(request):
@@ -1207,64 +1296,124 @@ def _build_launch_argv_and_env(request, script):
 
 
 def _write_supervisor_script(state_directory):
-    """Write a minimal detached supervisor script that owns GPU locks and records real exit codes."""
-    code = (
-        "import datetime, json, os, subprocess, sys, time\n"
-        "def main():\n"
-        "    meta_path = sys.argv[1]\n"
-        "    with open(meta_path, 'r', encoding='utf-8') as s:\n"
-        "        meta = json.load(s)\n"
-        "    try:\n"
-        "        os.unlink(meta_path)\n"
-        "    except OSError:\n"
-        "        pass\n"
-        "    log_fd = int(meta['logFd'])\n"
-        "    ready_fd = int(meta['readyFd'])\n"
-        "    exit_path = meta['exitPath']\n"
-        "    log_stream = os.fdopen(log_fd, 'ab', buffering=0, closefd=True)\n"
-        "    try:\n"
-        "        child = subprocess.Popen(\n"
-        "            meta['argv'], shell=False, cwd=meta['cwd'],\n"
-        "            stdin=subprocess.DEVNULL, stdout=log_stream, stderr=subprocess.STDOUT,\n"
-        "            start_new_session=True, close_fds=True, env=meta['env'],\n"
-        "        )\n"
-        "    except Exception as exc:\n"
-        "        try:\n"
-        "            os.write(ready_fd, json.dumps({'ok': False, 'error': str(exc)}).encode('utf-8'))\n"
-        "        finally:\n"
-        "            os.close(ready_fd)\n"
-        "            log_stream.close()\n"
-        "        return 1\n"
-        "    log_stream.close()\n"
-        "    try:\n"
-        "        os.write(ready_fd, json.dumps({'ok': True, 'pid': child.pid}).encode('utf-8'))\n"
-        "    finally:\n"
-        "        os.close(ready_fd)\n"
-        "    rc = child.wait()\n"
-        "    tmp = exit_path + '.tmp-' + str(os.getpid())\n"
-        "    body = json.dumps({'version': 1, 'pid': child.pid, 'exitCode': rc, 'exitedAt': datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')}).encode('ascii')\n"
-        "    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)\n"
-        "    try:\n"
-        "        os.write(fd, body)\n"
-        "        os.fsync(fd)\n"
-        "    finally:\n"
-        "        os.close(fd)\n"
-        "    os.replace(tmp, exit_path)\n"
-        "    return 0\n"
-        "if __name__ == '__main__':\n"
-        "    raise SystemExit(main())\n"
-    ).encode("utf-8")
+    """Write the detached supervisor that owns GPU locks and records the child outcome."""
+    code = """\
+import datetime
+import errno
+import json
+import os
+import subprocess
+import sys
+import time
+
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')
+
+
+def write_all(fd, body):
+    while body:
+        written = os.write(fd, body)
+        if written <= 0:
+            raise OSError('short write')
+        body = body[written:]
+
+
+def publish_exit(exit_path, result):
+    directory = os.path.dirname(exit_path)
+    tmp = exit_path + '.tmp-' + str(os.getpid())
+    body = json.dumps(result, separators=(',', ':')).encode('ascii')
+    deadline = time.monotonic() + 9
+    delay = 0.1
+    while True:
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            try:
+                write_all(fd, body)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(tmp, exit_path)
+            try:
+                fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            except OSError:
+                pass
+            return True
+        except OSError as exc:
+            if exc.errno not in {errno.ENOSPC, errno.EDQUOT} or time.monotonic() >= deadline:
+                return False
+        finally:
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                pass
+        time.sleep(min(delay, max(0, deadline - time.monotonic())))
+        delay = min(delay * 2, 1)
+
+
+def acknowledge(fd, result):
+    try:
+        write_all(fd, json.dumps(result).encode('ascii'))
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def main():
+    meta_path = sys.argv[1]
+    with open(meta_path, encoding='utf-8') as stream:
+        meta = json.load(stream)
+    try:
+        os.unlink(meta_path)
+    except OSError:
+        pass
+    ready_fd = int(meta['readyFd'])
+    with os.fdopen(int(meta['logFd']), 'ab', buffering=0) as log:
+        try:
+            child = subprocess.Popen(
+                meta['argv'], shell=False, cwd=meta['cwd'], env=meta['env'],
+                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                start_new_session=True, close_fds=True,
+            )
+        except OSError:
+            acknowledge(ready_fd, {'ok': False})
+            return 1
+    started_at = now()
+    acknowledge(ready_fd, {'ok': True, 'pid': child.pid, 'startedAt': started_at})
+    rc = child.wait()
+    return 0 if publish_exit(meta['exitPath'], {
+        'version': 1, 'configHash': meta['configHash'], 'pid': child.pid,
+        'exitCode': rc, 'startedAt': started_at, 'exitedAt': now(),
+    }) else 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
+""".encode("utf-8")
     digest = hashlib.sha256(code).hexdigest()[:16]
     script_path = os.path.join(state_directory, ".tm-supervisor-" + digest + ".py")
     if not os.path.exists(script_path):
         tmp = script_path + ".tmp-" + str(os.getpid()) + "-" + str(time.time_ns())
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
-            _write_all(fd, code)
-            os.fsync(fd)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            try:
+                _write_all(fd, code)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(tmp, script_path)
         finally:
-            os.close(fd)
-        os.replace(tmp, script_path)
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
     return script_path
 
 
@@ -1280,88 +1429,79 @@ def _update_sharing_slot_pid(slot_path, pid):
             stream.flush()
             os.fsync(stream.fileno())
         _atomic_write_json(_sharing_meta_path(slot_path), os.path.dirname(slot_path), data)
-    except OSError:
+    except (OSError, ValueError, TypeError):
         pass
 
 
 def _spawn_process(request, script, cwd, log_fd, boot, gpu_lock_fds, state_directory=None):
     argv, process_env = _build_launch_argv_and_env(request, script)
-
+    started_at = None
     if request.get("useSupervisor") and state_directory:
-        # Thin supervisor wrapper owns the GPU lock FDs and records real exit code without
-        # leaking flock FDs into the user's training process or its descendants.
+        # The supervisor inherits GPU locks; the training child receives only its log streams.
         sup_script = _write_supervisor_script(state_directory)
         exit_path = _exit_receipt_path(state_directory, request["taskId"], request["armId"])
         ready_r, ready_w = os.pipe()
         meta_path = os.path.join(state_directory, f".sup-meta-{os.getpid()}-{time.time_ns()}.json")
-        _atomic_write_json(meta_path, state_directory, {
-            "argv": argv,
-            "cwd": cwd,
-            "env": process_env,
-            "logFd": log_fd,
-            "readyFd": ready_w,
-            "exitPath": exit_path,
-        })
-        pass_fds = tuple(list(gpu_lock_fds) + [log_fd, ready_w])
         try:
-            subprocess.Popen(
-                [sys.executable or "/usr/bin/python3", "-I", "-S", "-B", sup_script, meta_path],
-                shell=False,
-                cwd=cwd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-                close_fds=True,
-                pass_fds=pass_fds,
-            )
-        except Exception:
-            os.close(ready_r)
-            os.close(ready_w)
-            os.close(log_fd)
             try:
-                os.unlink(meta_path)
-            except OSError:
-                pass
-            raise
-        os.close(ready_w)
-        os.close(log_fd)
-        try:
-            raw = os.read(ready_r, 4096)
+                if not _atomic_write_json(meta_path, state_directory, {
+                    "argv": argv,
+                    "cwd": cwd,
+                    "env": process_env,
+                    "logFd": log_fd,
+                    "readyFd": ready_w,
+                    "exitPath": exit_path,
+                    "configHash": request["configHash"],
+                }, raise_on_space=True):
+                    raise _LaunchError("PROCESS_SPAWN_FAILED")
+                supervisor = subprocess.Popen(
+                    [sys.executable or "/usr/bin/python3", "-I", "-S", "-B", sup_script, meta_path],
+                    shell=False, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True,
+                    pass_fds=tuple(list(gpu_lock_fds) + [log_fd, ready_w]),
+                )
+            except BaseException:
+                try:
+                    os.unlink(meta_path)
+                except OSError:
+                    pass
+                raise
+            finally:
+                os.close(ready_w)
+            try:
+                request["_supervisorKey"] = _process_key(_probe(), supervisor.pid, boot)
+                if not select.select([ready_r], [], [], 5)[0]:
+                    raise _LaunchError("UNKNOWN_LAUNCH_RESULT")
+                reply = json.loads(os.read(ready_r, 4096).decode("ascii"))
+            except _LaunchError:
+                raise
+            except Exception as exc:
+                raise _LaunchError("UNKNOWN_LAUNCH_RESULT") from exc
         finally:
             os.close(ready_r)
-        try:
-            reply = json.loads(raw.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError) as exc:
-            raise _LaunchError("PROCESS_SPAWN_FAILED") from exc
-        if not isinstance(reply, dict) or not reply.get("ok"):
+        if not isinstance(reply, dict) or type(reply.get("ok")) is not bool:
+            raise _LaunchError("UNKNOWN_LAUNCH_RESULT")
+        if not reply["ok"]:
             raise _LaunchError("PROCESS_SPAWN_FAILED")
         pid = reply.get("pid")
+        started_at = reply.get("startedAt")
     else:
-        log_stream = os.fdopen(log_fd, "ab", buffering=0, closefd=True)
-        try:
-            child = subprocess.Popen(
-                argv,
-                shell=False,
-                cwd=cwd,
-                stdin=subprocess.DEVNULL,
-                stdout=log_stream,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-                close_fds=True,
-                pass_fds=tuple(gpu_lock_fds),
-                env=process_env,
-            )
-        finally:
-            log_stream.close()
+        child = subprocess.Popen(
+            argv, shell=False, cwd=cwd, stdin=subprocess.DEVNULL,
+            stdout=log_fd, stderr=subprocess.STDOUT, start_new_session=True, close_fds=True,
+            pass_fds=tuple(gpu_lock_fds), env=process_env,
+        )
         pid = child.pid
 
-    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
-        raise _LaunchError("PROCESS_SPAWN_FAILED")
-    process_key = _process_key(_probe(), pid, boot)
-    if request.get("_sharingSlotPath") and state_directory:
-        _update_sharing_slot_pid(request["_sharingSlotPath"], pid)
-    return _payload("started", pid=pid, process_key=process_key, started_at=_started_at())
+    if type(pid) is not int or pid <= 0:
+        raise _LaunchError("UNKNOWN_LAUNCH_RESULT")
+    try:
+        process_key = _process_key(_probe(), pid, boot)
+    except Exception as exc:
+        raise _LaunchError("UNKNOWN_LAUNCH_RESULT") from exc
+    for slot_path in request.get("_sharingSlotPaths", ()):
+        _update_sharing_slot_pid(slot_path, pid)
+    return _payload("started", pid=pid, process_key=process_key, started_at=started_at or _started_at())
 
 
 def launch_task(request):
@@ -1379,20 +1519,22 @@ def launch_task(request):
             if normalized.get("stateDir")
             else _state_directory(canonical_hosts[0])
         )
-        lock_directory = _runtime_lock_dir() if normalized.get("useLocalLocks") else state_directory
-
         existing = _inspect_existing_attempt(
             state_directory, normalized["taskId"], normalized["armId"], normalized["configHash"])
         if existing is not None:
             return existing
+        if not _state_disk_ready(state_directory):
+            return _failed("STATE_DISK_SPACE_LOW")
 
         hosts, tasks, cwd, script, log_path = _canonical_scope(normalized, probe)
         if not _output_disk_ready(normalized) or not _gpus_idle(probe, normalized):
             return _busy()
 
         try:
-            locks = (_acquire_shared_gpu_locks(lock_directory, normalized) if normalized.get("gpuSharing")
-                     else _acquire_gpu_locks(lock_directory, normalized["_gpuUuids"]))
+            directories = _gpu_lock_directories(state_directory, create=True)
+            locks = (_acquire_shared_gpu_locks(directories, normalized, state_directory=state_directory)
+                     if normalized.get("gpuSharing") else
+                     _acquire_gpu_locks(directories, normalized["_gpuUuids"], state_directory=state_directory))
         except _GpuLockBusy:
             return _busy()
         boot = None
@@ -1408,6 +1550,8 @@ def launch_task(request):
                 return scan_result
             if not _output_disk_ready(normalized) or not _gpus_idle(probe, normalized):
                 return _busy()
+            if not _state_disk_ready(state_directory):
+                return _failed("STATE_DISK_SPACE_LOW")
 
             hosts, tasks, cwd, script, log_path = _canonical_scope(normalized, probe)
             log_fd = _open_append_log(probe, log_path, hosts, tasks)
@@ -1425,19 +1569,33 @@ def launch_task(request):
                     normalized, script, cwd, log_fd, boot,
                     [fd for fd, _lock_module in locks],
                     state_directory=state_directory)
-                log_fd = None
             except _LaunchError:
                 raise
+            except OSError as exc:
+                code = "STATE_DISK_SPACE_LOW" if exc.errno in {errno.ENOSPC, errno.EDQUOT} else "PROCESS_SPAWN_FAILED"
+                raise _LaunchError(code) from exc
             except Exception as exc:
                 raise _LaunchError("PROCESS_SPAWN_FAILED") from exc
 
-            if not _write_receipt(
-                    receipt_path, state_directory, normalized["configHash"], result):
+            try:
+                written = _write_receipt(receipt_path, state_directory, normalized["configHash"], result,
+                                         supervisor_key=normalized.get("_supervisorKey"))
+            except Exception:
+                written = False
+            if not written:
                 return _failed("UNKNOWN_LAUNCH_RESULT")
             return result
         except _LaunchError as exc:
             if not claim_created:
                 raise
+            if exc.error_code == "UNKNOWN_LAUNCH_RESULT":
+                return _failed(exc.error_code)
+            if exc.error_code == "STATE_DISK_SPACE_LOW":
+                try:
+                    os.unlink(claim_path)
+                except OSError:
+                    return _failed("UNKNOWN_LAUNCH_RESULT")
+                return _failed(exc.error_code)
             failure = _failed(exc.error_code)
             claim_path, receipt_path = _attempt_paths(
                 state_directory, normalized["taskId"], normalized["armId"])
@@ -1454,6 +1612,8 @@ def launch_task(request):
             _close_gpu_locks(locks)
     except _LaunchError as exc:
         return _failed(exc.error_code)
+    except OSError as exc:
+        return _failed("STATE_DISK_SPACE_LOW" if exc.errno in {errno.ENOSPC, errno.EDQUOT} else "LAUNCH_INTERNAL_ERROR")
     except Exception:
         return _failed("LAUNCH_INTERNAL_ERROR")
 

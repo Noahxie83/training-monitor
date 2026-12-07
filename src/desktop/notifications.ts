@@ -40,6 +40,25 @@ function posixQuote(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
+export function buildManagedTmuxAttachRemoteCommand(sessionName: string): string {
+  if (!/^tm-wait-[a-f0-9]{40}$/.test(sessionName)) throw new TypeError('INVALID_TMUX_SESSION');
+  const attach = [
+    'export LC_ALL=C LANG=C;',
+    'u=$(id -u) || exit 1;',
+    'private_dir() { [ -d "$1" ] && [ "$(realpath -e -- "$1" 2>/dev/null)" = "$1" ] &&',
+    '[ "$(stat -c "%u:%a" -- "$1" 2>/dev/null)" = "$u:700" ]; };',
+    'p=/tmp/training-monitor-$u; r=/run/user/$u; x=${XDG_RUNTIME_DIR%/};',
+    'if private_dir "$r"; then r=$r/training-monitor; else r=; fi;',
+    'if [ "$x/training-monitor" != "$r" ] && private_dir "$x"; then x=$x/training-monitor; else x=; fi;',
+    'for d in "$p" "$r" "$x"; do [ -n "$d" ] || continue; s=$d/tmux.sock;',
+    'if [ "${#s}" -lt 108 ] && private_dir "$d" &&',
+    '[ -S "$s" ] && [ ! -L "$s" ] && [ "$(stat -c %u -- "$s" 2>/dev/null)" = "$u" ] &&',
+    'tmux -S "$s" has-session -t "=$1" 2>/dev/null; then',
+    'exec tmux -S "$s" attach-session -t "=$1"; fi; done; exit 1',
+  ].join(' ');
+  return `sh -c ${posixQuote(attach)} _ ${posixQuote(sessionName)}`;
+}
+
 function sshTargetArgs(host: HostRegistration): string[] {
   if (host.target.kind !== 'ssh') return [];
   if (host.target.alias) return [host.target.alias];
@@ -69,12 +88,8 @@ export function buildHelperCommand(
   if (kind === 'tmux_attach') {
     const targetSession = sessionName || 'main';
     const managed = /^tm-wait-[a-f0-9]{40}$/.test(targetSession);
-    const attach = 'd=/tmp/training-monitor-$(id -u); ' +
-      'case "$XDG_RUNTIME_DIR" in /*) if [ "${#XDG_RUNTIME_DIR}" -lt 70 ] && ' +
-      '[ -S "$XDG_RUNTIME_DIR/training-monitor/tmux.sock" ]; then d="$XDG_RUNTIME_DIR/training-monitor"; fi;; esac; ' +
-      'exec tmux -S "$d/tmux.sock" attach -t "$1"';
     const remoteCmd = managed
-      ? `sh -c ${posixQuote(attach)} _ ${posixQuote(targetSession)}`
+      ? buildManagedTmuxAttachRemoteCommand(targetSession)
       : `tmux attach -t ${posixQuote(targetSession)}`;
     if (host.target.kind === 'ssh') return `ssh -t ${sshArgs.join(' ')} ${posixQuote(remoteCmd)}`;
     if (host.target.kind === 'wsl') return `wsl -d ${posixQuote(host.target.distribution)} -- ${remoteCmd}`;

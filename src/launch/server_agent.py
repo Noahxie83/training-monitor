@@ -11,13 +11,14 @@ import io
 import json
 import math
 import os
+import random
 import re
 import shutil
+import socket
 import stat
 import subprocess
 import sys
 import time
-import traceback
 import types
 import uuid
 
@@ -29,7 +30,6 @@ MAX_SOURCE_BYTES = 4 * 1024 * 1024
 MAX_GPU_CSV_BYTES = 16 * 1024
 MAX_JOB_FILES = 256
 GC_TTL_SECONDS = 7 * 24 * 60 * 60
-GC_ORPHAN_LOCK_TTL_SECONDS = 24 * 60 * 60
 GC_KEEP_WORKERS = 3
 MAX_DIAG_LOG_BYTES = 64 * 1024
 DEFAULT_MAX_RETRIES = 3
@@ -37,6 +37,11 @@ DEFAULT_RETRY_BACKOFF_SECONDS = 10
 MAX_RETRY_BACKOFF_SECONDS = 300
 IDLE_GAP_SECONDS = 15
 POLL_SECONDS = 5
+MANAGER_BUDGET_SECONDS = 11
+WATCHER_START_GRACE_SECONDS = 25
+MAX_WATCHER_REPAIRS = 3
+EXIT_RECEIPT_GRACE_SECONDS = 20
+WATCHER_GENERATION_ENV = "TRAINING_MONITOR_WATCHER_GENERATION"
 STATE_DIRECTORY = ".training-monitor-autostart"
 REQUEST_B64 = "__MONITOR_REQUEST_B64__"
 LAUNCHER_SOURCE_B64 = "__LAUNCHER_SOURCE_B64__"
@@ -50,6 +55,8 @@ _DEVICE_ID = re.compile(r"GPU (?:0|[1-9][0-9]{0,3})\Z")
 _ACTIVE_STATES = {"waiting", "countdown", "blocked", "starting"}
 _TERMINAL_STATES = {"started", "failed", "cancelled"}
 _ALL_STATES = _ACTIVE_STATES | _TERMINAL_STATES | {"missing"}
+_WATCHER_REPAIR_CODES = {"SERVER_WAITER_LOST", "SERVER_WAITER_START_FAILED", "SERVER_WAITER_REPAIR_PENDING"}
+_UNFENCED = object()
 
 
 def _python_executable():
@@ -57,11 +64,13 @@ def _python_executable():
 
 
 class _AgentError(Exception):
-    def __init__(self, error_code, message=None, error_params=None):
+    def __init__(self, error_code, message=None, error_params=None, *, unconfirmed=False, permanent=False):
         super().__init__(error_code)
         self.error_code = error_code
         self.message = message
         self.error_params = error_params
+        self.unconfirmed = unconfirmed
+        self.permanent = permanent
 
 
 def _monotonic():
@@ -131,46 +140,175 @@ def _worker_source_name(source):
     return ".server-worker-v1-" + digest + ".py"
 
 
-def _runtime_socket_dir(uid):
-    """Short local-tmpfs directory for tmux.sock and locks (avoids NFS and 108-byte sun_path limit)."""
-    xdg_runtime = os.environ.get("XDG_RUNTIME_DIR")
-    candidates = []
-    if xdg_runtime and os.path.isabs(xdg_runtime) and len(xdg_runtime) < 70:
-        candidates.append(os.path.join(xdg_runtime, "training-monitor"))
-    candidates.append(f"/tmp/training-monitor-{uid}")
-    for candidate in candidates:
-        try:
-            try:
-                info = os.lstat(candidate)
-            except FileNotFoundError:
-                os.makedirs(candidate, mode=0o700, exist_ok=True)
-                os.chmod(candidate, 0o700)
-                info = os.lstat(candidate)
-            if not stat.S_ISLNK(info.st_mode) and stat.S_ISDIR(info.st_mode) and info.st_uid == uid:
-                return candidate
-        except OSError:
-            continue
+def _runtime_path(uid):
     return f"/tmp/training-monitor-{uid}"
 
 
-def _append_diag_log(state_root, text):
-    """Write bounded diagnostic error traces (<= 64 KiB) without ever raising."""
+def _legacy_runtime_roots(uid):
+    roots = [f"/run/user/{uid}"]
+    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg and os.path.isabs(xdg):
+        xdg = os.path.normpath(xdg)
+        if xdg not in roots:
+            roots.append(xdg)
+    return roots
+
+
+def _open_runtime_directory(path, uid, *, create=False, private=True):
+    """Walk trusted ancestors without following symlinks, including during mkdir."""
+    if not os.path.isabs(path) or os.path.normpath(path) != path or path.startswith("//"):
+        raise _AgentError("RUNTIME_DIRECTORY_INVALID")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open("/", flags)
+    parts = path.split("/")[1:]
     try:
-        path = _diag_log_path(state_root)
-        entry = f"[{_iso_now()}] {text.strip()}\n"
-        existing = ""
-        if os.path.exists(path):
-            with open(path, "r", encoding="utf-8", errors="replace") as stream:
-                existing = stream.read(MAX_DIAG_LOG_BYTES)
-        combined = (existing + entry)[-MAX_DIAG_LOG_BYTES:]
-        tmp = path + f".tmp-{os.getpid()}"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        for index, part in enumerate(parts):
+            last = index == len(parts) - 1
+            if last and create:
+                try:
+                    os.mkdir(part, 0o700, dir_fd=fd)
+                except FileExistsError:
+                    pass
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+            info = os.fstat(fd)
+            if last and private:
+                valid = info.st_uid == uid and _mode_matches(info, 0o700)
+            else:
+                valid = info.st_uid in {0, uid} and (
+                    not info.st_mode & 0o022 or (info.st_uid == 0 and info.st_mode & stat.S_ISVTX))
+            if not valid:
+                raise _AgentError("RUNTIME_DIRECTORY_INVALID")
+        result, fd = fd, None
+        return result
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def _runtime_socket_dir(uid):
+    directory = _runtime_path(uid)
+    if len(os.fsencode(os.path.join(directory, "tmux.sock"))) >= 108:
+        raise _AgentError("RUNTIME_DIRECTORY_INVALID")
+    try:
+        os.close(_open_runtime_directory(directory, uid, create=True))
+    except OSError as exc:
+        raise _AgentError("RUNTIME_DIRECTORY_INVALID") from exc
+    return directory
+
+
+def _tmux_socket_candidates(uid, saved_socket):
+    canonical = _runtime_path(uid)
+    legacy_roots = _legacy_runtime_roots(uid)
+    allowed = {canonical, *(os.path.join(root, "training-monitor") for root in legacy_roots)}
+    if saved_socket is not None:
+        if (not isinstance(saved_socket, str) or os.path.basename(saved_socket) != "tmux.sock"
+                or os.path.dirname(saved_socket) not in allowed):
+            raise _AgentError("RUNTIME_DIRECTORY_INVALID")
+        directories = [os.path.dirname(saved_socket)]
+    else:
+        directories = list(dict.fromkeys([canonical, *(os.path.join(root, "training-monitor") for root in legacy_roots)]))
+    sockets = []
+    unknown = False
+    for directory in directories:
+        path = os.path.join(directory, "tmux.sock")
+        if len(os.fsencode(path)) >= 108:
+            unknown = True
+            continue
         try:
-            os.write(fd, combined.encode("utf-8"))
+            if directory != canonical:
+                os.close(_open_runtime_directory(os.path.dirname(directory), uid))
+            fd = _open_runtime_directory(directory, uid)
+        except FileNotFoundError:
+            unknown |= saved_socket is not None
+            continue
+        except _AgentError:
+            if saved_socket is not None:
+                raise
+            unknown = True
+            continue
+        except OSError as exc:
+            if saved_socket is not None and exc.errno in {errno.ELOOP, errno.ENOTDIR}:
+                raise _AgentError("RUNTIME_DIRECTORY_INVALID") from exc
+            unknown = True
+            continue
+        try:
+            info = os.stat("tmux.sock", dir_fd=fd, follow_symlinks=False)
+            if stat.S_ISSOCK(info.st_mode) and info.st_uid == uid:
+                sockets.append(path)
+            elif saved_socket is not None:
+                raise _AgentError("RUNTIME_DIRECTORY_INVALID")
+            else:
+                unknown = True
+        except FileNotFoundError:
+            pass
+        except OSError:
+            unknown = True
         finally:
             os.close(fd)
-        os.replace(tmp, path)
-    except OSError:
+    return sockets, unknown
+
+
+_STDERR_REASONS = {
+    "can't find session": "session missing",
+    "no server running": "no server running",
+    "no such file or directory": "no such file or directory",
+    "connection refused": "connection refused",
+    "permission denied": "permission denied",
+    "operation not permitted": "operation not permitted",
+    "duplicate session": "duplicate session",
+    "failed to connect to bus": "failed to connect to bus",
+    "could not be found": "unit not found",
+    "not loaded": "unit not loaded",
+    "already exists": "unit already exists",
+}
+
+
+def _diagnostic(state_root, backend, op, target, duration, code, stderr=b"", directory=None):
+    """Log only recognized stderr fragments, with a rate limit shared across invocations."""
+    if not state_root:
+        return
+    try:
+        import fcntl
+        error = (stderr or b"")[:1024].lower().decode("utf-8", "replace")
+        reason = next((safe for phrase, safe in _STDERR_REASONS.items() if phrase in error),
+                      "unrecognized stderr (redacted)" if error else "")
+        safe_target = target if re.fullmatch(r"tm-wait-[a-f0-9]{40}", target or "") else None
+        entry = {
+            "backend": backend, "directory": hashlib.sha256(os.fsencode(directory or state_root)).hexdigest()[:12],
+            "op": op, "target": safe_target, "durationMs": round(duration * 1000),
+            "code": code, "stderr": reason,
+        }
+        flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        fd = os.open(_diag_log_path(state_root), flags, 0o600)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or not _mode_matches(info, 0o600) or info.st_uid != os.geteuid():
+                return
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            now = time.time()
+            data = os.read(fd, MAX_DIAG_LOG_BYTES)
+            key = ("backend", "directory", "op", "target", "code", "stderr")
+            for line in reversed(data.splitlines()[-64:]):
+                try:
+                    previous = json.loads(line)
+                    if (now - previous["epoch"] < 60
+                            and all(previous.get(field) == entry[field] for field in key)):
+                        return
+                except (ValueError, TypeError, AttributeError, KeyError):
+                    continue
+            body = json.dumps({**entry, "epoch": now}, separators=(",", ":")).encode("ascii") + b"\n"
+            if len(data) + len(body) > MAX_DIAG_LOG_BYTES:
+                lines = data[len(data) // 2:].splitlines(keepends=True)[1:]
+                os.lseek(fd, 0, os.SEEK_SET)
+                os.ftruncate(fd, 0)
+                _write_all(fd, b"".join(lines) + body)
+            else:
+                _write_all(fd, body)
+        finally:
+            os.close(fd)
+    except (ImportError, OSError):
         pass
 
 
@@ -391,117 +529,184 @@ def _validate_launch_request(launcher, common):
     return normalized_request
 
 
-def _check_tmux():
+def _remaining(deadline, limit):
+    if deadline is None:
+        return limit
+    remaining = min(limit, deadline - _monotonic())
+    if remaining <= 0:
+        raise _AgentError("SERVER_WAIT_UNCONFIRMED", unconfirmed=True)
+    return remaining
+
+
+def _run_backend(command, deadline, limit=4):
+    return subprocess.run(
+        command, shell=False, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        env={**os.environ, "LC_ALL": "C", "LANG": "C", "LANGUAGE": "C"},
+        timeout=_remaining(deadline, limit), check=False,
+    )
+
+
+def _report_backend_error(state_root, backend, op, target, started, result=None, error=None, directory=None):
+    code = result.returncode if result is not None else (
+        error.errno if isinstance(error, OSError) else "timeout")
+    stderr = getattr(result if result is not None else error, "stderr", None)
+    _diagnostic(state_root, backend, op, target, _monotonic() - started, code, stderr, directory)
+
+
+def _check_tmux(*, deadline=None, state_root=None):
     executable = shutil.which("tmux") or "/usr/bin/tmux"
+    started = _monotonic()
     try:
-        result = subprocess.run(
-            [executable, "-V"],
-            shell=False,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            timeout=2,
-            check=False,
-        )
+        result = _run_backend([executable, "-V"], deadline)
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise _AgentError("TMUX_UNAVAILABLE") from exc
-    if result.returncode != 0:
-        raise _AgentError("TMUX_UNAVAILABLE")
+        _report_backend_error(state_root, "tmux", "version", None, started, error=exc)
+        if isinstance(exc, OSError) and exc.errno in {errno.ENOENT, errno.EACCES, errno.ENOEXEC}:
+            raise _AgentError("TMUX_UNAVAILABLE", "The tmux executable is missing or cannot run.") from exc
+        raise _AgentError("SERVER_WAIT_UNCONFIRMED", unconfirmed=True) from exc
     output = result.stdout.decode("utf-8", "replace").strip()
-    # Accept tmux next-* (git builds), 3.4.1, 3.3a, 2.1+, while rejecting < 2.1.
-    if re.match(r"^tmux\s+next-", output):
+    # Accept git builds and versions that support a multi-argument new-session command.
+    match = re.fullmatch(r"tmux\s+([0-9]+)\.([0-9]+)(?:\.[0-9]+)?[A-Za-z0-9._-]*", output)
+    supported = re.match(r"^tmux\s+next-", output) or (match and tuple(map(int, match.groups())) >= (2, 1))
+    if result.returncode == 0 and supported:
         return executable
-    match = re.match(r"^tmux\s+([0-9]+)\.([0-9]+)(?:\.[0-9]+)?[A-Za-z0-9._-]*$", output)
-    if not match or (int(match.group(1)), int(match.group(2))) < (2, 1):
-        raise _AgentError("TMUX_UNAVAILABLE")
-    return executable
+    _report_backend_error(state_root, "tmux", "version", None, started, result=result)
+    if result.returncode < 0:
+        raise _AgentError("SERVER_WAIT_UNCONFIRMED", unconfirmed=True)
+    raise _AgentError("TMUX_UNAVAILABLE", "The waiter requires a working tmux version 2.1 or newer.")
 
 
-def _check_systemd_run():
+def _check_systemd_run(*, deadline=None, state_root=None):
     executable = shutil.which("systemd-run")
-    if not executable:
+    systemctl = shutil.which("systemctl")
+    if not executable or not systemctl:
         return None
+    started = _monotonic()
     try:
-        result = subprocess.run(
-            [executable, "--user", "--version"],
-            shell=False,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=2,
-            check=False,
-        )
-        return executable if result.returncode == 0 else None
-    except (OSError, subprocess.TimeoutExpired):
-        return None
+        result = _run_backend([systemctl, "--user", "show", "-p", "Version", "--value"], deadline, 2)
+        if result.returncode == 0:
+            return executable
+        _report_backend_error(state_root, "systemd_run", "manager", None, started, result=result)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        _report_backend_error(state_root, "systemd_run", "manager", None, started, error=exc)
+    return None
 
 
-def _select_backend(tmux_executable=None):
-    """Choose tmux (preferred), or fall back automatically to systemd-run --user or setsid."""
+def _select_backend(tmux_executable=None, *, deadline=None, state_root=None):
+    """Negotiate a backend for a new record with no existing owner."""
     if tmux_executable:
         return "tmux", tmux_executable
-    try:
-        return "tmux", _check_tmux()
-    except _AgentError:
-        pass
-    systemd_bin = _check_systemd_run()
+    for attempt in range(2):
+        try:
+            check_deadline = min(deadline, _monotonic() + 1.5) if deadline else None
+            return "tmux", _check_tmux(deadline=check_deadline, state_root=state_root)
+        except _AgentError as exc:
+            if exc.error_code == "TMUX_UNAVAILABLE":
+                break
+            if attempt == 0:
+                _sleep(min(0.15, _remaining(deadline, 0.15)))
+    systemd_bin = _check_systemd_run(deadline=deadline, state_root=state_root)
     if systemd_bin:
         return "systemd_run", systemd_bin
     return "setsid", None
 
 
-def _tmux_base(executable, uid, state_root=None):
-    # Always keep tmux.sock on local tmpfs ($XDG_RUNTIME_DIR/training-monitor or /tmp/training-monitor-<uid>)
-    # to prevent NFS socket errors and sun_path > 108 byte truncation!
-    sock_dir = _runtime_socket_dir(uid)
-    return [executable, "-S", os.path.join(sock_dir, "tmux.sock"), "-f", "/dev/null"]
+def _tmux_base(executable, socket_path):
+    return [executable, "-S", socket_path, "-f", "/dev/null"]
 
 
-def _session_exists(executable, uid, session_name, state_root=None, backend="tmux", job_key=None):
-    if backend == "systemd_run":
-        systemctl = shutil.which("systemctl")
+def _tmux_probe(executable, socket_path, session_name, state_root, deadline):
+    started = _monotonic()
+    try:
+        result = _run_backend(_tmux_base(executable, socket_path) + ["has-session", "-t", "=" + session_name],
+                              deadline)
+    except (OSError, subprocess.TimeoutExpired, _AgentError) as exc:
+        _report_backend_error(state_root, "tmux", "has-session", session_name, started, error=exc,
+                              directory=os.path.dirname(socket_path))
+        return "unknown"
+    if result.returncode == 0:
+        return "alive"
+    stderr = (getattr(result, "stderr", b"") or b"")[:1024].lower()
+    if result.returncode == 1 and (
+            stderr.startswith(b"can't find session:") or stderr.startswith(b"no server running on ")
+            or (stderr.startswith(b"error connecting to ") and
+                stderr.rstrip().endswith((b"(no such file or directory)", b"(connection refused)")))):
+        return "missing"
+    _report_backend_error(state_root, "tmux", "has-session", session_name, started, result=result,
+                          directory=os.path.dirname(socket_path))
+    return "unknown"
+
+
+def _systemd_probe(session_name, state_root, deadline):
+    systemctl = shutil.which("systemctl")
+    started = _monotonic()
+    try:
         if not systemctl:
-            return False
-        try:
-            res = subprocess.run(
-                [systemctl, "--user", "is-active", "--quiet", session_name + ".service"],
-                shell=False, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                timeout=2, check=False,
-            )
-            return res.returncode == 0
-        except (OSError, subprocess.TimeoutExpired):
-            return False
+            raise FileNotFoundError(errno.ENOENT, "systemctl")
+        result = _run_backend([systemctl, "--user", "show", "-p", "ActiveState,LoadState",
+                               "--value", session_name + ".service"], deadline)
+    except (OSError, subprocess.TimeoutExpired, _AgentError) as exc:
+        _report_backend_error(state_root, "systemd_run", "show", session_name, started, error=exc)
+        return "unknown"
+    states = set(result.stdout.decode("ascii", "replace").split())
+    if result.returncode == 0 and states & {"active", "activating", "deactivating", "reloading"}:
+        return "alive"
+    normal_missing = result.returncode == 0 and states & {"inactive", "failed", "not-found"}
+    stderr = (getattr(result, "stderr", b"") or b"")[:1024].lower().strip()
+    missing_unit = result.returncode in {1, 4} and (
+        "not-found" in states or stderr == f"unit {session_name}.service could not be found.".encode("ascii"))
+    if normal_missing or missing_unit:
+        return "missing"
+    _report_backend_error(state_root, "systemd_run", "show", session_name, started, result=result)
+    return "unknown"
+
+
+def _probe_session_state(executable, uid, session_name, state_root=None, backend="tmux", job_key=None,
+                         *, socket_path=None, launcher=None, deadline=None):
+    if backend == "systemd_run":
+        return _systemd_probe(session_name, state_root, deadline)
     if backend == "setsid":
         if not state_root or not job_key:
-            return False
+            return "unknown"
         try:
-            with open(_waiter_pid_path(state_root, job_key), "r", encoding="utf-8") as stream:
-                info = json.load(stream)
-            pid = info.get("pid")
-            if isinstance(pid, int) and pid > 0:
-                os.kill(pid, 0)
-                return True
-        except (OSError, ValueError):
-            pass
-        return False
-    command = _tmux_base(executable, uid, state_root) + ["has-session", "-t", "=" + session_name]
+            identity = _read_json(_waiter_pid_path(state_root, job_key), launcher or _lightweight_launcher())
+        except (_AgentError, OSError):
+            return "unknown"
+        if identity is None:
+            return "missing"
+        return _probe_process_identity(identity)
+    if backend != "tmux":
+        return "unknown"
+    sockets, unknown = _tmux_socket_candidates(uid, socket_path)
+    if not sockets:
+        return "unknown" if unknown else "missing"
+    executable = executable or _check_tmux(deadline=deadline, state_root=state_root)
+    for candidate in sockets:
+        state = _tmux_probe(executable, candidate, session_name, state_root, deadline)
+        if state == "alive":
+            return state
+        unknown |= state == "unknown"
+    return "unknown" if unknown else "missing"
+
+
+def _session_exists(*args, **kwargs):
+    # Existing callers and test doubles use this name. Real observations are three-state.
+    return _probe_session_state(*args, **kwargs)
+
+
+def _backend_state(record, state_root, launcher, deadline, tmux_executable=None):
+    backend = record.get("backend") or "tmux"
     try:
-        result = subprocess.run(
-            command,
-            shell=False,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=2,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise _AgentError("TMUX_UNAVAILABLE") from exc
-    if result.returncode == 0:
-        return True
-    if result.returncode == 1:
-        return False
-    raise _AgentError("TMUX_UNAVAILABLE")
+        executable = (tmux_executable or _check_tmux(deadline=deadline, state_root=state_root)) if backend == "tmux" else None
+        state = _session_exists(executable, launcher._current_uid(),
+                                record["sessionName"], state_root, backend=backend, job_key=record["jobKey"],
+                                socket_path=record.get("tmuxSocketPath"), launcher=launcher, deadline=deadline)
+    except _AgentError as exc:
+        return "unknown", exc.error_code
+    if state is True:
+        state = "alive"
+    elif state is False:
+        state = "missing"
+    return state, None
 
 
 def _lightweight_launcher():
@@ -566,19 +771,18 @@ def _lightweight_launcher():
         claim_path, receipt_path = _lw_attempt_paths(state_dir, task_id, arm_id)
         for p, is_receipt in ((receipt_path, True), (claim_path, False)):
             try:
-                with open(p, "rb") as stream:
-                    raw = stream.read(4097)
-            except FileNotFoundError:
-                continue
-            except OSError as exc:
+                raw = _read_secure_bytes(p, shim, 4096)
+            except _AgentError as exc:
                 raise _LwLaunchError("UNKNOWN_LAUNCH_RESULT") from exc
-            if len(raw) > 4096:
-                raise _LwLaunchError("UNKNOWN_LAUNCH_RESULT")
+            if raw is None:
+                continue
             try:
                 value = json.loads(raw.decode("utf-8"))
             except (UnicodeDecodeError, ValueError) as exc:
                 raise _LwLaunchError("UNKNOWN_LAUNCH_RESULT") from exc
-            if not isinstance(value, dict) or value.get("version") != VERSION or value.get("configHash") != config_hash:
+            if not isinstance(value, dict) or value.get("version") != VERSION or not isinstance(value.get("configHash"), str):
+                raise _LwLaunchError("UNKNOWN_LAUNCH_RESULT")
+            if value["configHash"] != config_hash:
                 raise _LwLaunchError("CONFIG_CHANGED")
             if is_receipt:
                 res = value.get("result")
@@ -589,7 +793,7 @@ def _lightweight_launcher():
         return None
 
     probe_ns = types.SimpleNamespace(_canonical_task_roots=_lw_canonical_task_roots)
-    return types.SimpleNamespace(
+    shim = types.SimpleNamespace(
         _lightweight=True,
         _LaunchError=_LwLaunchError,
         _probe=lambda: probe_ns,
@@ -599,6 +803,7 @@ def _lightweight_launcher():
         _attempt_paths=_lw_attempt_paths,
         _inspect_existing_attempt=_lw_inspect_existing_attempt,
     )
+    return shim
 
 
 def _existing_worker_script_for_sha(state_root, worker_sha256, launcher):
@@ -619,72 +824,46 @@ def _extract_launcher_from_worker(worker_bytes):
     return _load_launcher(b64_text)
 
 
-def _new_session(executable, uid, session_name, worker_script, job_key, state_root, backend="tmux"):
+def _new_session(executable, uid, session_name, worker_script, job_key, state_root, backend="tmux",
+                 *, generation=None, socket_path=None, deadline=None):
     worker_argv = [
-        _python_executable(),
-        "-I",
-        "-S",
-        "-B",
-        worker_script,
-        "--worker",
-        job_key,
-        state_root,
+        _python_executable(), "-I", "-S", "-B", worker_script, "--worker", job_key, state_root,
     ]
-    if backend == "systemd_run":
-        command = [executable, "--user", "--unit=" + session_name, "--collect", "--"] + worker_argv
-        try:
-            result = subprocess.run(
-                command, shell=False, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                timeout=5, check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise _AgentError("SERVER_WAITER_START_FAILED") from exc
-        if result.returncode != 0:
-            raise _AgentError("SERVER_WAITER_START_FAILED")
-        return
-    if backend == "setsid":
-        try:
-            proc = subprocess.Popen(
-                worker_argv,
-                shell=False,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-                close_fds=True,
-            )
-            pid_path = _waiter_pid_path(state_root, job_key)
-            tmp = pid_path + f".tmp-{os.getpid()}"
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            try:
-                os.write(fd, json.dumps({"pid": proc.pid}).encode("ascii"))
-            finally:
-                os.close(fd)
-            os.replace(tmp, pid_path)
-            return
-        except OSError as exc:
-            raise _AgentError("SERVER_WAITER_START_FAILED") from exc
-    command = _tmux_base(executable, uid, state_root) + [
-        "new-session",
-        "-d",
-        "-s",
-        session_name,
-        "--",
-    ] + worker_argv
+    if generation:
+        # tmux 2.1 supports a direct multi-argument command. The env prefix preserves --worker argv.
+        worker_argv[:0] = ["/usr/bin/env", WATCHER_GENERATION_ENV + "=" + generation]
+    started = _monotonic()
+    directory = None
     try:
-        result = subprocess.run(
-            command,
-            shell=False,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=5,
-            check=False,
-        )
+        if backend == "setsid":
+            _remaining(deadline, 8)
+            subprocess.Popen(
+                worker_argv, shell=False, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True,
+            )
+            return
+
+        if backend == "systemd_run":
+            command = [executable, "--user", "--unit=" + session_name, "--collect",
+                       "--property=KillMode=process", "--"] + worker_argv
+        else:
+            socket_path = socket_path or os.path.join(_runtime_socket_dir(uid), "tmux.sock")
+            _sockets, unknown = _tmux_socket_candidates(uid, socket_path)
+            if unknown:
+                raise _AgentError("RUNTIME_DIRECTORY_INVALID")
+            directory = os.path.dirname(socket_path)
+            command = _tmux_base(executable, socket_path) + [
+                "new-session", "-d", "-s", session_name, "--",
+            ] + worker_argv
+        result = _run_backend(command, deadline, 8)
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise _AgentError("SERVER_WAITER_START_FAILED") from exc
+        _report_backend_error(state_root, backend, "spawn", session_name, started, error=exc, directory=directory)
+        permanent = isinstance(exc, OSError) and exc.errno in {errno.ENOENT, errno.EACCES, errno.ENOEXEC}
+        raise _AgentError("SERVER_WAITER_START_FAILED", unconfirmed=isinstance(exc, subprocess.TimeoutExpired),
+                          permanent=permanent) from exc
     if result.returncode != 0:
-        raise _AgentError("SERVER_WAITER_START_FAILED")
+        _report_backend_error(state_root, backend, "spawn", session_name, started, result=result, directory=directory)
+        raise _AgentError("SERVER_WAITER_START_FAILED", unconfirmed=result.returncode < 0)
 
 
 def _secure_regular(path, launcher, *, exact_mode=None):
@@ -831,7 +1010,8 @@ def _write_worker_script(source, state_root, launcher):
     return path
 
 
-def _acquire_file_lock(path, launcher, *, nonblocking=False):
+def _acquire_file_lock(path, launcher, *, nonblocking=False, deadline=None):
+    _remaining(deadline, 1)
     lock_module = launcher._require_fcntl()
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0)
     if hasattr(os, "O_NOFOLLOW"):
@@ -847,16 +1027,21 @@ def _acquire_file_lock(path, launcher, *, nonblocking=False):
                 or not _mode_matches(info, 0o600)):
             raise _AgentError("CONTROL_LOCK_FAILED")
         operation = lock_module.LOCK_EX
-        if nonblocking:
+        if nonblocking or deadline is not None:
             operation |= lock_module.LOCK_NB
-        try:
-            lock_module.flock(fd, operation)
-        except (BlockingIOError, PermissionError):
-            if nonblocking:
-                os.close(fd)
-                return None
-            raise
-        return fd
+        while True:
+            try:
+                lock_module.flock(fd, operation)
+                return fd
+            except OSError as exc:
+                if exc.errno not in {errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK}:
+                    raise
+                if nonblocking:
+                    os.close(fd)
+                    return None
+                if deadline is None:
+                    raise
+                _sleep(_remaining(deadline, 0.05))
     except Exception:
         try:
             os.close(fd)
@@ -873,94 +1058,119 @@ def _release_file_lock(fd):
             pass
 
 
-def _gc_state_directory(state_root, launcher, *, now_epoch=None, active_worker_path=None):
-    """Automatic GC of expired terminal waits, old worker scripts, receipts, and orphan locks.
-    Prevents 256-file STATE_FILE_LIMIT self-destruct without ever touching active wait records."""
+def _probe_lifetime_lock(state_root, job_key, launcher):
+    path = _lifetime_lock_path(state_root, job_key)
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
+    except FileNotFoundError:
+        return "missing"
+    except OSError:
+        return "unknown"
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != launcher._current_uid() or not _mode_matches(info, 0o600):
+            return "unknown"
+        locks = launcher._require_fcntl()
+        try:
+            locks.flock(fd, locks.LOCK_EX | locks.LOCK_NB)
+        except OSError as exc:
+            return "alive" if exc.errno in {errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK} else "unknown"
+        return "missing"
+    except (OSError, launcher._LaunchError):
+        return "unknown"
+    finally:
+        os.close(fd)
+
+
+def _gc_state_directory(state_root, launcher, *, now_epoch=None, active_worker_path=None, deadline=None):
+    """Keep durable arm results and inode identities. Serialize script GC with publication."""
     if not state_root or not os.path.isdir(state_root):
         return 0
-    now = time.time() if now_epoch is None else float(now_epoch)
-    removed = 0
     try:
-        names = os.listdir(state_root)
-    except OSError:
+        gc_lock = _acquire_file_lock(_queue_lock_path(state_root), launcher, nonblocking=True, deadline=deadline)
+    except (_AgentError, OSError):
         return 0
+    if gc_lock is None:
+        return 0
+    try:
+        return _gc_under_queue_lock(state_root, launcher, now_epoch, active_worker_path, deadline)
+    except (_AgentError, OSError):
+        return 0
+    finally:
+        _release_file_lock(gc_lock)
 
-    terminal_waits = []
+
+def _gc_under_queue_lock(state_root, launcher, now_epoch, active_worker_path, deadline):
+    now = time.time() if now_epoch is None else float(now_epoch)
+    names = os.listdir(state_root)
+    records = _queue_records(state_root, launcher, deadline)
+    pinned_scripts = {os.path.basename(active_worker_path)} if active_worker_path else set()
+    pinned_attempts = set()
+    legacy_active = False
+    legacy_unresolved = False
+    for record in records:
+        for arm in {record["armId"], record.get("attemptArmId"), record.get("previousAttemptArmId")}:
+            if isinstance(arm, str):
+                pinned_attempts.add(_job_key(record["taskId"], arm))
+        if _needs_waiter(record) or _watcher_repairable(record) or record.get("watcherPendingUntilEpoch"):
+            if record.get("workerScript"):
+                pinned_scripts.add(record["workerScript"])
+            else:
+                legacy_active = True
+        if record.get("errorCode") in {"WAITER_RECONCILIATION_REQUIRED", "LAUNCH_OUTCOME_AMBIGUOUS"} or (
+                record.get("errorCode") == "SERVER_WAITER_START_FAILED" and not record.get("watcherGeneration")):
+            legacy_unresolved = True
+
     worker_scripts = []
+    expired = []
     for name in names:
+        _remaining(deadline, 1)
         full = os.path.join(state_root, name)
         try:
             info = os.lstat(full)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != launcher._current_uid():
+                continue
         except OSError:
             continue
-        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-            continue
-        age = max(0.0, now - info.st_mtime)
-
-        if re.fullmatch(r"\.server-wait-[a-f0-9]{64}\.json", name):
-            try:
-                rec = _read_json(full, launcher)
-            except _AgentError:
-                rec = None
-            if rec is None or (rec.get("state") in _TERMINAL_STATES and not _watching_process(rec)):
-                if age >= GC_TTL_SECONDS:
-                    try:
-                        os.unlink(full)
-                        removed += 1
-                    except OSError:
-                        pass
-                else:
-                    terminal_waits.append((info.st_mtime, full))
-            continue
-
         if re.fullmatch(r"\.server-worker-v1-[a-f0-9]{64}\.py", name):
-            worker_scripts.append((info.st_mtime, full))
+            worker_scripts.append((info.st_mtime, name))
             continue
-
-        if name.startswith((".claim-", ".receipt-", ".exit-", ".server-pid-")) and age >= GC_TTL_SECONDS:
-            try:
-                os.unlink(full)
-                removed += 1
-            except OSError:
-                pass
+        if now - info.st_mtime < GC_TTL_SECONDS:
             continue
-
-        if name.endswith(".lock") and name.startswith(".server-lifetime-") and age >= GC_ORPHAN_LOCK_TTL_SECONDS:
+        if re.search(r"\.tmp-[0-9]+(?:-[0-9]+)?$", name) and name.startswith(
+                (".server-", ".claim-", ".receipt-", ".exit-", ".tm-supervisor-", ".sup-meta-")):
+            expired.append(name)
+        pid_file = re.fullmatch(r"\.server-pid-([a-f0-9]{64})\.json", name)
+        if pid_file and pid_file[1] not in pinned_attempts:
             try:
-                fd = _acquire_file_lock(full, launcher, nonblocking=True)
-                if fd is not None:
-                    _release_file_lock(fd)
-                    os.unlink(full)
-                    removed += 1
-            except Exception:
+                identity = _read_json(full, launcher)
+                if _probe_process_identity(identity) == "missing":
+                    expired.append(name)
+            except _AgentError:
+                pass
+        # Claims without receipts may outlive the writer. Keep those and evidence for any
+        # retained arm. Only prune unreferenced exit evidence from known failed launches.
+        exit_file = re.fullmatch(r"\.exit-([a-f0-9]{64})\.json", name)
+        if exit_file and exit_file[1] not in pinned_attempts and not legacy_unresolved:
+            try:
+                receipt = _read_json(os.path.join(state_root, ".receipt-" + exit_file[1]), launcher)
+                if receipt and receipt.get("result", {}).get("status") == "failed":
+                    expired.append(name)
+            except (_AgentError, AttributeError):
                 pass
 
-    # If still near/over MAX_JOB_FILES, evict oldest terminal wait records so new jobs never hit STATE_FILE_LIMIT
-    remaining_wait_count = sum(
-        1 for n in os.listdir(state_root) if re.fullmatch(r"\.server-wait-[a-f0-9]{64}\.json", n)
-    )
-    if remaining_wait_count >= MAX_JOB_FILES - 16 and terminal_waits:
-        terminal_waits.sort(key=lambda pair: pair[0])
-        to_evict = remaining_wait_count - (MAX_JOB_FILES - 32)
-        for _mtime, path in terminal_waits[:max(0, to_evict)]:
-            try:
-                os.unlink(path)
-                removed += 1
-            except OSError:
-                pass
-
-    # Keep only the newest GC_KEEP_WORKERS worker scripts (plus active_worker_path)
-    if len(worker_scripts) > GC_KEEP_WORKERS:
-        worker_scripts.sort(key=lambda pair: pair[0], reverse=True)
-        for _mtime, path in worker_scripts[GC_KEEP_WORKERS:]:
-            if active_worker_path and os.path.abspath(path) == os.path.abspath(active_worker_path):
-                continue
-            try:
-                os.unlink(path)
-                removed += 1
-            except OSError:
-                pass
-
+    if not legacy_active:
+        worker_scripts.sort(reverse=True)
+        expired.extend(name for _mtime, name in worker_scripts[GC_KEEP_WORKERS:] if name not in pinned_scripts)
+    removed = 0
+    for name in expired:
+        if deadline is not None and _monotonic() >= deadline:
+            break
+        try:
+            os.unlink(os.path.join(state_root, name))
+            removed += 1
+        except OSError:
+            pass
     return removed
 
 
@@ -984,6 +1194,7 @@ def _status(
     max_retries=None,
     exit_code=None,
     backend=None,
+    unconfirmed=False,
 ):
     if state not in _ALL_STATES:
         state = "failed"
@@ -1035,6 +1246,8 @@ def _status(
         payload["exitCode"] = exit_code
     if backend in ("tmux", "systemd_run", "setsid") and backend != "tmux":
         payload["backend"] = backend
+    if unconfirmed:
+        payload["unconfirmed"] = True
     return payload
 
 
@@ -1048,7 +1261,7 @@ def _missing_status(arm_id, config_hash, required_idle=1):
     )
 
 
-def _record_status(record):
+def _record_status(record, *, unconfirmed=False, error_code=None):
     return _status(
         state=record.get("state"),
         arm_id=record.get("armId"),
@@ -1058,7 +1271,7 @@ def _record_status(record):
         last_checked=record.get("lastCheckedAt"),
         started_at=record.get("startedAt"),
         pid=record.get("pid"),
-        error_code=record.get("errorCode"),
+        error_code=error_code or record.get("errorCode") or ("SERVER_WAIT_UNCONFIRMED" if unconfirmed else None),
         error_params=record.get("errorParams"),
         message=record.get("message"),
         session_name=record.get("sessionName"),
@@ -1068,6 +1281,7 @@ def _record_status(record):
         max_retries=record.get("maxRetries"),
         exit_code=record.get("exitCode"),
         backend=record.get("backend"),
+        unconfirmed=unconfirmed,
     )
 
 
@@ -1075,9 +1289,10 @@ def _queue_lock_path(state_root):
     return os.path.join(state_root, ".server-queue.lock")
 
 
-def _queue_records(state_root, launcher):
+def _queue_records(state_root, launcher, deadline=None):
     records = []
     for name in os.listdir(state_root):
+        _remaining(deadline, 1)
         if not re.fullmatch(r"\.server-wait-[a-f0-9]{64}\.json", name):
             continue
         try:
@@ -1118,6 +1333,8 @@ def _base_record(common, launch_request, backend="tmux"):
         "processKey": None,
         "retryFinished": False,
         "exitCode": None,
+        "watcherRepairCount": 0,
+        "nextWatcherRepairAtEpoch": 0,
         "backend": backend,
         "state": "waiting",
         "idleElapsedSeconds": 0,
@@ -1138,7 +1355,8 @@ def _validate_record(record, *, job_key=None):
         raise _AgentError("STATE_FILE_INVALID")
     if record.get("state") not in _ALL_STATES - {"missing"}:
         raise _AgentError("STATE_FILE_INVALID")
-    if record.get("jobKey") != _job_key(record.get("taskId"), record.get("armId")):
+    if (not isinstance(record.get("taskId"), str) or not isinstance(record.get("armId"), str)
+            or record.get("jobKey") != _job_key(record["taskId"], record["armId"])):
         raise _AgentError("STATE_FILE_INVALID")
     if job_key is not None and record.get("jobKey") != job_key:
         raise _AgentError("STATE_FILE_INVALID")
@@ -1150,26 +1368,12 @@ def _validate_record(record, *, job_key=None):
         raise _AgentError("STATE_FILE_INVALID")
     if not isinstance(record.get("launchRequest"), dict):
         raise _AgentError("STATE_FILE_INVALID")
+    if record.get("backend") not in (None, "tmux", "systemd_run", "setsid"):
+        raise _AgentError("STATE_FILE_INVALID")
+    attempt = record.get("attemptArmId")
+    if attempt is not None and (not isinstance(attempt, str) or not 1 <= len(attempt) <= 128):
+        raise _AgentError("STATE_FILE_INVALID")
     return record
-
-
-def _matching_records(state_root, launcher, task_id):
-    _gc_state_directory(state_root, launcher)
-    try:
-        names = os.listdir(state_root)
-    except OSError as exc:
-        raise _AgentError("STATE_DIRECTORY_INVALID") from exc
-    candidates = sorted(name for name in names if re.fullmatch(r"\.server-wait-[a-f0-9]{64}\.json", name))
-    if len(candidates) > MAX_JOB_FILES:
-        raise _AgentError("STATE_FILE_LIMIT")
-    records = []
-    for name in candidates:
-        record = _read_json(os.path.join(state_root, name), launcher)
-        if record is not None:
-            _validate_record(record)
-            if record.get("taskId") == task_id:
-                records.append(record)
-    return records
 
 
 def _set_terminal(record, state, *, error_code, message, error_params=None):
@@ -1178,77 +1382,231 @@ def _set_terminal(record, state, *, error_code, message, error_params=None):
     record["errorParams"] = error_params
     record["message"] = message
     record["idleElapsedSeconds"] = 0
-    record["selectedDeviceId"] = None
-    record["selectedDeviceIds"] = []
+    if not _has_started(record):
+        record["selectedDeviceId"] = None
+        record["selectedDeviceIds"] = []
 
 
-def _active_record_for_task(state_root, launcher, task_id):
-    active = []
-    for record in _matching_records(state_root, launcher, task_id):
-        if record["state"] in _ACTIVE_STATES or _watching_process(record):
-            active.append(record)
-    if len(active) > 1:
-        raise _AgentError("STATE_FILE_INVALID")
-    return active[0] if active else None
+def _needs_waiter(record):
+    return record.get("state") in _ACTIVE_STATES or _watching_process(record)
 
 
-def _refresh_lost_session(
-    record,
-    path,
-    state_root,
-    launcher,
-    *,
-    tmux_executable=None,
-):
-    if record["state"] not in _ACTIVE_STATES and not _watching_process(record):
-        return False
+def _watcher_repairable(record):
+    return (record.get("retryOnExit") is True and not record.get("retryFinished")
+            and not record.get("watcherRepairDisabled")
+            and record.get("errorCode") in _WATCHER_REPAIR_CODES)
+
+
+def _same_waiter_revision(left, right):
+    fields = ("armId", "configHash", "state", "attemptArmId", "watcherGeneration",
+              "watcherPendingUntilEpoch", "watcherOwner", "backend", "tmuxSocketPath",
+              "errorCode", "retryFinished")
+    return left is not None and right is not None and all(left.get(key) == right.get(key) for key in fields)
+
+
+def _host_identity():
+    try:
+        with open("/etc/machine-id", "rb") as stream:
+            machine_id = stream.read(128)
+    except OSError:
+        machine_id = b""
+    return hashlib.sha256(machine_id + b"\0" + os.fsencode(socket.gethostname())).hexdigest()
+
+
+def _backend_worker_identity(record, state_root, launcher, deadline, tmux_executable):
+    """Identify a legacy backend process by its exact saved worker invocation."""
     backend = record.get("backend") or "tmux"
-    if backend == "tmux" and tmux_executable is None:
-        tmux_executable = _check_tmux()
-    uid = launcher._current_uid()
-    if _session_exists(tmux_executable, uid, record["sessionName"], state_root, backend=backend, job_key=record["jobKey"]):
-        return False
-    _set_terminal(
-        record,
-        "failed",
-        error_code="SERVER_WAITER_LOST",
-        message="The dedicated server waiter session is missing.",
+    target = record["sessionName"]
+    if backend == "setsid":
+        try:
+            value = _read_json(_waiter_pid_path(state_root, record["jobKey"]), launcher)
+        except _AgentError:
+            return None
+        pids = [(value or {}).get("pid")]
+    else:
+        if backend == "systemd_run":
+            executable = shutil.which("systemctl")
+            commands = [[executable, "--user", "show", "-p", "MainPID", "--value", target + ".service"]] if executable else []
+        else:
+            sockets, _unknown = _tmux_socket_candidates(launcher._current_uid(), record.get("tmuxSocketPath"))
+            executable = tmux_executable or _check_tmux(deadline=deadline, state_root=state_root)
+            commands = [_tmux_base(executable, path) + ["list-panes", "-s", "-t", "=" + target, "-F", "#{pane_pid}"]
+                        for path in sockets]
+        pids = []
+        for command in commands:
+            try:
+                result = _run_backend(command, deadline, 2)
+                if result.returncode == 0:
+                    pids.extend(int(pid) for pid in result.stdout.split() if pid.isdigit())
+            except (OSError, subprocess.TimeoutExpired, _AgentError):
+                continue
+    identities = {}
+    for pid in set(pids):
+        if type(pid) is not int or pid <= 0:
+            continue
+        try:
+            if os.stat(f"/proc/{pid}").st_uid != launcher._current_uid():
+                continue
+            with open(f"/proc/{pid}/cmdline", "rb") as stream:
+                argv = stream.read(8192).rstrip(b"\0").split(b"\0")
+            if argv[-3:] != [b"--worker", record["jobKey"].encode("ascii"), os.fsencode(state_root)]:
+                continue
+            worker = os.fsdecode(argv[-4])
+            if os.path.dirname(worker) != state_root or not re.fullmatch(
+                    r"\.server-worker-v1-[a-f0-9]{64}\.py", os.path.basename(worker)):
+                continue
+            key = _current_process_identity(pid)
+            if key is not None:
+                identities[pid] = key
+        except (OSError, IndexError, ValueError):
+            continue
+    return next(iter(identities.values())) if len(identities) == 1 else None
+
+
+def _observe_waiter(record, state_root, launcher, deadline, tmux_executable=None):
+    if record.get("watcherHost") and record["watcherHost"] != _host_identity():
+        return "unknown", None, "WAITER_RECONCILIATION_REQUIRED"
+    lifetime = _probe_lifetime_lock(state_root, record["jobKey"], launcher)
+    owner = record.get("watcherOwner")
+    if lifetime == "alive" and _probe_process_identity(owner) == "alive":
+        return "alive", owner, None
+    if lifetime == "unknown":
+        return "unknown", None, None
+    backend_state, error = _backend_state(record, state_root, launcher, deadline, tmux_executable)
+    if lifetime == "alive" and not record.get("watcherGeneration"):
+        if backend_state == "alive" and not _watcher_repairable(record):
+            return "alive", None, None
+        if backend_state == "alive" or record.get("backend") == "setsid":
+            try:
+                legacy_owner = _backend_worker_identity(record, state_root, launcher, deadline, tmux_executable)
+            except _AgentError:
+                legacy_owner = None
+            if legacy_owner is not None:
+                return "alive", legacy_owner, None
+    if lifetime == "missing" and backend_state == "missing":
+        return "missing", None, None
+    if lifetime == "missing" and backend_state == "alive" and not record.get("watcherGeneration") and not _watcher_repairable(record):
+        # The recorded backend exists. Only a claimed lifetime lock authorizes adoption.
+        return "alive", None, None
+    return "unknown", None, error
+
+
+def _watcher_problem(record, code, message):
+    if not record.get("preLossState") and record["state"] != "failed":
+        record["preLossState"] = record["state"]
+    if _has_started(record):
+        record["state"] = "started"
+    else:
+        record["state"] = "failed"
+    record.update(errorCode=code, errorParams=None, message=message)
+
+
+def _watcher_start_failed(record, failure_code, *, permanent=False):
+    count = record.get("watcherRepairCount", 0)
+    record["watcherPendingUntilEpoch"] = None
+    record["watcherFailureCode"] = failure_code
+    if permanent or failure_code in {"RUNTIME_DIRECTORY_INVALID", "TMUX_UNAVAILABLE"}:
+        record["watcherRepairDisabled"] = True
+        _watcher_problem(record, failure_code, "The server waiter backend is unavailable.")
+    elif record.get("retryOnExit") and count >= MAX_WATCHER_REPAIRS:
+        _watcher_problem(record, "SERVER_WAITER_REPAIR_EXHAUSTED", "Automatic server waiter repair is exhausted.")
+    else:
+        record["nextWatcherRepairAtEpoch"] = time.time() + min(60, 3 * 2 ** count) * random.uniform(0.8, 1.2)
+        _watcher_problem(record, "SERVER_WAITER_START_FAILED", "The dedicated server waiter could not be started.")
+    record["lastCheckedAt"] = _iso_now()
+
+
+def _legacy_start_failure_without_provenance(record, state_root, launcher):
+    return (record.get("errorCode") == "SERVER_WAITER_START_FAILED" and not record.get("watcherGeneration")
+            and not _has_started(record) and _reconcile_saved_attempt(record.copy(), state_root, launcher) != "started")
+
+
+def _waiter_status(record):
+    if record.get("errorCode") == "SERVER_WAITER_START_FAILED" and _watcher_repairable(record):
+        if time.time() >= record.get("nextWatcherRepairAtEpoch", 0):
+            return _record_status({
+                **record, "errorCode": "SERVER_WAITER_REPAIR_PENDING",
+                "errorParams": {"attempt": record.get("watcherRepairCount", 0) + 1, "maxAttempts": MAX_WATCHER_REPAIRS},
+                "message": "The server waiter is scheduled for repair.",
+            })
+    return _record_status(record)
+
+
+def _refresh_lost_session(record, path, state_root, launcher, observation):
+    state, _owner, code = observation
+    pending_until = record.get("watcherPendingUntilEpoch")
+    if state == "unknown" or (pending_until and time.time() < pending_until):
+        return _record_status(record, unconfirmed=True, error_code=record.get("errorCode") or code)
+    if state == "missing":
+        if pending_until:
+            _watcher_start_failed(record, "SERVER_WAITER_START_FAILED")
+            _write_json(path, state_root, record, launcher)
+        elif _needs_waiter(record) and record.get("errorCode") not in (
+                _WATCHER_REPAIR_CODES | {"SERVER_WAITER_REPAIR_EXHAUSTED", "RUNTIME_DIRECTORY_INVALID", "TMUX_UNAVAILABLE"}):
+            _watcher_problem(record, "SERVER_WAITER_LOST", "The dedicated server waiter is missing.")
+            _write_json(path, state_root, record, launcher)
+    return _waiter_status(record)
+
+
+def _configured_status(common, record):
+    return _status(
+        state="failed", arm_id=common["armId"], config_hash=common["configHash"],
+        required_idle=record["requiredIdleSeconds"], error_code="CONFIG_CHANGED",
+        message="The arm is registered with a different configuration.",
     )
-    _write_json(path, state_root, record, launcher)
-    return True
 
 
-def _existing_server_wait_status(
-    common,
-    state_root,
-    launcher,
-    *,
-    tmux_executable=None,
-):
+def _read_wait_record(path, job_key, launcher):
+    record = _read_json(path, launcher)
+    return _validate_record(record, job_key=job_key) if record is not None else None
+
+
+def _existing_server_wait_status(common, state_root, launcher, deadline, tmux_executable=None):
     job_key = _job_key(common["taskId"], common["armId"])
     path = _job_path(state_root, job_key)
-    record = _read_json(path, launcher)
+    lock_path = _control_lock_path(state_root, common["taskId"])
+    control = _acquire_file_lock(lock_path, launcher, deadline=deadline)
+    try:
+        record = _read_wait_record(path, job_key, launcher)
+    finally:
+        _release_file_lock(control)
     if record is None:
-        return None
-    _validate_record(record, job_key=job_key)
+        return None, None, None
     if record["configHash"] != common["configHash"]:
-        return _status(
-            state="failed",
-            arm_id=common["armId"],
-            config_hash=common["configHash"],
-            required_idle=record["requiredIdleSeconds"],
-            error_code="CONFIG_CHANGED",
-            message="The arm is registered with a different configuration.",
-        )
-    if record["state"] not in _TERMINAL_STATES or _watching_process(record):
-        _refresh_lost_session(
-            record,
-            path,
-            state_root,
-            launcher,
-            tmux_executable=tmux_executable,
-        )
-    return _record_status(record)
+        return record, _configured_status(common, record), None
+    if _legacy_start_failure_without_provenance(record, state_root, launcher):
+        return record, _record_status({
+            **record, "errorCode": "WAITER_RECONCILIATION_REQUIRED",
+            "message": "The previous training attempt could not be identified. Verify it before re-arming.",
+        }), None
+    if not (_needs_waiter(record) or _watcher_repairable(record) or record.get("watcherPendingUntilEpoch")):
+        return record, _waiter_status(record), None
+
+    observation = _observe_waiter(record, state_root, launcher, deadline, tmux_executable)
+    try:
+        control = _acquire_file_lock(lock_path, launcher, deadline=deadline)
+    except _AgentError as exc:
+        if exc.unconfirmed:
+            return record, _record_status(record, unconfirmed=True), None
+        raise
+    try:
+        current = _read_wait_record(path, job_key, launcher)
+        if not _same_waiter_revision(record, current):
+            # A worker or another manager published a later transition while we were probing.
+            if current is None:
+                return record, _record_status(record, unconfirmed=True), None
+            status = (_configured_status(common, current) if current["configHash"] != common["configHash"]
+                      else _record_status(current, unconfirmed=bool(current.get("watcherPendingUntilEpoch"))))
+            return current, status, None
+        try:
+            status = _refresh_lost_session(current, path, state_root, launcher, observation)
+        except _AgentError as exc:
+            if _storage_exhausted(exc):
+                return record, _record_status(record, unconfirmed=True, error_code="STATE_DISK_SPACE_LOW"), None
+            raise
+        return current, status, observation
+    finally:
+        _release_file_lock(control)
 
 
 def _default_persistent_state_dir():
@@ -1262,290 +1620,351 @@ def _default_persistent_state_dir():
 
 
 def _state_directory(host_root, launcher, *, create, state_dir=None):
-    if state_dir:
-        candidate = state_dir
-        if not create:
-            try:
-                info = os.lstat(candidate)
-            except FileNotFoundError:
-                return None
-            except OSError as exc:
-                raise _AgentError("STATE_DIRECTORY_INVALID") from exc
-            if (stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode)
-                    or info.st_uid != launcher._current_uid()
-                    or not _mode_matches(info, 0o700)):
-                raise _AgentError("STATE_DIRECTORY_INVALID")
-            return candidate
+    if create and not getattr(launcher, "_lightweight", False):
         try:
-            os.makedirs(candidate, mode=0o700, exist_ok=True)
-            os.chmod(candidate, 0o700)
-            return candidate
+            return launcher._state_directory(host_root, state_dir) if state_dir else launcher._state_directory(host_root)
+        except launcher._LaunchError as exc:
+            raise _AgentError(exc.error_code) from exc
+    legacy = os.path.join(host_root, STATE_DIRECTORY)
+    if create:
+        existing = _state_directory(host_root, launcher, create=False, state_dir=state_dir)
+        if existing is not None:
+            return existing
+    candidates = (state_dir,) if state_dir else (legacy, _default_persistent_state_dir())
+    if create and not state_dir:
+        candidates = tuple(reversed(candidates))
+    for candidate in candidates:
+        if not candidate:
+            continue
+        candidate = os.path.normpath(candidate)
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        try:
+            if create:
+                os.makedirs(candidate, mode=0o700, exist_ok=True)
+            fd = os.open(candidate, flags)
+        except FileNotFoundError:
+            continue
         except OSError as exc:
             raise _AgentError("STATE_DIRECTORY_INVALID") from exc
-
-    legacy_root = os.path.join(host_root, STATE_DIRECTORY)
-    if not create:
-        for candidate, check_parent in ((legacy_root, True), (_default_persistent_state_dir(), False)):
-            if not candidate:
-                continue
-            try:
-                info = os.lstat(candidate)
-            except FileNotFoundError:
-                continue
-            except OSError as exc:
-                raise _AgentError("STATE_DIRECTORY_INVALID") from exc
-            if (stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode)
-                    or info.st_uid != launcher._current_uid()
-                    or not _mode_matches(info, 0o700)):
+        try:
+            info = os.fstat(fd)
+            bound = os.lstat(candidate)
+            if (info.st_uid != launcher._current_uid() or not _mode_matches(info, 0o700)
+                    or (info.st_dev, info.st_ino) != (bound.st_dev, bound.st_ino)):
                 raise _AgentError("STATE_DIRECTORY_INVALID")
-            if check_parent and os.path.dirname(os.path.realpath(candidate)) != os.path.realpath(host_root):
+            if candidate == legacy and os.path.dirname(os.path.realpath(candidate)) != os.path.realpath(host_root):
                 raise _AgentError("STATE_DIRECTORY_INVALID")
             return candidate
-        return None
-    try:
-        return launcher._state_directory(host_root)
-    except launcher._LaunchError as exc:
-        raise _AgentError(exc.error_code) from exc
+        finally:
+            os.close(fd)
+    return None
+
+
+def _load_waiter_bundle(common, state_root, launcher, worker_source):
+    if worker_source is None and AGENT_SOURCE_B64 == "__SERVER_AGENT_SOURCE_B64__":
+        sha = common.get("workerSha256")
+        if not state_root or not sha:
+            raise _AgentError("WORKER_SOURCE_REQUIRED")
+        _path, worker_source = _existing_worker_script_for_sha(state_root, sha, launcher)
+        if worker_source is None:
+            raise _AgentError("WORKER_SOURCE_REQUIRED")
+        if getattr(launcher, "_lightweight", False):
+            launcher = _extract_launcher_from_worker(worker_source)
+            if launcher is None:
+                raise _AgentError("WORKER_SOURCE_REQUIRED")
+    elif getattr(launcher, "_lightweight", False):
+        raise _AgentError("WORKER_SOURCE_REQUIRED")
+    return launcher, worker_source if worker_source is not None else _load_worker_source(AGENT_SOURCE_B64)
+
+
+def _ensure_waiter_backend(record, state_root, launcher, deadline, executable):
+    backend = record.get("backend") or "tmux"
+    socket_path = record.get("tmuxSocketPath")
+    if backend == "tmux":
+        executable = executable or _check_tmux(deadline=deadline, state_root=state_root)
+        if socket_path is None:
+            socket_path = os.path.join(_runtime_socket_dir(launcher._current_uid()), "tmux.sock")
+        _sockets, unknown = _tmux_socket_candidates(launcher._current_uid(), socket_path)
+        if unknown:
+            raise _AgentError("RUNTIME_DIRECTORY_INVALID")
+    elif backend == "systemd_run":
+        executable = shutil.which("systemd-run")
+        if not executable:
+            raise _AgentError("SERVER_WAITER_START_FAILED", permanent=True)
+    return executable, socket_path
+
+
+def _waiting_message(record):
+    count = record.get("requiredGpuCount", 1)
+    return (f"Waiting for {count} GPUs to remain continuously idle." if count > 1
+            else "Waiting for one GPU to remain continuously idle.")
+
+
+def _publish_spawn_result(record, state_root, launcher, deadline, failure, tmux_executable):
+    path = _job_path(state_root, record["jobKey"])
+    lock_path = _control_lock_path(state_root, record["taskId"])
+    generation = record["watcherGeneration"]
+    # Detect duplicate names, a late startup, or a still-owned unit before recording a failed spawn.
+    observed = None
+    if failure is not None and not failure.unconfirmed:
+        observed = _observe_waiter(record, state_root, launcher, deadline, tmux_executable)
+    acknowledge_until = min(deadline, _monotonic() + 0.6)
+    while True:
+        control = _acquire_file_lock(lock_path, launcher, deadline=deadline)
+        try:
+            current = _read_wait_record(path, record["jobKey"], launcher)
+            if current is None:
+                return _record_status(record, unconfirmed=True)
+            if (current.get("watcherGeneration") != generation or current["configHash"] != record["configHash"]
+                    or current["state"] == "cancelled" or not current.get("watcherPendingUntilEpoch")):
+                return _waiter_status(current)
+            if observed and observed[0] == "missing":
+                _watcher_start_failed(current, failure.error_code, permanent=failure.permanent)
+                _write_json(path, state_root, current, launcher)
+                return _record_status(current)
+            if _monotonic() >= acknowledge_until:
+                return _record_status(current, unconfirmed=True)
+        finally:
+            _release_file_lock(control)
+        _sleep(min(0.05, max(0, acknowledge_until - _monotonic())))
 
 
 def ensure_server_wait(request, launcher, *, tmux_executable=None, worker_source=None):
+    deadline = _monotonic() + MANAGER_BUDGET_SECONDS
     common = _validate_manager_request(request)
     hosts, _tasks = _canonical_roots(
         launcher, common["hostAllowedRoots"], common["taskAllowedDirectories"])
-
     state_root = _state_directory(hosts[0], launcher, create=False, state_dir=common.get("stateDir"))
+    prior, status, observation = None, None, None
     if state_root is not None:
-        control_fd = _acquire_file_lock(
-            _control_lock_path(state_root, common["taskId"]), launcher)
-        try:
-            _gc_state_directory(state_root, launcher)
-            existing_status = _existing_server_wait_status(
-                common,
-                state_root,
-                launcher,
-                tmux_executable=tmux_executable,
-            )
-            if existing_status is not None and not _can_restore_waiter(common, existing_status):
-                return existing_status
-        finally:
-            _release_file_lock(control_fd)
+        prior, status, observation = _existing_server_wait_status(common, state_root, launcher, deadline, tmux_executable)
+        repair = (status and not status.get("unconfirmed") and common["retryOnExit"]
+                  and status.get("errorCode") in {"SERVER_WAITER_LOST", "SERVER_WAITER_REPAIR_PENDING"})
+        if status is not None and not repair:
+            return status
 
-    reused_worker_script = None
-    if worker_source is None and AGENT_SOURCE_B64 == "__SERVER_AGENT_SOURCE_B64__":
-        worker_sha = common.get("workerSha256")
-        if worker_sha and state_root is not None:
-            reused_path, reused_bytes = _existing_worker_script_for_sha(state_root, worker_sha, launcher)
-            if reused_path is not None and reused_bytes is not None:
-                reused_worker_script = reused_path
-                if getattr(launcher, "_lightweight", False):
-                    loaded = _extract_launcher_from_worker(reused_bytes)
-                    if loaded is None:
-                        raise _AgentError("WORKER_SOURCE_REQUIRED")
-                    launcher = loaded
-        if reused_worker_script is None:
-            raise _AgentError("WORKER_SOURCE_REQUIRED")
-    elif getattr(launcher, "_lightweight", False):
-        raise _AgentError("WORKER_SOURCE_REQUIRED")
-
-    launch_request = _validate_launch_request(launcher, common)
-    backend, executable = _select_backend(tmux_executable)
-    state_root = _state_directory(hosts[0], launcher, create=True, state_dir=common.get("stateDir"))
-    if reused_worker_script is None and worker_source is None:
-        worker_source = _load_worker_source(AGENT_SOURCE_B64)
-    control_fd = _acquire_file_lock(_control_lock_path(state_root, common["taskId"]), launcher)
     try:
-        job_key = _job_key(common["taskId"], common["armId"])
-        path = _job_path(state_root, job_key)
-        existing_status = _existing_server_wait_status(
-            common,
-            state_root,
-            launcher,
-            tmux_executable=executable if backend == "tmux" else None,
-        )
-        if existing_status is not None and not _can_restore_waiter(common, existing_status):
-            return existing_status
+        launcher, source = _load_waiter_bundle(common, state_root, launcher, worker_source)
+    except _AgentError as exc:
+        if prior is not None and exc.error_code == "WORKER_SOURCE_REQUIRED":
+            return _record_status(prior, error_code=exc.error_code)
+        raise
 
-        active = _active_record_for_task(state_root, launcher, common["taskId"])
-        if active is not None:
+    job_key = _job_key(common["taskId"], common["armId"])
+    if prior is None:
+        launch_request = _validate_launch_request(launcher, common)
+        state_root = _state_directory(hosts[0], launcher, create=True, state_dir=common.get("stateDir"))
+        backend, executable = _select_backend(tmux_executable, deadline=deadline, state_root=state_root)
+        record = _base_record(common, launch_request, backend=backend)
+        executable, socket_path = _ensure_waiter_backend(record, state_root, launcher, deadline, executable)
+        backend_failure = None
+    else:
+        record = prior.copy()
+        executable, socket_path, backend_failure = None, None, None
+        if not observation or observation[0] not in {"alive", "missing"}:
+            return _record_status(record, unconfirmed=True)
+        if observation[0] == "missing":
+            try:
+                executable, socket_path = _ensure_waiter_backend(record, state_root, launcher, deadline, tmux_executable)
+            except _AgentError as exc:
+                backend_failure = exc
+
+    path = _job_path(state_root, job_key)
+    _gc_state_directory(state_root, launcher, deadline=min(deadline, _monotonic() + 0.5))
+    control = _acquire_file_lock(_control_lock_path(state_root, common["taskId"]), launcher, deadline=deadline)
+    try:
+        latest = _read_wait_record(path, job_key, launcher)
+        if latest is not None and not _same_waiter_revision(latest, prior):
+            if latest["configHash"] != common["configHash"]:
+                return _configured_status(common, latest)
+            return _record_status(latest, unconfirmed=bool(latest.get("watcherPendingUntilEpoch")))
+        if latest is None and prior is not None:
+            return _record_status(prior, unconfirmed=True)
+        if any(item["taskId"] == common["taskId"] and item["jobKey"] != job_key and
+               (_needs_waiter(item) or _watcher_repairable(item) or item.get("watcherPendingUntilEpoch"))
+               for item in _queue_records(state_root, launcher, deadline)):
             return _status(
-                state="blocked",
-                arm_id=common["armId"],
-                config_hash=common["configHash"],
-                required_idle=common["idleSeconds"],
-                error_code="ACTIVE_SERVER_WAIT_EXISTS",
+                state="blocked", arm_id=common["armId"], config_hash=common["configHash"],
+                required_idle=common["idleSeconds"], error_code="ACTIVE_SERVER_WAIT_EXISTS",
                 message="Another server waiter arm is active for this task.",
             )
 
-        worker_script = reused_worker_script or _write_worker_script(worker_source, state_root, launcher)
-        _gc_state_directory(state_root, launcher, active_worker_path=worker_script)
-        record = _base_record(common, launch_request, backend=backend)
-        restoring = existing_status is not None
-        if restoring:
-            previous = _read_json(path, launcher)
-            record["retryCount"] = previous.get("retryCount", 0)
-            record["attemptArmId"] = str(uuid.uuid4())
-        queue_fd = _acquire_file_lock(_queue_lock_path(state_root), launcher)
+        if latest is not None:
+            record = latest
+            count = record.get("watcherRepairCount", 0)
+            should_watch = _recover_attempt(record, state_root, launcher)
+            if not should_watch:
+                _write_json(path, state_root, record, launcher)
+                return _record_status(record)
+            if observation[0] == "alive":
+                if observation[1] is None:
+                    return _record_status(prior, unconfirmed=True)
+                record["watcherOwner"] = observation[1]
+                record["watcherHost"] = _host_identity()
+                record["watcherPendingUntilEpoch"] = None
+                _write_json(path, state_root, record, launcher)
+                return _record_status(record)
+            if backend_failure and backend_failure.unconfirmed:
+                return _record_status(prior, unconfirmed=True)
+            if count >= MAX_WATCHER_REPAIRS:
+                _watcher_start_failed(record, "SERVER_WAITER_START_FAILED")
+                _write_json(path, state_root, record, launcher)
+                return _record_status(record)
+            record["watcherRepairCount"] = count + 1
+            if backend_failure:
+                _watcher_start_failed(record, backend_failure.error_code, permanent=backend_failure.permanent)
+                _write_json(path, state_root, record, launcher)
+                return _record_status(record)
+
+        queue = _acquire_file_lock(_queue_lock_path(state_root), launcher, deadline=deadline)
         try:
-            last_order = max((_queue_order(item)[0] for item in _queue_records(state_root, launcher)), default=0)
-            record["createdAt"] = _iso_now()
-            record["queueOrder"] = max(time.time_ns(), last_order + 1)
-            if not _write_json(path, state_root, record, launcher, exclusive=not restoring):
+            queue_records = _queue_records(state_root, launcher, deadline)
+            if latest is None:
+                if sum(_needs_waiter(item) for item in queue_records) >= MAX_JOB_FILES:
+                    raise _AgentError("STATE_FILE_LIMIT")
+                last_order = max((_queue_order(item)[0] for item in queue_records), default=0)
+                record["createdAt"] = _iso_now()
+                record["queueOrder"] = max(time.time_ns(), last_order + 1)
+                record["message"] = _waiting_message(record)
+            worker_script = _write_worker_script(source, state_root, launcher)
+            record["workerScript"] = os.path.basename(worker_script)
+            record["watcherGeneration"] = str(uuid.uuid4())
+            record["watcherOwner"] = None
+            record["watcherHost"] = _host_identity()
+            record["watcherPendingUntilEpoch"] = time.time() + WATCHER_START_GRACE_SECONDS
+            record["lastCheckedAt"] = _iso_now()
+            if socket_path is not None:
+                record["tmuxSocketPath"] = socket_path
+            # The original arm and its future receipts remain in this state directory.
+            record["launchRequest"]["stateDir"] = state_root
+            if not _write_json(path, state_root, record, launcher, exclusive=latest is None):
                 raise _AgentError("STATE_FILE_EXISTS")
         finally:
-            _release_file_lock(queue_fd)
-        try:
-            _new_session(
-                executable,
-                launcher._current_uid(),
-                record["sessionName"],
-                worker_script,
-                job_key,
-                state_root,
-                backend=backend,
-            )
-        except _AgentError as exc:
-            _set_terminal(
-                record,
-                "failed",
-                error_code=exc.error_code,
-                message="The dedicated server waiter could not be started.",
-            )
-            _write_json(path, state_root, record, launcher)
-            return _record_status(record)
-        record["lastCheckedAt"] = _iso_now()
-        req_count = record.get("requiredGpuCount", 1)
-        record["message"] = (
-            f"Waiting for {req_count} GPUs to remain continuously idle."
-            if req_count > 1
-            else "Waiting for one GPU to remain continuously idle."
-        )
-        _write_json(path, state_root, record, launcher)
-        return _record_status(record)
-    except launcher._LaunchError as exc:
-        raise _AgentError(exc.error_code) from exc
+            _release_file_lock(queue)
     finally:
-        _release_file_lock(control_fd)
+        _release_file_lock(control)
 
-
-def _can_restore_waiter(common, status):
-    return common.get("retryOnExit") is True and status.get("errorCode") == "SERVER_WAITER_LOST"
+    failure = None
+    try:
+        _new_session(
+            executable, launcher._current_uid(), record["sessionName"], worker_script,
+            job_key, state_root, backend=record.get("backend") or "tmux",
+            generation=record["watcherGeneration"], socket_path=record.get("tmuxSocketPath"), deadline=deadline,
+        )
+    except _AgentError as exc:
+        failure = exc
+    try:
+        return _publish_spawn_result(record, state_root, launcher, deadline, failure, tmux_executable)
+    except _AgentError as exc:
+        if exc.unconfirmed or _storage_exhausted(exc):
+            return _record_status(record, unconfirmed=True)
+        raise
 
 
 def get_server_wait(request, launcher, *, tmux_executable=None):
+    deadline = _monotonic() + MANAGER_BUDGET_SECONDS
     common = _validate_manager_request(request)
-    task_id = common["taskId"]
     hosts, _tasks = _canonical_roots(
         launcher, common["hostAllowedRoots"], common["taskAllowedDirectories"])
     state_root = _state_directory(hosts[0], launcher, create=False, state_dir=common.get("stateDir"))
-    if state_root is None:
-        return _missing_status(common["armId"], common["configHash"])
-    control_fd = _acquire_file_lock(_control_lock_path(state_root, task_id), launcher)
-    try:
-        _gc_state_directory(state_root, launcher)
-        job_key = _job_key(task_id, common["armId"])
-        path = _job_path(state_root, job_key)
-        record = _read_json(path, launcher)
-        if record is None:
-            return _missing_status(common["armId"], common["configHash"])
-        _validate_record(record, job_key=job_key)
-        if record["taskId"] != task_id:
-            raise _AgentError("STATE_FILE_INVALID")
-        if record["configHash"] != common["configHash"]:
-            return _status(
-                state="failed",
-                arm_id=common["armId"],
-                config_hash=common["configHash"],
-                required_idle=record["requiredIdleSeconds"],
-                error_code="CONFIG_CHANGED",
-                message="The arm is registered with a different configuration.",
-            )
-        _refresh_lost_session(
-            record, path, state_root, launcher, tmux_executable=tmux_executable)
-        return _record_status(record)
-    finally:
-        _release_file_lock(control_fd)
+    if state_root is not None:
+        _record, status, _observation = _existing_server_wait_status(common, state_root, launcher, deadline, tmux_executable)
+        if status is not None:
+            return status
+    return _missing_status(common["armId"], common["configHash"])
 
 
 def _reconcile_starting(record, state_root, launcher):
+    """Classify saved launch evidence without authorizing a new attempt."""
+    attempt = record.get("attemptArmId") or record["armId"]
     try:
-        receipt = launcher._inspect_existing_attempt(
-            state_root,
-            record["taskId"],
-            record.get("attemptArmId", record["armId"]),
-            record["configHash"],
-        )
+        receipt = launcher._inspect_existing_attempt(state_root, record["taskId"], attempt, record["configHash"])
     except launcher._LaunchError as exc:
-        if exc.error_code == "UNKNOWN_LAUNCH_RESULT":
-            _set_terminal(
-                record,
-                "failed",
-                error_code="UNKNOWN_LAUNCH_RESULT",
-                message="The launch receipt is incomplete.",
-            )
-            return True
-        return False
+        if exc.error_code == "CONFIG_CHANGED":
+            return "config_mismatch"
+        # A supervisor can publish an attributable exit after the launcher lost its reply.
+        try:
+            claim_path, _receipt = launcher._attempt_paths(state_root, record["taskId"], attempt)
+            claim = _read_json(claim_path, launcher)
+            exit_receipt = _exit_receipt(record, state_root, launcher)
+            if (claim and claim.get("version") == VERSION and claim.get("configHash") == record["configHash"]
+                    and exit_receipt and exit_receipt.get("configHash") == record["configHash"]
+                    and _valid_iso(exit_receipt.get("startedAt"))):
+                record.update(state="started", pid=exit_receipt["pid"], processKey=None,
+                              startedAt=exit_receipt["startedAt"], exitCode=exit_receipt["exitCode"])
+                return "started"
+        except _AgentError:
+            pass
+        return "ambiguous"
     if receipt is None:
-        return False
-    if receipt.get("status") == "started":
-        record["state"] = "started"
-        record["pid"] = receipt.get("pid")
-        record["startedAt"] = receipt.get("startedAt")
-        record["processKey"] = receipt.get("processKey")
-        record["errorCode"] = None
-        record["errorParams"] = None
-        record["message"] = "The registered task was started."
-        return True
+        return "absent"
+    if receipt.get("status") == "started" and _has_started(receipt):
+        key = receipt.get("processKey")
+        if key is not None and (not _valid_process_identity(key) or key["pid"] != receipt["pid"]):
+            return "ambiguous"
+        record.update(state="started", pid=receipt["pid"], startedAt=receipt["startedAt"], processKey=key)
+        return "started"
     if receipt.get("status") == "failed":
-        _set_terminal(
-            record,
-            "failed",
-            error_code=receipt.get("errorCode") or "UNKNOWN_LAUNCH_RESULT",
-            message="The registered task launch failed.",
-        )
-        return True
-    return False
+        code = receipt.get("errorCode")
+        if not code or code in {"UNKNOWN_LAUNCH_RESULT", "LAUNCH_OUTCOME_AMBIGUOUS"}:
+            return "ambiguous"
+        record.update(state="failed", errorCode=code, errorParams=None, message="The registered task launch failed.")
+        return "failed"
+    return "ambiguous"
+
+
+def _reconcile_saved_attempt(record, state_root, launcher):
+    outcome = _reconcile_starting(record, state_root, launcher)
+    if (outcome != "absent" or record.get("watcherGeneration") or record.get("retryCount", 0) != 0
+            or record.get("errorCode") != "SERVER_WAITER_START_FAILED"
+            or record.get("attemptArmId") in {None, record["armId"]}):
+        return outcome
+    # The old restore could replace the first attempt ID before the watcher started.
+    # A later retry's UUID is not recoverable from its digest.
+    first = {**record, "attemptArmId": record["armId"]}
+    if _reconcile_starting(first, state_root, launcher) != "started":
+        return outcome
+    try:
+        if _read_exit_code(first, state_root, launcher) is None and not _process_is_running(first.get("processKey")):
+            return outcome
+    except _AgentError:
+        return outcome
+    record.update(first)
+    return "started"
 
 
 def cancel_server_wait(request, launcher):
+    deadline = _monotonic() + MANAGER_BUDGET_SECONDS
     common = _validate_manager_request(request)
     hosts, _tasks = _canonical_roots(
         launcher, common["hostAllowedRoots"], common["taskAllowedDirectories"])
-    state_root = _state_directory(hosts[0], launcher, create=False, state_dir=common.get("stateDir"))
+    state_root = _state_directory(hosts[0], launcher, create=True, state_dir=common.get("stateDir"))
     if state_root is None:
         return _missing_status(common["armId"], common["configHash"])
-    control_fd = _acquire_file_lock(_control_lock_path(state_root, common["taskId"]), launcher)
+    control_fd = _acquire_file_lock(_control_lock_path(state_root, common["taskId"]), launcher, deadline=deadline)
     try:
-        _gc_state_directory(state_root, launcher)
         job_key = _job_key(common["taskId"], common["armId"])
         path = _job_path(state_root, job_key)
-        record = _read_json(path, launcher)
+        record = _read_wait_record(path, job_key, launcher)
         if record is None:
-            return _missing_status(common["armId"], common["configHash"])
-        _validate_record(record, job_key=job_key)
+            # Fence an ensure that has resolved this directory but has yet to reserve its worker.
+            record = _base_record({**common, "idleSeconds": 1}, {})
         if record["configHash"] != common["configHash"]:
-            return _status(
-                state="failed",
-                arm_id=common["armId"],
-                config_hash=common["configHash"],
-                required_idle=record["requiredIdleSeconds"],
-                error_code="CONFIG_CHANGED",
-                message="The arm is registered with a different configuration.",
-            )
-        if record["state"] == "started" and not record.get("retryOnExit"):
-            return _record_status(record)
+            return _configured_status(common, record)
         if record["state"] == "cancelled":
             return _record_status(record)
-        if record["state"] == "starting":
-            if _reconcile_starting(record, state_root, launcher):
+        starting = record["state"] == "starting"
+        if starting:
+            _reconcile_starting(record, state_root, launcher)
+        if record["state"] == "started" and not record.get("retryOnExit"):
+            if starting:
                 _write_json(path, state_root, record, launcher)
-                if record["state"] == "started" and not record.get("retryOnExit"):
-                    return _record_status(record)
+            return _record_status(record)
         _set_terminal(
-            record,
-            "cancelled",
-            error_code=None,
+            record, "cancelled", error_code=None,
             message="Automatic waiting was cancelled; running task processes were left unchanged.",
         )
+        record["watcherPendingUntilEpoch"] = None
         record["lastCheckedAt"] = _iso_now()
         _write_json(path, state_root, record, launcher)
         return _record_status(record)
@@ -1735,20 +2154,9 @@ def _restrict_gpu_candidates(candidates, launch_resources, *, state_root=None, l
     # Host-level FIFO coordination: exclude GPUs that already have an exclusive lock held
     # by a launching/warming-up task so multiple waiters never race on the same card.
     if launcher is not None and not launch_resources.get("gpuSharing") and hasattr(launcher, "_is_gpu_locked"):
-        lock_dirs = []
-        if hasattr(launcher, "_runtime_lock_dir"):
-            try:
-                lock_dirs.append(launcher._runtime_lock_dir())
-            except Exception:
-                pass
-        if state_root and state_root not in lock_dirs:
-            lock_dirs.append(state_root)
-        unlocked = []
-        for c in filtered:
-            if any(launcher._is_gpu_locked(ld, c["uuid"]) for ld in lock_dirs):
-                continue
-            unlocked.append(c)
-        filtered = unlocked
+        lock_dirs = launcher._gpu_lock_directories(state_root)
+        filtered = [candidate for candidate in filtered
+                    if not any(launcher._is_gpu_locked(directory, candidate["uuid"]) for directory in lock_dirs)]
     return filtered
 
 
@@ -1763,8 +2171,8 @@ def _reserve_fifo_candidates(predecessors, csv_text, now, state_root, launcher):
         )
         eligible = _restrict_gpu_candidates(candidates, resources, state_root=state_root, launcher=launcher)
         if resources.get("gpuSharing"):
-            lock_root = launcher._runtime_lock_dir() if resources.get("useLocalLocks") else state_root
-            eligible = [c for c in eligible if launcher._sharing_candidate_allowed(lock_root, resources, c["uuid"])]
+            lock_roots = launcher._gpu_lock_directories(state_root)
+            eligible = [c for c in eligible if launcher._sharing_candidate_allowed(lock_roots, resources, c["uuid"])]
         eligible = [c for c in eligible if c["uuid"] not in reserved]
         # Keep the older waiter's current selection when it is still eligible.
         selected = earlier.get("selectedDeviceIds") or []
@@ -1802,7 +2210,7 @@ def _launch_candidate(record, path, state_root, launcher, candidate_or_list):
     except launcher._LaunchError as exc:
         result = {"status": "failed", "errorCode": exc.error_code}
     except Exception:
-        _append_diag_log(state_root, traceback.format_exc())
+        _diagnostic(state_root, record.get("backend"), "launch", record["sessionName"], 0, "unexpected-error")
         result = {"status": "failed", "errorCode": "UNKNOWN_LAUNCH_RESULT"}
     status_value = result.get("status") if isinstance(result, dict) else None
     if status_value == "started":
@@ -1836,72 +2244,126 @@ def _launch_candidate(record, path, state_root, launcher, candidate_or_list):
         )
         _write_json(path, state_root, record, launcher)
         return False
+    code = result.get("errorCode") if isinstance(result, dict) else None
+    if code == "STATE_DISK_SPACE_LOW":
+        _set_progress(record, None, state="waiting", error_code=code, message="The state directory is low on space.")
+        _write_json(path, state_root, record, launcher)
+        return False
+    if code in {None, "UNKNOWN_LAUNCH_RESULT", "LAUNCH_OUTCOME_AMBIGUOUS", "LAUNCH_INTERNAL_ERROR"}:
+        _mark_ambiguous(record)
+        _write_json(path, state_root, record, launcher)
+        return True
     _set_terminal(
         record,
         "failed",
-        error_code=(
-            result.get("errorCode")
-            if isinstance(result, dict) and isinstance(result.get("errorCode"), str)
-            else "UNKNOWN_LAUNCH_RESULT"
-        ),
+        error_code=code,
         message="The registered task launch failed.",
     )
-    _write_json(path, state_root, record, launcher)
-    if record.get("retryOnExit"):
+    if record.get("retryOnExit") and code not in {"CONFIG_CHANGED", "RUNTIME_DIRECTORY_INVALID"}:
         if _can_retry_again(record):
             _prepare_retry(record, idle_state=None)
             _write_json(path, state_root, record, launcher)
             return False
         _mark_max_retries_exceeded(record)
-        _write_json(path, state_root, record, launcher)
+    _write_json(path, state_root, record, launcher)
     return True
+
+
+def _has_started(record):
+    return type(record.get("pid")) is int and record["pid"] > 0 and _valid_iso(record.get("startedAt"))
 
 
 def _watching_process(record):
     return record.get("state") == "started" and record.get("retryOnExit") is True and not record.get("retryFinished")
 
 
-def _process_is_running(key, proc_root="/proc"):
-    if not isinstance(key, dict):
-        return False
-    try:
-        with open(os.path.join(proc_root, "sys/kernel/random/boot_id"), encoding="ascii") as stream:
-            if stream.read().strip() != key.get("hostBootId"):
-                return False
-        with open(os.path.join(proc_root, str(key["pid"]), "stat"), encoding="ascii") as stream:
-            stat_line = stream.read(4096)
-        fields = stat_line[stat_line.rfind(")") + 2:].split()
-        return fields[0] not in {"Z", "X"} and fields[19] == key.get("startTicks")
-    except (FileNotFoundError, ProcessLookupError, KeyError, IndexError):
-        return False
-    except OSError:
-        return True
+def _valid_process_identity(key):
+    return (isinstance(key, dict) and type(key.get("pid")) is int and key["pid"] > 0
+            and isinstance(key.get("hostBootId"), str) and re.fullmatch(r"[a-zA-Z0-9-]{1,128}", key["hostBootId"]) is not None
+            and isinstance(key.get("startTicks"), str) and re.fullmatch(r"[0-9]{1,32}", key["startTicks"]) is not None)
 
 
-def _read_exit_code(record, state_root, launcher):
-    """Read real exit code written by supervisor wrapper when available."""
-    if not hasattr(launcher, "_exit_receipt_path"):
-        return None
-    attempt_arm = record.get("attemptArmId", record.get("armId"))
-    exit_path = launcher._exit_receipt_path(state_root, record["taskId"], attempt_arm)
+def _read_boot_id(proc_root="/proc"):
+    with open(os.path.join(proc_root, "sys/kernel/random/boot_id"), encoding="ascii") as stream:
+        return stream.read(128).strip()
+
+
+def _process_stat(pid, proc_root):
+    with open(os.path.join(proc_root, str(pid), "stat"), encoding="ascii") as stream:
+        data = stream.read(4096)
+    fields = data[data.rfind(")") + 2:].split()
+    return fields[0], fields[19]
+
+
+def _current_process_identity(pid):
     try:
-        data = _read_json(exit_path, launcher)
-    except _AgentError:
-        return None
-    if isinstance(data, dict) and type(data.get("exitCode")) is int:
-        if record.get("pid") is None or data.get("pid") == record.get("pid"):
-            return data["exitCode"]
+        state, start_ticks = _process_stat(pid, "/proc")
+        key = {"pid": pid, "hostBootId": _read_boot_id(), "startTicks": start_ticks}
+        if state not in {"Z", "X", "x"} and _valid_process_identity(key):
+            return key
+    except (OSError, ValueError, IndexError):
+        pass
     return None
 
 
+def _probe_process_identity(key, proc_root="/proc"):
+    if not _valid_process_identity(key):
+        return "unknown"
+    try:
+        boot_id = _read_boot_id(proc_root)
+        if not boot_id:
+            return "unknown"
+    except (OSError, ValueError):
+        return "unknown"
+    if boot_id != key["hostBootId"]:
+        return "missing"
+    try:
+        state, ticks = _process_stat(key["pid"], proc_root)
+        return "alive" if state not in {"Z", "X", "x"} and ticks == key["startTicks"] else "missing"
+    except (FileNotFoundError, ProcessLookupError):
+        return "missing"
+    except (OSError, ValueError, IndexError):
+        return "unknown"
+
+
+def _process_is_running(key, proc_root="/proc"):
+    return bool(_valid_process_identity(key)) and _probe_process_identity(key, proc_root) != "missing"
+
+
+def _exit_receipt(record, state_root, launcher):
+    attempt = record.get("attemptArmId") or record["armId"]
+    path = os.path.join(state_root, ".exit-" + _job_key(record["taskId"], attempt) + ".json")
+    data = _read_json(path, launcher)
+    if data is None:
+        return None
+    if (data.get("version", VERSION) != VERSION or data.get("configHash", record["configHash"]) != record["configHash"]
+            or type(data.get("exitCode")) is not int or type(data.get("pid")) is not int or data["pid"] <= 0
+            or (record.get("pid") is not None and data["pid"] != record["pid"])
+            or (data.get("startedAt") and record.get("startedAt") and data["startedAt"] != record["startedAt"])):
+        raise _AgentError("LAUNCH_OUTCOME_AMBIGUOUS")
+    return data
+
+
+def _read_exit_code(record, state_root, launcher):
+    if type(record.get("exitCode")) is int:
+        return record["exitCode"]
+    exit_receipt = _exit_receipt(record, state_root, launcher)
+    return exit_receipt["exitCode"] if exit_receipt is not None else None
+
+
 def _completion_reported(record, state_root, launcher):
-    # Priority 1: supervisor recorded real exitCode == 0
-    exit_code = _read_exit_code(record, state_root, launcher)
+    # The supervisor's exit code always takes precedence over task-written status.
+    try:
+        exit_code = _read_exit_code(record, state_root, launcher)
+    except _AgentError:
+        return False
     if exit_code is not None:
         record["exitCode"] = exit_code
-        if exit_code == 0:
-            return True
-    # Priority 2: standard status_json / HuggingFace trainer_state.json
+        return exit_code == 0
+    if getattr(launcher, "_lightweight", False):
+        return False
+    supervised = record["launchRequest"].get("useSupervisor") is True
+    attempt = record.get("attemptArmId") or record["armId"]
     for source in record["launchRequest"].get("sources", []):
         if source.get("kind") != "status_json":
             continue
@@ -1915,15 +2377,30 @@ def _completion_reported(record, state_root, launcher):
             continue
         if not isinstance(status, dict):
             continue
-        # HuggingFace trainer_state.json completion check
-        if isinstance(status.get("global_step"), (int, float)) and isinstance(status.get("max_steps"), (int, float)):
-            if status["max_steps"] > 0 and status["global_step"] >= status["max_steps"]:
-                return True
-        if status.get("status") not in {"completed", "finished", "succeeded", "success"}:
+        claimed_arm = status.get("attemptArmId") or status.get("armId")
+        if claimed_arm is not None and claimed_arm != attempt:
             continue
-        if record.get("pid") and status.get("pid") is not None and status.get("pid") != record["pid"]:
+        pid = status.get("pid")
+        if pid is not None and pid != record.get("pid"):
             continue
-        return True
+        if supervised and claimed_arm != attempt:
+            if pid is None or not _valid_process_identity(record.get("processKey")):
+                continue
+            try:
+                info = os.stat(opened["resolvedPath"], follow_symlinks=False)
+                identity = opened["identity"]
+                started = datetime.datetime.fromisoformat(record["startedAt"].replace("Z", "+00:00")).timestamp()
+                if (identity != {"dev": str(info.st_dev), "inode": str(info.st_ino)}
+                        or info.st_mtime < started or record["processKey"]["hostBootId"] != _read_boot_id()):
+                    continue
+            except (OSError, TypeError, ValueError, KeyError):
+                continue
+        step = status.get("global_step")
+        limit = status.get("max_steps")
+        if type(step) in (int, float) and type(limit) in (int, float) and 0 < limit <= step:
+            return True
+        if status.get("status") in {"completed", "finished", "succeeded", "success"}:
+            return True
     return False
 
 
@@ -1946,52 +2423,135 @@ def _mark_max_retries_exceeded(record):
 
 def _prepare_retry(record, idle_state):
     record["previousPid"] = record.get("pid")
+    record["previousAttemptArmId"] = record.get("attemptArmId") or record["armId"]
+    record["previousExitCode"] = record.get("exitCode")
     record["attemptArmId"] = str(uuid.uuid4())
     next_count = record.get("retryCount", 0) + 1
     record["retryCount"] = next_count
     base_backoff = record.get("retryBackoffSeconds", 0)
     delay = min(MAX_RETRY_BACKOFF_SECONDS, base_backoff * (2 ** max(0, next_count - 1))) if base_backoff > 0 else 0
     record["nextRetryAtEpoch"] = time.time() + delay if delay > 0 else 0
-    record["pid"] = None
-    record["processKey"] = None
-    record["startedAt"] = None
+    record.update(pid=None, processKey=None, startedAt=None, exitCode=None, retryFinished=False, state="waiting")
+    record.pop("outcomePendingSinceEpoch", None)
     _set_progress(record, None, message="Task exited before completion; waiting for eligible idle GPU(s).")
     if idle_state is not None:
-        idle_state.clear()
-        idle_state.update(_new_idle_state())
+        _reset_idle_state(idle_state, None)
 
 
-def _retry_iteration(job_key, state_root, launcher, idle_state):
-    path = _job_path(state_root, job_key)
-    control_fd = _acquire_file_lock(_control_lock_path(state_root, _read_json(path, launcher)["taskId"]), launcher)
+def _mark_ambiguous(record):
+    record["retryFinished"] = True
+    record.update(state="started" if _has_started(record) else "failed", errorCode="LAUNCH_OUTCOME_AMBIGUOUS",
+                  errorParams=None, message="The training attempt outcome could not be verified. Automatic launch is paused.")
+
+
+def _settle_started(record, state_root, launcher, idle_state=None):
+    key = record.get("processKey")
+    has_identity = _valid_process_identity(key) and key["pid"] == record.get("pid")
+    if has_identity and _process_is_running(key):
+        record.pop("outcomePendingSinceEpoch", None)
+        return True
     try:
-        record = _read_json(path, launcher)
-        if record["state"] in {"cancelled", "failed"} or record.get("retryFinished"):
-            return False
-        if _watching_process(record) and _process_is_running(record.get("processKey")):
-            record["lastCheckedAt"] = _iso_now()
-            _write_json(path, state_root, record, launcher)
+        exit_code = _read_exit_code(record, state_root, launcher)
+        exit_unreadable = False
+    except _AgentError:
+        exit_code, exit_unreadable = None, True
+    if exit_code is not None:
+        record["exitCode"] = exit_code
+    # Legacy, unsupervised launches had no exit receipt and used process identity and status.
+    needs_receipt = record["launchRequest"].get("useSupervisor") is True or exit_unreadable or not has_identity
+    if exit_code is None and needs_receipt:
+        now = time.time()
+        pending = record.get("outcomePendingSinceEpoch")
+        if not isinstance(pending, (int, float)) or pending > now:
+            record["outcomePendingSinceEpoch"] = pending = now
+        if now - pending < EXIT_RECEIPT_GRACE_SECONDS:
             return True
-        if record["state"] == "started" and _completion_reported(record, state_root, launcher):
-            record["retryFinished"] = True
-            record["state"] = "started"
-            record["errorCode"] = None
-            record["errorParams"] = None
-            record["message"] = "Task completed; automatic retry has finished."
-            record["lastCheckedAt"] = _iso_now()
-            _write_json(path, state_root, record, launcher)
-            return False
-        if record["state"] == "started":
-            if not _can_retry_again(record):
-                _mark_max_retries_exceeded(record)
-                _write_json(path, state_root, record, launcher)
-                return False
-            _prepare_retry(record, idle_state)
-            _write_json(path, state_root, record, launcher)
+        if now - pending < EXIT_RECEIPT_GRACE_SECONDS + 10 and _supervisor_still_writing(record, state_root, launcher):
             return True
-        return None
+    if exit_code == 0 or (exit_code is None and _completion_reported(record, state_root, launcher)):
+        record.pop("outcomePendingSinceEpoch", None)
+        record.update(state="started", retryFinished=True, errorCode=None, errorParams=None,
+                      message="Task completed; automatic retry has finished.")
+        return False
+    if exit_code is None and needs_receipt:
+        _mark_ambiguous(record)
+        return False
+    if not _can_retry_again(record):
+        _mark_max_retries_exceeded(record)
+        return False
+    _prepare_retry(record, idle_state)
+    return True
+
+
+def _supervisor_still_writing(record, state_root, launcher):
+    attempt = record.get("attemptArmId") or record["armId"]
+    _claim, path = launcher._attempt_paths(state_root, record["taskId"], attempt)
+    try:
+        receipt = _read_json(path, launcher)
+    except _AgentError:
+        return False
+    if not receipt or receipt.get("configHash") != record["configHash"]:
+        return False
+    result = receipt.get("result")
+    key = receipt.get("supervisorKey")
+    return (isinstance(result, dict) and result.get("pid") == record.get("pid")
+            and _valid_process_identity(key) and _probe_process_identity(key) != "missing")
+
+
+def _recover_attempt(record, state_root, launcher):
+    phase = record.get("preLossState") or record["state"]
+    record.pop("preLossState", None)
+    record["lastCheckedAt"] = _iso_now()
+    if _has_started(record):
+        record.update(state="started", errorCode=None, errorParams=None, message="The registered task was started.")
+        return _watching_process(record) and _settle_started(record, state_root, launcher)
+    outcome = _reconcile_saved_attempt(record, state_root, launcher)
+    if outcome == "config_mismatch":
+        _set_terminal(record, "failed", error_code="CONFIG_CHANGED", message="The launch receipt belongs to another configuration.")
+        return False
+    if outcome == "ambiguous" or (phase == "started" and outcome == "absent"):
+        _mark_ambiguous(record)
+        return False
+    if outcome == "started":
+        record.update(errorCode=None, errorParams=None, message="The registered task was started.")
+        return _watching_process(record) and _settle_started(record, state_root, launcher)
+    if outcome == "failed":
+        if not record.get("retryOnExit"):
+            return False
+        if record["errorCode"] == "STATE_DISK_SPACE_LOW":
+            _set_progress(record, None, error_code="STATE_DISK_SPACE_LOW", message="The state directory is low on space.")
+        elif not _can_retry_again(record):
+            _mark_max_retries_exceeded(record)
+            return False
+        else:
+            _prepare_retry(record, None)
+        return True
+    _set_progress(record, None, state="waiting", message=_waiting_message(record))
+    return True
+
+
+def _worker_record_current(record, generation):
+    return record is not None and (generation is _UNFENCED or record.get("watcherGeneration") == generation)
+
+
+def _retry_iteration(job_key, state_root, launcher, idle_state, generation=_UNFENCED):
+    path = _job_path(state_root, job_key)
+    initial = _read_wait_record(path, job_key, launcher)
+    if initial is None:
+        return False
+    control = _acquire_file_lock(_control_lock_path(state_root, initial["taskId"]), launcher)
+    try:
+        record = _read_wait_record(path, job_key, launcher)
+        if not _worker_record_current(record, generation) or record["state"] in {"cancelled", "failed"} or record.get("retryFinished"):
+            return False
+        if record["state"] != "started":
+            return None
+        keep_waiting = _settle_started(record, state_root, launcher, idle_state)
+        record["lastCheckedAt"] = _iso_now()
+        _write_json(path, state_root, record, launcher)
+        return keep_waiting
     finally:
-        _release_file_lock(control_fd)
+        _release_file_lock(control)
 
 
 def _worker_iteration(
@@ -2000,37 +2560,32 @@ def _worker_iteration(
     launcher,
     idle_state,
     *,
-    tmux_executable,
+    tmux_executable=None,
+    generation=_UNFENCED,
 ):
     path = _job_path(state_root, job_key)
-    record = _read_json(path, launcher)
-    if record is None:
+    record = _read_wait_record(path, job_key, launcher)
+    if not _worker_record_current(record, generation):
         return False
-    _validate_record(record, job_key=job_key)
     if record.get("retryOnExit"):
-        retry_result = _retry_iteration(job_key, state_root, launcher, idle_state)
+        retry_result = _retry_iteration(job_key, state_root, launcher, idle_state, generation)
         if retry_result is not None:
             return retry_result
     if record["state"] in _TERMINAL_STATES:
         return False
-    backend = record.get("backend") or "tmux"
-    if not _session_exists(tmux_executable, launcher._current_uid(), record["sessionName"], state_root, backend=backend, job_key=job_key):
-        control_fd = _acquire_file_lock(
-            _control_lock_path(state_root, record["taskId"]), launcher)
+    if record["state"] == "starting":
+        control_fd = _acquire_file_lock(_control_lock_path(state_root, record["taskId"]), launcher)
         try:
-            record = _read_json(path, launcher)
-            _validate_record(record, job_key=job_key)
-            if record["state"] not in _TERMINAL_STATES:
-                _set_terminal(
-                    record,
-                    "failed",
-                    error_code="SERVER_WAITER_LOST",
-                    message="The dedicated server waiter session is missing.",
-                )
+            record = _read_wait_record(path, job_key, launcher)
+            if not _worker_record_current(record, generation) or record["state"] in _TERMINAL_STATES:
+                return False
+            if record["state"] == "starting":
+                keep_waiting = _recover_attempt(record, state_root, launcher)
+                _reset_idle_state(idle_state, None)
                 _write_json(path, state_root, record, launcher)
+                return keep_waiting
         finally:
             _release_file_lock(control_fd)
-        return False
 
     # Enforce retry backoff window if recovering from a prior exit
     next_retry_at = record.get("nextRetryAtEpoch", 0)
@@ -2038,14 +2593,27 @@ def _worker_iteration(
         return True
 
     launch_resources = record["launchRequest"]
+    if not launcher._state_disk_ready(state_root):
+        control = _acquire_file_lock(_control_lock_path(state_root, record["taskId"]), launcher)
+        try:
+            record = _read_wait_record(path, job_key, launcher)
+            if not _worker_record_current(record, generation) or record["state"] in _TERMINAL_STATES:
+                return False
+            _reset_idle_state(idle_state, None)
+            _set_progress(record, None, state="waiting", error_code="STATE_DISK_SPACE_LOW",
+                          message="The state directory is low on free space or inodes.")
+            _write_json(path, state_root, record, launcher)
+            return True
+        finally:
+            _release_file_lock(control)
     disk_floor = launch_resources.get("minFreeDiskMiB", 0)
     if disk_floor:
         log_path = next(s["path"] for s in launch_resources["sources"] if s["sourceId"] == launch_resources["launch"]["logSourceId"])
         if shutil.disk_usage(os.path.dirname(log_path)).free < disk_floor * 1024**2:
             control = _acquire_file_lock(_control_lock_path(state_root, record["taskId"]), launcher)
             try:
-                record = _read_json(path, launcher)
-                if record["state"] in _TERMINAL_STATES:
+                record = _read_wait_record(path, job_key, launcher)
+                if not _worker_record_current(record, generation) or record["state"] in _TERMINAL_STATES:
                     return False
                 _reset_idle_state(idle_state, _monotonic())
                 _set_progress(
@@ -2060,14 +2628,26 @@ def _worker_iteration(
             finally:
                 _release_file_lock(control)
 
-    predecessors = [
+    earlier_records = [
         earlier for earlier in sorted(_queue_records(state_root, launcher), key=_queue_order)
         if _queue_order(earlier) < _queue_order(record)
         and earlier["state"] in {"waiting", "countdown", "starting"}
         and earlier.get("nextRetryAtEpoch", 0) <= time.time()
-        and _session_exists(tmux_executable, launcher._current_uid(), earlier["sessionName"], state_root,
-                            backend=earlier.get("backend", "tmux"), job_key=earlier["jobKey"])
     ]
+    missing_predecessors = {}
+    if earlier_records:
+        deadline = _monotonic() + 4
+        for earlier in earlier_records:
+            if _monotonic() >= deadline:
+                break
+            if _probe_lifetime_lock(state_root, earlier["jobKey"], launcher) != "missing":
+                continue
+            if earlier.get("watcherPendingUntilEpoch"):
+                continue
+            observation, _error = _backend_state(earlier, state_root, launcher, deadline, tmux_executable)
+            if observation == "missing":
+                missing_predecessors[earlier["jobKey"]] = earlier
+    predecessors = [earlier for earlier in earlier_records if earlier["jobKey"] not in missing_predecessors]
     include_free = launch_resources.get("minFreeMemoryMiB") or any(
         earlier["launchRequest"].get("minFreeMemoryMiB") for earlier in predecessors)
     query_started = _monotonic()
@@ -2102,11 +2682,8 @@ def _worker_iteration(
     queue_fd = None
     try:
         queue_fd = _acquire_file_lock(_queue_lock_path(state_root), launcher)
-        record = _read_json(path, launcher)
-        if record is None:
-            return False
-        _validate_record(record, job_key=job_key)
-        if record["state"] in _TERMINAL_STATES:
+        record = _read_wait_record(path, job_key, launcher)
+        if not _worker_record_current(record, generation) or record["state"] in _TERMINAL_STATES:
             return False
         if record["configHash"] != record["launchRequest"].get("configHash"):
             _set_terminal(
@@ -2118,17 +2695,18 @@ def _worker_iteration(
             _write_json(path, state_root, record, launcher)
             return False
 
-        earlier_keys = {earlier["jobKey"] for earlier in predecessors}
         current_predecessors = [
             earlier for earlier in sorted(_queue_records(state_root, launcher), key=_queue_order)
-            if earlier["jobKey"] in earlier_keys and earlier["state"] in {"waiting", "countdown", "starting"}
+            if (_queue_order(earlier) < _queue_order(record) and earlier["state"] in {"waiting", "countdown", "starting"}
+                and earlier.get("nextRetryAtEpoch", 0) <= time.time()
+                and not _same_waiter_revision(earlier, missing_predecessors.get(earlier["jobKey"])))
         ]
         reserved = _reserve_fifo_candidates(current_predecessors, query.get("csv") if isinstance(query, dict) else None,
                                             query_finished, state_root, launcher)
         eligible = _restrict_gpu_candidates(candidates, launch_resources, state_root=state_root, launcher=launcher)
         if launch_resources.get("gpuSharing"):
-            lock_root = launcher._runtime_lock_dir() if launch_resources.get("useLocalLocks") else state_root
-            eligible = [c for c in eligible if launcher._sharing_candidate_allowed(lock_root, launch_resources, c["uuid"])]
+            lock_roots = launcher._gpu_lock_directories(state_root)
+            eligible = [c for c in eligible if launcher._sharing_candidate_allowed(lock_roots, launch_resources, c["uuid"])]
             if not eligible and query_message is None:
                 query_error_code = "GPU_SHARING_WAITING"
                 query_message = "Waiting for free GPU memory and shared GPU slot."
@@ -2233,27 +2811,89 @@ def _emit_worker_progress(job_key, state_root, launcher):
         return
 
 
+def _claim_worker(job_key, state_root, launcher, supplied_generation):
+    path = _job_path(state_root, job_key)
+    initial = _read_wait_record(path, job_key, launcher)
+    if initial is None:
+        return None
+    control = _acquire_file_lock(_control_lock_path(state_root, initial["taskId"]), launcher)
+    try:
+        record = _read_wait_record(path, job_key, launcher)
+        if record is None or not _needs_waiter(record):
+            return None
+        generation = record.get("watcherGeneration")
+        if supplied_generation is not None and supplied_generation != generation:
+            return None
+        identity = _current_process_identity(os.getpid())
+        if identity is None:
+            raise _AgentError("SERVER_WAIT_UNCONFIRMED", unconfirmed=True)
+        if record.get("backend") == "setsid":
+            _write_json(_waiter_pid_path(state_root, job_key), state_root, identity, launcher)
+        record.update(watcherOwner=identity, watcherHost=_host_identity(),
+                      watcherPendingUntilEpoch=None, lastCheckedAt=_iso_now())
+        _write_json(path, state_root, record, launcher)
+        return record
+    finally:
+        _release_file_lock(control)
+
+
+def _lock_worker_runtime(record, launcher):
+    socket_path = record.get("tmuxSocketPath")
+    if not socket_path:
+        return None
+    fd = None
+    try:
+        _sockets, unknown = _tmux_socket_candidates(launcher._current_uid(), socket_path)
+        if unknown:
+            return None
+        fd = _open_runtime_directory(os.path.dirname(socket_path), launcher._current_uid())
+        locks = launcher._require_fcntl()
+        locks.flock(fd, locks.LOCK_SH | locks.LOCK_NB)
+        return fd
+    except (OSError, _AgentError, launcher._LaunchError):
+        _release_file_lock(fd)
+        return None
+
+
 def _run_worker(job_key, state_root, launcher, *, max_iterations=None):
-    if not _HEX64.fullmatch(job_key):
-        return 2
-    if not isinstance(state_root, str) or not os.path.isabs(state_root):
+    if not _HEX64.fullmatch(job_key) or not isinstance(state_root, str) or not os.path.isabs(state_root):
         return 2
     try:
-        info = os.lstat(state_root)
-        if (stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode)
-                or info.st_uid != launcher._current_uid()
+        info = os.lstat(os.path.normpath(state_root))
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != launcher._current_uid()
                 or not _mode_matches(info, 0o700)):
             return 2
     except OSError:
         return 2
-    lifetime_fd = _acquire_file_lock(
-        _lifetime_lock_path(state_root, job_key), launcher, nonblocking=True)
+    # A manager's nonblocking read probe can briefly own the inode during startup.
+    lifetime_path = _lifetime_lock_path(state_root, job_key)
+    lifetime_fd = None
+    for attempt in range(6):
+        lifetime_fd = _acquire_file_lock(lifetime_path, launcher, nonblocking=True)
+        if lifetime_fd is not None:
+            break
+        if attempt < 5:
+            _sleep(0.2)
     if lifetime_fd is None:
         return 3
+    runtime_fd = None
+    generation = os.environ.pop(WATCHER_GENERATION_ENV, None)
     try:
-        record_init = _read_json(_job_path(state_root, job_key), launcher)
-        backend = (record_init or {}).get("backend") or "tmux"
-        executable = _check_tmux() if backend == "tmux" else None
+        while True:
+            try:
+                initial = _claim_worker(job_key, state_root, launcher, generation)
+                break
+            except (_AgentError, OSError) as exc:
+                if not _storage_exhausted(exc):
+                    raise
+                # The reserved generation still fences this process if cancellation wins.
+                if generation is None:
+                    raise
+                _sleep(POLL_SECONDS)
+        if initial is None:
+            return 0
+        generation = initial.get("watcherGeneration")
+        runtime_fd = _lock_worker_runtime(initial, launcher)
         idle_state = _new_idle_state()
         iterations = 0
         while max_iterations is None or iterations < max_iterations:
@@ -2261,50 +2901,45 @@ def _run_worker(job_key, state_root, launcher, *, max_iterations=None):
             if iterations % 60 == 1:
                 _gc_state_directory(state_root, launcher)
             try:
-                keep_waiting = _worker_iteration(
-                    job_key, state_root, launcher, idle_state, tmux_executable=executable)
-            except (_AgentError, OSError) as exc:
+                keep_waiting = _worker_iteration(job_key, state_root, launcher, idle_state, generation=generation)
+            except (launcher._LaunchError, _AgentError, OSError) as exc:
                 if not _storage_exhausted(exc):
                     raise
                 _reset_idle_state(idle_state, None)
                 keep_waiting = True
-            if not keep_waiting:
-                _emit_worker_progress(job_key, state_root, launcher)
-                return 0
             _emit_worker_progress(job_key, state_root, launcher)
+            if not keep_waiting:
+                return 0
             if max_iterations is None or iterations < max_iterations:
                 _sleep(POLL_SECONDS)
         return 0
-    except _AgentError as exc:
-        _append_diag_log(state_root, f"AgentError({exc.error_code}): {exc.message or ''}\n{traceback.format_exc()}")
-        try:
-            control_fd = _acquire_file_lock(
-                _control_lock_path(state_root, _read_json(
-                    _job_path(state_root, job_key), launcher)["taskId"]),
-                launcher,
-            )
-        except Exception:
+    except (launcher._LaunchError, _AgentError) as exc:
+        _diagnostic(state_root, None, "worker", _session_name(job_key), 0, exc.error_code)
+        if getattr(exc, "unconfirmed", False):
             return 1
         try:
-            record = _read_json(_job_path(state_root, job_key), launcher)
-            if record is not None and record.get("state") not in _TERMINAL_STATES:
-                _set_terminal(
-                    record,
-                    "failed",
-                    error_code=exc.error_code,
-                    error_params=exc.error_params,
-                    message=exc.message or "The server waiter failed.",
-                )
-                _write_json(_job_path(state_root, job_key), state_root, record, launcher)
+            path = _job_path(state_root, job_key)
+            current = _read_wait_record(path, job_key, launcher)
+            if current is None:
+                return 1
+            control = _acquire_file_lock(_control_lock_path(state_root, current["taskId"]), launcher)
+            try:
+                current = _read_wait_record(path, job_key, launcher)
+                if _worker_record_current(current, generation) and current["state"] not in _TERMINAL_STATES:
+                    _set_terminal(current, "failed", error_code=exc.error_code,
+                                  error_params=getattr(exc, "error_params", None),
+                                  message=getattr(exc, "message", None) or "The server waiter failed.")
+                    _write_json(path, state_root, current, launcher)
+            finally:
+                _release_file_lock(control)
         except Exception:
-            return 1
-        finally:
-            _release_file_lock(control_fd)
+            pass
         return 1
     except Exception:
-        _append_diag_log(state_root, traceback.format_exc())
+        _diagnostic(state_root, None, "worker", _session_name(job_key), 0, "unexpected-error")
         return 1
     finally:
+        _release_file_lock(runtime_fd)
         _release_file_lock(lifetime_fd)
 
 
@@ -2352,14 +2987,18 @@ def _failure_payload(request, error):
     required_idle = request.get("idleSeconds") if isinstance(request, dict) else 1
     if type(required_idle) is not int or not 1 <= required_idle <= 86400:
         required_idle = 1
+    error_code = "STATE_DISK_SPACE_LOW" if _storage_exhausted(error) else error.error_code
     return _status(
         state="failed",
         arm_id=arm_id,
         config_hash=config_hash,
         required_idle=required_idle,
-        error_code=error.error_code,
+        error_code=error_code,
         error_params=getattr(error, "error_params", None),
         message=error.message or "The server waiter request failed.",
+        unconfirmed=getattr(error, "unconfirmed", False) or error_code in {
+            "AGENT_INTERNAL_ERROR", "STATE_FILE_INVALID", "STATE_WRITE_FAILED", "CONTROL_LOCK_FAILED",
+        },
     )
 
 
@@ -2394,8 +3033,8 @@ def _manager_main():
             "sourceId": None,
             "payload": _failure_payload(request, exc),
         }
-    except Exception:
-        exc = _AgentError("AGENT_INTERNAL_ERROR")
+    except Exception as internal:
+        exc = _AgentError("STATE_DISK_SPACE_LOW" if _storage_exhausted(internal) else "AGENT_INTERNAL_ERROR")
         return 2, {
             "version": VERSION,
             "requestId": request.get("requestId") if isinstance(request, dict) and isinstance(request.get("requestId"), str) else None,
