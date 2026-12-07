@@ -19,7 +19,7 @@ import { TrainingChart } from './TrainingChart';
 import { Icon } from './Icon';
 import { LogConsole } from './LogConsole';
 import { useLogBuffer } from '../hooks/useLogBuffer';
-import { AutoStartPanel } from './AutoStartPanel';
+import { AutoStartPanel, hasManagedTmuxSession, isTmuxAutoStartBackend } from './AutoStartPanel';
 import { JobControlModal } from './JobControlModal';
 
 interface TaskCockpitProps {
@@ -149,21 +149,22 @@ export function TaskCockpit({
   const handleOpenTerminal = async () => {
     if (!task || !host) return;
     setTerminalNote(null);
-    const sessionName = task.autoStart?.sessionName;
+    const useTmuxAttach = hasManagedTmuxSession(task.autoStart);
     if (window.desktop?.openSshTerminal) {
       try {
-        const res = await window.desktop.openSshTerminal({
-          hostId: host.hostId,
-          ...(sessionName ? { command: `tmux -L training-monitor-$(id -u) attach-session -t =${sessionName}` } : {}),
-        });
+        const res = await window.desktop.openSshTerminal(
+          useTmuxAttach
+            ? { hostId: host.hostId, taskId: task.taskId, kind: 'tmux_attach' }
+            : { hostId: host.hostId, kind: 'ssh' },
+        );
         if (!res.ok && window.desktop?.copyCommand) {
-          await handleCopyCommand(sessionName ? 'tmux_attach' : 'ssh');
+          await handleCopyCommand(useTmuxAttach ? 'tmux_attach' : 'ssh');
         }
       } catch {
         // Ignore terminal open errors gracefully
       }
     } else if (window.desktop?.copyCommand) {
-      await handleCopyCommand(sessionName ? 'tmux_attach' : 'ssh');
+      await handleCopyCommand(useTmuxAttach ? 'tmux_attach' : 'ssh');
     }
   };
 
@@ -226,6 +227,7 @@ export function TaskCockpit({
 
   const showAutoStart = Boolean(autoStartConfig && onConfigureAutoStart);
   const hasTerminalActions = Boolean((window.desktop?.openSshTerminal || window.desktop?.copyCommand) && host);
+  const showCopyTmuxAction = isTmuxAutoStartBackend(task.autoStart);
 
   return (
     <main
@@ -308,10 +310,12 @@ export function TaskCockpit({
                       <Icon name="terminal" size={12} />
                       <span>{t('cockpit.copySsh')}</span>
                     </button>
-                    <button type="button" role="menuitem" onClick={() => void handleCopyCommand('tmux_attach')}>
-                      <Icon name="layers" size={12} />
-                      <span>{t('cockpit.copyTmux')}</span>
-                    </button>
+                    {showCopyTmuxAction && (
+                      <button type="button" role="menuitem" onClick={() => void handleCopyCommand('tmux_attach')}>
+                        <Icon name="layers" size={12} />
+                        <span>{t('cockpit.copyTmux')}</span>
+                      </button>
+                    )}
                     <button type="button" role="menuitem" onClick={() => void handleCopyCommand('tail_log')}>
                       <Icon name="file" size={12} />
                       <span>{t('cockpit.copyTail')}</span>

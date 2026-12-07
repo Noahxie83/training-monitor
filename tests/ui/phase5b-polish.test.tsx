@@ -106,7 +106,7 @@ function makeAutoStartStatus(overrides: Partial<AutoStartStatus> = {}): AutoStar
   return {
     execution: 'server_tmux',
     remoteConfirmed: true,
-    sessionName: 'tm-session-1',
+    sessionName: `tm-wait-${'a'.repeat(40)}`,
     selectedDeviceId: 'GPU 0',
     armId: 'arm-1',
     phase: 'waiting',
