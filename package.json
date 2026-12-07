@@ -1,6 +1,6 @@
 {
   "name": "training-monitor",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Desktop monitoring for local, WSL, and remote machine learning training jobs.",
   "productName": "Training Monitor",
   "homepage": "https://github.com/Noahxie83/training-monitor",
