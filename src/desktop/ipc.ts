@@ -8,7 +8,7 @@ import type { HostUnreachableReconcileError } from '../launch/reconcile';
 import { CHANNELS } from './channels';
 import { rendererEntryUrl, syncWindowTheme } from './window';
 import { discoverSshHosts, discoverWslDistros } from '../transport/discovery';
-import { buildHelperCommand, openLocalSshTerminal } from './notifications';
+import { buildHelperCommand, buildManagedTmuxAttachRemoteCommand, openLocalSshTerminal } from './notifications';
 import {
   validateControlTaskRequest,
   validateDiscoveredProcesses,
@@ -58,6 +58,15 @@ function observeContents(contents: Electron.WebContents): void {
 }
 
 export function registerMonitorIpc(api: MonitorApi, windows?: MonitorWindows): () => void {
+  const managedSession = async (hostId: string, taskId?: string): Promise<string | undefined> => {
+    if (!taskId) return undefined;
+    const snapshot = await api.getSnapshot();
+    const status = snapshot.tasks.find((task) => task.taskId === taskId && task.hostId === hostId)?.autoStart;
+    if ((!status?.backend || status.backend === 'tmux') && status?.sessionName && /^tm-wait-[a-f0-9]{40}$/.test(status.sessionName)) {
+      return status.sessionName;
+    }
+    return undefined;
+  };
   const handlers: [string, (event: IpcMainInvokeEvent, arg?: unknown) => unknown][] = [
     [CHANNELS.snapshot, async (event) => { assertSender(event); return validateMonitorSnapshot(await api.getSnapshot()); }],
     [CHANNELS.subscribe, (event, arg) => {
@@ -216,17 +225,23 @@ export function registerMonitorIpc(api: MonitorApi, windows?: MonitorWindows): (
     [CHANNELS.discoverWsl, async (event) => { assertSender(event); return validateDiscoveredWslDistros(await discoverWslDistros()); }],
     [CHANNELS.openSshTerminal, async (event, arg) => {
       assertSender(event);
-      if (!arg || typeof arg !== 'object' || Array.isArray(arg) || Object.keys(arg).some((k) => !['hostId', 'command'].includes(k))) {
+      if (!arg || typeof arg !== 'object' || Array.isArray(arg) || Object.keys(arg).some((k) => !['hostId', 'command', 'taskId', 'kind'].includes(k))) {
         throw new TypeError('INVALID_TERMINAL_REQUEST');
       }
       const req = arg as OpenSshTerminalRequest;
       if (typeof req.hostId !== 'string' || !req.hostId || req.hostId.length > 256 ||
+          (req.taskId !== undefined && (typeof req.taskId !== 'string' || !req.taskId || req.taskId.length > 256)) ||
+          (req.kind !== undefined && req.kind !== 'ssh' && req.kind !== 'tmux_attach') ||
           (req.command !== undefined && (typeof req.command !== 'string' || req.command.length > 1024 || /[\u0000-\u001f\u007f]/.test(req.command)))) {
         throw new TypeError('INVALID_TERMINAL_REQUEST');
       }
       const reg = validateRegistry(await api.getRegistry());
       const host = reg.hosts.find((h) => h.hostId === req.hostId);
       if (!host) throw new Error('HOST_NOT_REGISTERED');
+      if (req.kind === 'tmux_attach') {
+        const session = await managedSession(req.hostId, req.taskId);
+        return openLocalSshTerminal(host, session ? buildManagedTmuxAttachRemoteCommand(session) : undefined);
+      }
       return openLocalSshTerminal(host, req.command);
     }],
     [CHANNELS.copyCommand, async (event, arg) => {
@@ -244,12 +259,9 @@ export function registerMonitorIpc(api: MonitorApi, windows?: MonitorWindows): (
       const host = reg.hosts.find((h) => h.hostId === req.hostId);
       if (!host) throw new Error('HOST_NOT_REGISTERED');
       const task = req.taskId ? reg.tasks.find((t) => t.taskId === req.taskId) : undefined;
-      let sessionName: string | null = null;
-      if (req.kind === 'tmux_attach' && req.taskId) {
-        const snap = await api.getSnapshot();
-        sessionName = snap.tasks.find((t) => t.taskId === req.taskId)?.autoStart?.sessionName ?? null;
-      }
-      const cmd = buildHelperCommand(req.kind, host, task, req.sourceId, sessionName);
+      const session = req.kind === 'tmux_attach' ? await managedSession(req.hostId, req.taskId) : undefined;
+      const kind = req.kind === 'tmux_attach' && req.taskId && !session ? 'ssh' : req.kind;
+      const cmd = buildHelperCommand(kind, host, task, req.sourceId, session);
       clipboard.writeText(cmd);
       return cmd;
     }],

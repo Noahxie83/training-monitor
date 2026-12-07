@@ -102,11 +102,18 @@ export class AutoStartController {
 
   private unconfirmed(state: State, code: string, message: string): void {
     state.lastPolledAtMs = null;
-    Object.assign(state.status, { phase: 'blocked', remoteConfirmed: false, errorCode: code, errorParams: undefined, message });
+    Object.assign(state.status, { remoteConfirmed: false, errorCode: code, errorParams: undefined, message });
   }
 
   private project(state: State, result: ServerWaitResult): void {
-    const phase = result.state === 'cancelled' || result.state === 'missing' ? 'blocked' : result.state;
+    const started = result.pid !== null && result.startedAt !== null;
+    const uncertain = result.unconfirmed && (result.state === 'failed' || result.state === 'missing' ||
+      (state.status.phase === 'started' && !started));
+    if (uncertain && (!started || state.status.pid !== null)) {
+      this.unconfirmed(state, result.errorCode ?? 'SERVER_WAIT_UNCONFIRMED', formatServerWaitMessage(result));
+      return;
+    }
+    const phase = uncertain ? 'started' : result.state === 'cancelled' || result.state === 'missing' ? 'blocked' : result.state;
     Object.assign(state.status, {
       phase,
       idleElapsedSeconds: result.idleElapsedSeconds,
@@ -119,14 +126,14 @@ export class AutoStartController {
         ? { ...result.errorParams, count: result.retryCount ?? result.maxRetries ?? 3 }
         : result.errorParams ?? undefined,
       message: formatServerWaitMessage(result),
-      remoteConfirmed: true,
+      remoteConfirmed: !result.unconfirmed,
       sessionName: result.sessionName,
       selectedDeviceId: result.selectedDeviceId,
-      ...(result.selectedDeviceIds ? { selectedDeviceIds: [...result.selectedDeviceIds] } : { selectedDeviceIds: undefined }),
-      ...(typeof result.retryCount === 'number' ? { retryCount: result.retryCount } : {}),
-      ...(typeof result.maxRetries === 'number' ? { maxRetries: result.maxRetries } : {}),
-      ...(result.exitCode !== undefined ? { exitCode: result.exitCode } : {}),
-      ...(result.backend ? { backend: result.backend } : {}),
+      selectedDeviceIds: result.selectedDeviceIds ? [...result.selectedDeviceIds] : undefined,
+      retryCount: result.retryCount,
+      maxRetries: result.maxRetries,
+      exitCode: result.exitCode,
+      backend: result.backend,
     });
   }
 
@@ -156,14 +163,16 @@ export class AutoStartController {
     try {
       let result = await transport.getServerWait(task, state.hash, signal);
       if (result.armId !== c.armId || result.configHash !== state.hash) throw new Error('SERVER_WAIT_RESPONSE_MISMATCH');
-      if (result.state === 'missing' || (c.retryOnExit && result.errorCode === 'SERVER_WAITER_LOST')) {
+      if (!result.unconfirmed && (result.state === 'missing' || (c.retryOnExit &&
+        (result.errorCode === 'SERVER_WAITER_LOST' || result.errorCode === 'SERVER_WAITER_REPAIR_PENDING')))) {
         const registry = await this.options.registryProvider();
         const current = registry.tasks.find(item => item.taskId === task.taskId);
         const currentHost = registry.hosts.find(item => item.hostId === host.hostId);
         if (signal.aborted || !current?.enabled || !current.autoStart?.enabled || !currentHost?.enabled || launchConfigHash(currentHost, current) !== state.hash) {
           this.unconfirmed(state, 'REGISTRY_CHANGED', '配置已变化，等待重新确认'); return;
         }
-        state.status.message = '正在提交到服务器；确认托管后可关闭本机';
+        if (result.state !== 'missing') this.project(state, result);
+        else state.status.message = '正在提交到服务器；确认托管后可关闭本机';
         try { await this.options.onChange?.(); } catch { /* Publishing does not control the persistent job. */ }
         result = await transport.ensureServerWait(current, state.hash, signal);
       }
@@ -182,7 +191,7 @@ export class AutoStartController {
         throw new Error('SERVER_WAIT_RESPONSE_MISMATCH');
       }
       this.project(state, result);
-      state.lastPolledAtMs = clock();
+      state.lastPolledAtMs = state.status.remoteConfirmed ? clock() : null;
     } catch {
       this.unconfirmed(state, 'SERVER_WAIT_UNCONFIRMED', '无法确认服务器托管状态；若已提交，关闭本机不会停止等待，请重连确认');
     } finally { this.active.delete(task.taskId); }

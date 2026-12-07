@@ -189,27 +189,47 @@ it('keeps forced remote cancels in SQLite across monitor restarts and flushes af
     } as unknown as Transport);
     try {
       const next = structuredClone(registry);
-      next.tasks = [];
+      next.hosts[0]!.stateDir = '/home/user/new-state';
       await offline.api.saveRegistry(next, { forceLocal: true });
       expect(pausedProbe).not.toHaveBeenCalled();
-      expect(await offline.store.getPendingRemoteCancels!('h-ssh')).toHaveLength(1);
+      expect(await offline.store.getPendingRemoteCancels!('h-ssh')).toMatchObject([
+        { stateDir: '/var/lib/tm-state', configHash: launchConfigHash(original.hosts[0]!, original.tasks[0]!) },
+      ]);
     } finally {
       await offline.api.stop();
     }
-    const cancel = vi.fn().mockResolvedValue({
+    const cancelled = {
       armId: original.tasks[0]!.autoStart!.armId,
       configHash: launchConfigHash(original.hosts[0]!, original.tasks[0]!),
       state: 'cancelled',
-    });
+    };
+    const cancel = vi.fn().mockResolvedValueOnce({ ...cancelled, unconfirmed: true }).mockResolvedValue(cancelled);
+    const remote = {
+      state: 'missing', armId: original.tasks[0]!.autoStart!.armId,
+      configHash: launchConfigHash(registry.hosts[0]!, registry.tasks[0]!),
+      idleElapsedSeconds: 0, requiredIdleSeconds: 60, lastCheckedAt: null, startedAt: null, pid: null,
+      errorCode: null, message: null, sessionName: null, selectedDeviceId: null,
+    };
+    const getServerWait = vi.fn().mockResolvedValue(remote);
+    const ensureServerWait = vi.fn().mockResolvedValue({ ...remote, state: 'waiting' });
     const online = await make({
-      cancelServerWait: cancel,
+      cancelServerWait: cancel, getServerWait, ensureServerWait,
       probeHost: async () => ({ hostId: 'h-ssh', connection: 'connected', scanComplete: true,
         observedAt: new Date(clock()).toISOString(), freshness: 'fresh', hostBootId: 'boot',
         errorCode: null, phase: null }),
+      probeTask: async () => ({ taskId: original.tasks[0]!.taskId, hostId: 'h-ssh', scanComplete: true,
+        observedAt: new Date(clock()).toISOString(), freshness: 'fresh',
+        processScanError: null, errorCode: null, sources: [], processes: [] }),
     } as unknown as Transport);
     try {
       await online.api.requestRefresh({});
       expect(cancel).toHaveBeenCalledOnce();
+      expect(ensureServerWait).not.toHaveBeenCalled();
+      expect(await online.store.getPendingRemoteCancels!('h-ssh')).toHaveLength(1);
+      await online.api.requestRefresh({});
+      expect(cancel).toHaveBeenCalledTimes(2);
+      expect(ensureServerWait).toHaveBeenCalledOnce();
+      expect(cancel.mock.calls[0]![3]).toMatchObject({ stateDir: '/var/lib/tm-state' });
       expect(await online.store.getPendingRemoteCancels!('h-ssh')).toEqual([]);
     } finally {
       await online.api.stop();

@@ -55,6 +55,39 @@ describe('server-owned GPU wait controller', () => {
     expect(f.ensure).toHaveBeenCalledTimes(1);
     expect(f.status()?.phase).toBe('waiting');
   });
+  it('keeps the running attempt when remote waiter supervision is unconfirmed', async () => {
+    const f = fixture();
+    f.registry.tasks[0]!.autoStart!.retryOnExit = true;
+    const configHash = launchConfigHash(f.registry.hosts[0]!, f.registry.tasks[0]!);
+    const startedAt = '2026-11-11T00:00:30Z';
+    f.remote({ state: 'started', startedAt, pid: 42, selectedDeviceId: 'GPU 7', configHash });
+    await f.tick();
+    f.remote({ state: 'failed', startedAt: null, pid: null, selectedDeviceId: null, unconfirmed: true,
+      errorCode: 'SERVER_WAIT_UNCONFIRMED' });
+    await f.tick(undefined, { force: true });
+    expect(f.status()).toMatchObject({ phase: 'started', pid: 42, selectedDeviceId: 'GPU 7', startedAt, remoteConfirmed: false });
+    expect(f.ensure).not.toHaveBeenCalled();
+
+    f.remote({ state: 'started', startedAt, pid: 42, selectedDeviceId: 'GPU 7',
+      errorCode: 'SERVER_WAITER_REPAIR_PENDING', errorParams: { attempt: 2, maxAttempts: 3 } });
+    await f.tick();
+    expect(f.ensure).not.toHaveBeenCalled();
+    f.remote({ unconfirmed: undefined });
+    f.ensure.mockImplementationOnce(async () => ({ ...(await f.get()), errorCode: 'SERVER_WAITER_START_FAILED' }));
+    await f.tick();
+    expect(f.ensure).toHaveBeenCalledOnce();
+    expect(f.status()).toMatchObject({ phase: 'started', pid: 42, startedAt, errorCode: 'SERVER_WAITER_START_FAILED' });
+  });
+  it('clears an earlier exit code and backend when a later result omits them', async () => {
+    const f = fixture();
+    f.remote({ state: 'started', pid: 42, startedAt: '2026-11-11T00:00:30Z', exitCode: 9, backend: 'setsid' });
+    await f.tick();
+    expect(f.status()?.exitCode).toBe(9);
+    f.remote({ state: 'waiting', pid: null, startedAt: null, exitCode: undefined, backend: undefined });
+    await f.tick(undefined, { force: true });
+    expect(f.status()?.exitCode).toBeUndefined();
+    expect(f.status()?.backend).toBeUndefined();
+  });
   it('allows persistent retry without requiring a private completion status_json source', () => {
     const registry = autoRegistry(); const task = registry.tasks[0]!;
     task.autoStart!.retryOnExit = true;

@@ -11,6 +11,8 @@ export interface PendingRemoteCancel {
   configHash: string;
   task: TaskRegistration;
   queuedAt: string;
+  stateDir?: string;
+  hostAllowedRoots?: string[];
 }
 
 export interface HostUnreachableReconcileError extends Error {
@@ -86,6 +88,8 @@ export async function cancelChangedServerWaits(
       configHash: oldHash,
       task: structuredClone(oldTask),
       queuedAt: nowIso,
+      ...(oldHost.stateDir ? { stateDir: oldHost.stateDir } : {}),
+      hostAllowedRoots: [...oldHost.allowedRoots],
     };
 
     if (signal.aborted) {
@@ -108,6 +112,7 @@ export async function cancelChangedServerWaits(
 
     const confirmed = !signal.aborted &&
       result !== null &&
+      !result.unconfirmed &&
       result.armId === oldTask.autoStart!.armId &&
       result.configHash === oldHash &&
       CONFIRMED_SERVER_WAIT_STATES.includes(result.state);
@@ -147,11 +152,12 @@ export async function flushPendingRemoteCancels(
       continue;
     }
     try {
-      const result = await transport.cancelServerWait(item.task, item.configHash, signal);
+      const result = await transport.cancelServerWait(item.task, item.configHash, signal, item);
       const confirmed =
+        !result.unconfirmed &&
         result.armId === item.armId &&
         result.configHash === item.configHash &&
-        (CONFIRMED_SERVER_WAIT_STATES.includes(result.state) || result.errorCode === 'CONFIG_CHANGED');
+        CONFIRMED_SERVER_WAIT_STATES.includes(result.state);
       if (confirmed) {
         flushed.push(item);
       } else {

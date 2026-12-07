@@ -117,12 +117,12 @@ class LauncherTests(unittest.TestCase):
         patches = self.launch_patches(**patch_options)
         if os.name == "nt":
             patches.insert(-1, mock.patch.object(launcher.os, "fchmod", create=True))
-        popen = patches[-1]
+        popen_patch = patches[-1]
         for patcher in patches[:-1]:
             patcher.start()
             self.addCleanup(patcher.stop)
-        popen = popen.start()
-        self.addCleanup(popen.stop)
+        popen = popen_patch.start()
+        self.addCleanup(popen_patch.stop)
         return launcher.launch_task(request or self.request()), popen
 
     def test_gpu_parser_matches_uuid_and_rejects_busy_na_and_unknown_without_spawn(self):

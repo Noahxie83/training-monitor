@@ -198,6 +198,26 @@ function parseRoots(
   return { roots, error: null };
 }
 
+function parseStateDir(
+  raw: string,
+  allowWindowsDrive: boolean,
+  t: TranslateFn,
+): { stateDir?: string; error: string | null } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { stateDir: undefined, error: null };
+  if (trimmed.startsWith('~')) {
+    return { error: t('settings.validation.stateDirNoTilde') };
+  }
+  if (!isValidAbsolutePath(trimmed, allowWindowsDrive)) {
+    return {
+      error: allowWindowsDrive
+        ? t('settings.validation.stateDirAbsWin')
+        : t('settings.validation.stateDirAbsPosix'),
+    };
+  }
+  return { stateDir: trimmed, error: null };
+}
+
 function parsePollSeconds(raw: string, t: TranslateFn): { pollIntervalMs?: number; error: string | null } {
   const trimmed = raw.trim();
   if (!trimmed) return { pollIntervalMs: undefined, error: null };
@@ -319,6 +339,7 @@ export function SettingsModal({
   const [newHostLabel, setNewHostLabel] = useState('');
   const [newHostKind, setNewHostKind] = useState<HostKind>('ssh');
   const [newHostRoots, setNewHostRoots] = useState('');
+  const [newHostStateDir, setNewHostStateDir] = useState('');
   const [newHostPollSec, setNewHostPollSec] = useState('5');
   const [newHostAllowJobControl, setNewHostAllowJobControl] = useState(false);
   const [newTargetFields, setNewTargetFields] = useState<TargetFormState>({ ...EMPTY_TARGET_FORM });
@@ -335,6 +356,7 @@ export function SettingsModal({
   const [editHostLabel, setEditHostLabel] = useState('');
   const [editHostKind, setEditHostKind] = useState<HostKind>('ssh');
   const [editHostRoots, setEditHostRoots] = useState('');
+  const [editHostStateDir, setEditHostStateDir] = useState('');
   const [editHostPollSec, setEditHostPollSec] = useState('5');
   const [editHostAllowJobControl, setEditHostAllowJobControl] = useState(false);
   const [editTargetFields, setEditTargetFields] = useState<TargetFormState>({ ...EMPTY_TARGET_FORM });
@@ -514,6 +536,7 @@ export function SettingsModal({
     setEditHostLabel(h.label);
     setEditHostKind(h.target.kind);
     setEditHostRoots(h.allowedRoots.join('; '));
+    setEditHostStateDir(h.stateDir ?? '');
     setEditHostPollSec(String(Math.round((h.pollIntervalMs ?? 5000) / 1000)));
     setEditHostAllowJobControl(Boolean(h.allowJobControl));
     setEditTargetFields(targetToFormState(h.target));
@@ -524,6 +547,11 @@ export function SettingsModal({
     const parsedRoots = parseRoots(editHostRoots, editHostKind === 'local', t);
     if (!parsedRoots.roots) {
       setValidationError(parsedRoots.error);
+      return;
+    }
+    const parsedStateDir = parseStateDir(editHostStateDir, editHostKind === 'local', t);
+    if (parsedStateDir.error) {
+      setValidationError(parsedStateDir.error);
       return;
     }
     const built = buildAndValidateTarget(editHostKind, editTargetFields, t);
@@ -545,6 +573,8 @@ export function SettingsModal({
           allowedRoots: parsedRoots.roots!,
           target: built.target!,
         };
+        if (parsedStateDir.stateDir) nextHost.stateDir = parsedStateDir.stateDir;
+        else delete nextHost.stateDir;
         if (poll.pollIntervalMs && poll.pollIntervalMs !== 5000) nextHost.pollIntervalMs = poll.pollIntervalMs;
         else delete nextHost.pollIntervalMs;
         if (editHostAllowJobControl) nextHost.allowJobControl = true;
@@ -574,6 +604,11 @@ export function SettingsModal({
       setValidationError(parsedRoots.error);
       return;
     }
+    const parsedStateDir = parseStateDir(newHostStateDir, newHostKind === 'local', t);
+    if (parsedStateDir.error) {
+      setValidationError(parsedStateDir.error);
+      return;
+    }
     const built = buildAndValidateTarget(newHostKind, newTargetFields, t);
     if (!built.target) {
       setValidationError(built.error);
@@ -591,6 +626,7 @@ export function SettingsModal({
       enabled: true,
       allowedRoots: parsedRoots.roots,
       target: built.target,
+      ...(parsedStateDir.stateDir ? { stateDir: parsedStateDir.stateDir } : {}),
       ...(poll.pollIntervalMs && poll.pollIntervalMs !== 5000 ? { pollIntervalMs: poll.pollIntervalMs } : {}),
       ...(newHostAllowJobControl ? { allowJobControl: true } : {}),
     };
@@ -599,6 +635,7 @@ export function SettingsModal({
     setNewHostId('');
     setNewHostLabel('');
     setNewHostRoots('');
+    setNewHostStateDir('');
     setNewHostPollSec('5');
     setNewHostAllowJobControl(false);
     setNewTargetFields({ ...EMPTY_TARGET_FORM });
@@ -641,6 +678,7 @@ export function SettingsModal({
     setNewHostId('');
     setNewHostLabel('');
     setNewHostRoots('');
+    setNewHostStateDir('');
     setNewHostPollSec('5');
     setNewHostAllowJobControl(false);
     setNewTargetFields({ ...EMPTY_TARGET_FORM });
@@ -662,6 +700,11 @@ export function SettingsModal({
         setValidationError(parsedRoots.error);
         return;
       }
+      const parsedStateDir = parseStateDir(editHostStateDir, editHostKind === 'local', t);
+      if (parsedStateDir.error) {
+        setValidationError(parsedStateDir.error);
+        return;
+      }
       const built = buildAndValidateTarget(editHostKind, editTargetFields, t);
       if (!built.target) {
         setValidationError(built.error);
@@ -680,6 +723,8 @@ export function SettingsModal({
           allowedRoots: parsedRoots.roots,
           target: built.target,
         };
+        if (parsedStateDir.stateDir) nextHost.stateDir = parsedStateDir.stateDir;
+        else delete nextHost.stateDir;
         if (poll.pollIntervalMs && poll.pollIntervalMs !== 5000) nextHost.pollIntervalMs = poll.pollIntervalMs;
         else delete nextHost.pollIntervalMs;
         if (editHostAllowJobControl) nextHost.allowJobControl = true;
@@ -703,6 +748,11 @@ export function SettingsModal({
         setValidationError(parsedRoots.error);
         return;
       }
+      const parsedStateDir = parseStateDir(newHostStateDir, newHostKind === 'local', t);
+      if (parsedStateDir.error) {
+        setValidationError(parsedStateDir.error);
+        return;
+      }
       const built = buildAndValidateTarget(newHostKind, newTargetFields, t);
       if (!built.target) {
         setValidationError(built.error);
@@ -719,6 +769,7 @@ export function SettingsModal({
         enabled: true,
         allowedRoots: parsedRoots.roots,
         target: built.target,
+        ...(parsedStateDir.stateDir ? { stateDir: parsedStateDir.stateDir } : {}),
         ...(poll.pollIntervalMs && poll.pollIntervalMs !== 5000 ? { pollIntervalMs: poll.pollIntervalMs } : {}),
         ...(newHostAllowJobControl ? { allowJobControl: true } : {}),
       });
@@ -746,6 +797,14 @@ export function SettingsModal({
           );
           return;
         }
+      }
+      if (h.stateDir !== undefined && !isValidAbsolutePath(h.stateDir, allowWin)) {
+        setValidationError(
+          allowWin
+            ? t('settings.validation.hostStateDirWin', { hostId: h.hostId })
+            : t('settings.validation.hostStateDirPosix', { hostId: h.hostId }),
+        );
+        return;
       }
       hostById.set(h.hostId, h);
     }
@@ -1412,6 +1471,22 @@ export function SettingsModal({
                       </label>
                     </div>
 
+                    <label className="form-label">
+                      {t('settings.formStateDir')}
+                      <input
+                        type="text"
+                        className="form-input is-mono"
+                        placeholder={
+                          newHostKind === 'local'
+                            ? t('settings.placeholderStateDirLocal')
+                            : t('settings.placeholderStateDirRemote')
+                        }
+                        value={newHostStateDir}
+                        onChange={(e) => setNewHostStateDir(e.target.value)}
+                      />
+                      <span className="form-hint">{t('settings.formStateDirHint')}</span>
+                    </label>
+
                     <label className="setting-check-row">
                       <input
                         type="checkbox"
@@ -1602,6 +1677,23 @@ export function SettingsModal({
                               placeholder="/workspace"
                             />
 
+                            <label className="form-label">
+                              {t('settings.formStateDir')}
+                              <input
+                                type="text"
+                                className="form-input form-input-sm is-mono"
+                                value={editHostStateDir}
+                                onChange={(e) => setEditHostStateDir(e.target.value)}
+                                aria-label={t('settings.editStateDirAria')}
+                                placeholder={
+                                  editHostKind === 'local'
+                                    ? t('settings.placeholderStateDirLocal')
+                                    : t('settings.placeholderStateDirRemote')
+                                }
+                              />
+                              <span className="form-hint">{t('settings.formStateDirHint')}</span>
+                            </label>
+
                             <label className="setting-check-row">
                               <input
                                 type="checkbox"
@@ -1632,6 +1724,12 @@ export function SettingsModal({
                             </span>
                             {h.allowedRoots.length > 0 && (
                               <code className="text-muted">{h.allowedRoots.join('; ')}</code>
+                            )}
+                            {h.stateDir && (
+                              <span className="host-config-statedir">
+                                <span className="text-muted">{t('settings.stateDirSummaryLabel')}:</span>
+                                <code className="text-muted">{h.stateDir}</code>
+                              </span>
                             )}
                           </div>
                         )}

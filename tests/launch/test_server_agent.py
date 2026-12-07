@@ -63,6 +63,7 @@ class ServerAgentTests(unittest.TestCase):
         self.fcntl = types.SimpleNamespace(
             LOCK_EX=1,
             LOCK_NB=2,
+            LOCK_SH=4,
             flock=mock.Mock(),
         )
         self.fcntl_patch = mock.patch.object(launcher, "_fcntl", self.fcntl)
@@ -84,7 +85,13 @@ class ServerAgentTests(unittest.TestCase):
         self.addCleanup(self.state_directory_patch.stop)
 
         self.original_new_session = agent._new_session
-        self.new_session = mock.Mock()
+        def acknowledge(_executable, _uid, _session, _script, job_key, state_root, **_options):
+            path = agent._job_path(state_root, job_key)
+            record = agent._read_json(path, launcher)
+            record["watcherPendingUntilEpoch"] = None
+            agent._write_json(path, state_root, record, launcher)
+
+        self.new_session = mock.Mock(side_effect=acknowledge)
         self.session_exists = mock.Mock(return_value=True)
         self.new_session_patch = mock.patch.object(agent, "_new_session", self.new_session)
         self.new_session_patch.start()
@@ -96,6 +103,14 @@ class ServerAgentTests(unittest.TestCase):
         self.tmux_patch = mock.patch.object(agent, "_check_tmux", return_value="/usr/bin/tmux")
         self.tmux_patch.start()
         self.addCleanup(self.tmux_patch.stop)
+        if os.name == "nt":
+            self.identity_patch = mock.patch.object(
+                agent,
+                "_current_process_identity",
+                side_effect=lambda pid: {"hostBootId": "test-boot", "pid": pid, "startTicks": "1"},
+            )
+            self.identity_patch.start()
+            self.addCleanup(self.identity_patch.stop)
 
     def launch_request(self, **overrides):
         request = {
@@ -200,10 +215,11 @@ class ServerAgentTests(unittest.TestCase):
         self.assertEqual(argv[5], str(self.host / agent.STATE_DIRECTORY))
 
         completed = types.SimpleNamespace(returncode=0, stdout=b"tmux 3.4\n")
+        uid = launcher._current_uid()
         with mock.patch.object(agent.subprocess, "run", return_value=completed) as run:
             self.original_new_session(
                 "/usr/bin/tmux",
-                1000,
+                uid,
                 "tm-wait-test",
                 "/state/.server-worker-v1-test.py",
                 "a" * 64,
@@ -211,7 +227,7 @@ class ServerAgentTests(unittest.TestCase):
             )
         command = run.call_args.args[0]
         self.assertFalse(run.call_args.kwargs["shell"])
-        expected_socket = os.path.join(agent._runtime_socket_dir(1000), "tmux.sock")
+        expected_socket = os.path.join(agent._runtime_socket_dir(uid), "tmux.sock")
         self.assertEqual(command[:5], [
             "/usr/bin/tmux", "-S", expected_socket, "-f", "/dev/null",
         ])
@@ -289,7 +305,7 @@ class ServerAgentTests(unittest.TestCase):
         self.assertEqual(again["state"], "failed")
         self.new_session.assert_called_once()
 
-    def test_persistent_waiter_recreates_lost_session_with_fresh_attempt(self):
+    def test_persistent_waiter_keeps_queued_attempt_and_fifo_on_repair(self):
         first, status_file = self.retry_record(started=False)
         request = self.ensure_request(retryOnExit=True, idle_seconds=60)
         request["launchRequest"]["sources"].append({"sourceId": "status", "kind": "status_json", "path": str(status_file)})
@@ -297,11 +313,191 @@ class ServerAgentTests(unittest.TestCase):
         restored = agent.ensure_server_wait(request, launcher, worker_source=b"worker-source")
         self.assertEqual(restored["state"], "waiting")
         self.assertEqual(restored["armId"], first["armId"])
-        self.assertNotEqual(self.read_job()["attemptArmId"], first["attemptArmId"])
+        self.assertEqual(self.read_job()["attemptArmId"], first["attemptArmId"])
+        self.assertEqual(self.read_job()["queueOrder"], first["queueOrder"])
         self.assertEqual(self.new_session.call_count, 2)
         self.session_exists.return_value = True
         agent.ensure_server_wait(request, launcher, worker_source=b"worker-source")
         self.assertEqual(self.new_session.call_count, 2)
+
+    def repair_request(self):
+        return self.ensure_request(retryOnExit=True, idle_seconds=60)
+
+    def test_unknown_manager_probe_preserves_record_and_running_status(self):
+        record, _ = self.retry_record()
+        original_bytes = self.job_path().read_bytes()
+        self.session_exists.return_value = "unknown"
+        result = agent.get_server_wait(self.manager_request("get_server_wait"), launcher)
+        self.assertEqual((result["state"], result["pid"], result["selectedDeviceId"]), ("started", 42, "GPU 5"))
+        self.assertEqual(result["errorCode"], "SERVER_WAIT_UNCONFIRMED")
+        self.assertIs(result["unconfirmed"], True)
+        result = agent.ensure_server_wait(self.repair_request(), launcher, worker_source=b"worker-source")
+        self.assertIs(result["unconfirmed"], True)
+        self.assertEqual(self.job_path().read_bytes(), original_bytes)
+        self.new_session.assert_called_once()
+        self.assertEqual(self.read_job()["attemptArmId"], record["attemptArmId"])
+
+    def test_repair_keeps_live_attempt_even_when_a_spawn_fails_and_paths_move(self):
+        record, _ = self.retry_record()
+        self.script.unlink()
+        self.logs.rmdir()
+        self.session_exists.return_value = "missing"
+        lost = agent.get_server_wait(self.manager_request("get_server_wait"), launcher)
+        self.assertEqual((lost["state"], lost["pid"], lost["errorCode"]), ("started", 42, "SERVER_WAITER_LOST"))
+        self.new_session.side_effect = agent._AgentError("SERVER_WAITER_START_FAILED")
+        with mock.patch.object(agent, "_process_is_running", return_value=True):
+            status = agent.ensure_server_wait(self.repair_request(), launcher, worker_source=b"worker-source")
+        after = self.read_job()
+        for key in ("attemptArmId", "pid", "processKey", "startedAt", "selectedDeviceId", "queueOrder", "createdAt", "retryCount"):
+            self.assertEqual(after[key], record[key], key)
+        self.assertEqual(status["state"], "started")
+        self.assertEqual(status["errorCode"], "SERVER_WAITER_START_FAILED")
+        self.assertEqual(after["watcherRepairCount"], 1)
+        with mock.patch.object(agent.time, "time", return_value=after["nextWatcherRepairAtEpoch"] + 1):
+            due = agent.get_server_wait(self.manager_request("get_server_wait"), launcher)
+        self.assertEqual(due["errorCode"], "SERVER_WAITER_REPAIR_PENDING")
+        self.assertEqual(due["errorParams"], {"attempt": 2, "maxAttempts": 3})
+
+    def test_successful_watcher_repair_keeps_same_started_attempt(self):
+        record, _ = self.retry_record()
+        self.session_exists.return_value = False
+        with mock.patch.object(agent, "_process_is_running", return_value=True):
+            status = agent.ensure_server_wait(self.repair_request(), launcher, worker_source=b"worker-source")
+        self.assertEqual(status["state"], "started")
+        self.assertEqual(status["startedAt"], record["startedAt"])
+        self.assertEqual(self.read_job()["attemptArmId"], record["attemptArmId"])
+        self.assertEqual(status["pid"], 42)
+        self.assertIsNone(status["errorCode"])
+
+    def test_repair_respects_cap_without_spending_training_retries(self):
+        record, _ = self.retry_record()
+        record["watcherRepairCount"] = 2
+        self.write_job(record)
+        self.session_exists.return_value = "missing"
+        self.new_session.side_effect = agent._AgentError("SERVER_WAITER_START_FAILED")
+        with mock.patch.object(agent, "_process_is_running", return_value=True):
+            status = agent.ensure_server_wait(self.repair_request(), launcher, worker_source=b"worker-source")
+            self.assertEqual((status["state"], status["pid"], status["errorCode"]),
+                             ("started", 42, "SERVER_WAITER_REPAIR_EXHAUSTED"))
+            agent.ensure_server_wait(self.repair_request(), launcher, worker_source=b"worker-source")
+        self.assertEqual(self.read_job()["retryCount"], 0)
+        self.assertEqual(self.new_session.call_count, 2)
+
+    def write_exit(self, record, code):
+        state_root = str(self.job_path().parent)
+        path = launcher._exit_receipt_path(state_root, record["taskId"], record["attemptArmId"])
+        agent._write_json(path, state_root, {"version": 1, "pid": record["pid"], "exitCode": code}, launcher)
+        return Path(path)
+
+    def test_repair_reconciles_zero_exit_without_spawn(self):
+        record, _ = self.retry_record()
+        self.write_exit(record, 0)
+        self.session_exists.return_value = False
+        with mock.patch.object(agent, "_process_is_running", return_value=False):
+            status = agent.ensure_server_wait(self.repair_request(), launcher, worker_source=b"worker-source")
+        self.assertEqual((status["state"], status["pid"], status["exitCode"]), ("started", 42, 0))
+        self.assertTrue(self.read_job()["retryFinished"])
+        self.assertEqual(self.read_job()["attemptArmId"], record["attemptArmId"])
+        self.new_session.assert_called_once()
+
+    def test_nonzero_receipt_wins_over_status_and_new_attempt_clears_exit_code(self):
+        record, status_file = self.retry_record()
+        status_file.write_text(json.dumps({"status": "completed", "pid": 42, "global_step": 8, "max_steps": 8}))
+        self.write_exit(record, 9)
+        self.session_exists.return_value = False
+        with mock.patch.object(agent, "_process_is_running", return_value=False):
+            status = agent.ensure_server_wait(self.repair_request(), launcher, worker_source=b"worker-source")
+        after = self.read_job()
+        self.assertEqual(status["state"], "waiting")
+        self.assertNotIn("exitCode", status)
+        self.assertEqual(after["previousExitCode"], 9)
+        self.assertEqual(after["retryCount"], 1)
+        self.assertGreater(after["nextRetryAtEpoch"], agent.time.time())
+        self.assertNotEqual(after["attemptArmId"], record["attemptArmId"])
+
+    def test_failed_legacy_start_without_provenance_requires_reconciliation(self):
+        record, _ = self.retry_record(started=False)
+        record.pop("watcherGeneration")
+        record.update(state="failed", errorCode="SERVER_WAITER_START_FAILED")
+        self.write_job(record)
+        self.session_exists.return_value = False
+        result = agent.ensure_server_wait(self.repair_request(), launcher, worker_source=b"worker-source")
+        self.assertEqual(result["errorCode"], "WAITER_RECONCILIATION_REQUIRED")
+        self.assertEqual(self.read_job(), record)
+        self.new_session.assert_called_once()
+
+    def test_lost_start_with_claim_and_no_receipt_cannot_launch_again(self):
+        record, _ = self.retry_record(started=False)
+        record["state"] = "starting"
+        self.write_job(record)
+        state_root = str(self.job_path().parent)
+        claim, _ = launcher._attempt_paths(state_root, record["taskId"], record["attemptArmId"])
+        self.assertTrue(launcher._create_claim(claim, state_root, record["configHash"]))
+        self.session_exists.return_value = False
+        result = agent.ensure_server_wait(self.repair_request(), launcher, worker_source=b"worker-source")
+        self.assertEqual(result["errorCode"], "LAUNCH_OUTCOME_AMBIGUOUS")
+        self.assertEqual(self.read_job()["attemptArmId"], record["attemptArmId"])
+        self.assertEqual(self.read_job()["retryCount"], 0)
+        self.new_session.assert_called_once()
+
+    def test_null_process_key_receipt_is_started_and_late_exit_settles_original_attempt(self):
+        record, _ = self.retry_record(started=False)
+        record["state"] = "starting"
+        record["launchRequest"]["useSupervisor"] = True
+        self.write_job(record)
+        state_root = str(self.job_path().parent)
+        _claim, receipt = launcher._attempt_paths(state_root, record["taskId"], record["attemptArmId"])
+        started = launcher._payload("started", pid=42, started_at="2026-11-11T00:00:00Z")
+        self.assertTrue(launcher._write_receipt(receipt, state_root, record["configHash"], started))
+        self.session_exists.return_value = False
+        result = agent.ensure_server_wait(self.repair_request(), launcher, worker_source=b"worker-source")
+        self.assertEqual((result["state"], result["pid"]), ("started", 42))
+        pending = self.read_job()
+        self.assertIsNone(pending["processKey"])
+        self.assertIn("outcomePendingSinceEpoch", pending)
+        self.write_exit(pending, 0)
+        self.assertFalse(agent._retry_iteration(pending["jobKey"], state_root, launcher, agent._new_idle_state()))
+        self.assertTrue(self.read_job()["retryFinished"])
+        self.assertEqual(self.read_job()["attemptArmId"], pending["attemptArmId"])
+
+    def test_supervised_exit_receipt_grace_expires_to_ambiguous(self):
+        record, status_file = self.retry_record()
+        record["launchRequest"]["useSupervisor"] = True
+        self.write_job(record)
+        status_file.write_text(json.dumps({"global_step": 8, "max_steps": 8}))
+        state_root = str(self.job_path().parent)
+        idle = agent._new_idle_state()
+        with mock.patch.object(agent, "_process_is_running", return_value=False):
+            self.assertTrue(agent._retry_iteration(record["jobKey"], state_root, launcher, idle))
+            pending = self.read_job()["outcomePendingSinceEpoch"]
+            with mock.patch.object(agent.time, "time", return_value=pending + agent.EXIT_RECEIPT_GRACE_SECONDS + 1):
+                self.assertFalse(agent._retry_iteration(record["jobKey"], state_root, launcher, idle))
+        after = self.read_job()
+        self.assertEqual((after["state"], after["errorCode"], after["pid"]), ("started", "LAUNCH_OUTCOME_AMBIGUOUS", 42))
+        self.assertEqual(after["attemptArmId"], record["attemptArmId"])
+
+    def test_worker_reserves_tmux_predecessor_on_uncertainty_without_probing_itself(self):
+        self.retry_record(started=False)
+        older = self.read_job()
+        self.arm = str(uuid.uuid4())
+        request = self.ensure_request(taskId="younger")
+        request["launchRequest"]["taskId"] = "younger"
+        with mock.patch.object(agent, "_select_backend", return_value=("setsid", None)):
+            agent.ensure_server_wait(request, launcher, worker_source=b"worker-source")
+        key = agent._job_key("younger", self.arm)
+        state_root = str(self.host / agent.STATE_DIRECTORY)
+        self.session_exists.side_effect = lambda _exe, _uid, target, *_args, **_kwargs: "unknown" if target == older["sessionName"] else self.fail("worker probed itself")
+        fake_probe = types.SimpleNamespace(
+            _query_linux_gpu=lambda: {"status": "ok", "csv": "0, GPU-first, 0, 0, 24576"},
+            _canonical_task_roots=lambda h, t: (h, t),
+        )
+        with mock.patch.object(launcher, "_probe", return_value=fake_probe), \
+             mock.patch.object(launcher, "_scan_for_registered_process", return_value=None), \
+             mock.patch.object(launcher, "launch_task") as launch:
+            self.assertTrue(agent._worker_iteration(key, state_root, launcher, agent._new_idle_state()))
+        launch.assert_not_called()
+        self.assertEqual(self.session_exists.call_args.args[:3], ("/usr/bin/tmux", launcher._current_uid(), older["sessionName"]))
+        self.assertIsNone(agent._read_json(agent._job_path(state_root, key), launcher)["selectedDeviceId"])
 
     def test_worker_keeps_running_after_disk_full_state_write(self):
         record, _status = self.retry_record(started=False)
@@ -560,6 +756,7 @@ class ServerAgentTests(unittest.TestCase):
         path = str(self.job_path())
         state_root = str(self.host / agent.STATE_DIRECTORY)
         fake_launcher = types.SimpleNamespace(
+            _state_disk_ready=launcher._state_disk_ready,
             _LaunchError=launcher._LaunchError,
             launch_task=mock.Mock(return_value={"status": "busy"}),
             _current_uid=launcher._current_uid,
@@ -600,6 +797,7 @@ class ServerAgentTests(unittest.TestCase):
             _canonical_task_roots=lambda hosts, tasks: (hosts, tasks),
         )
         fake_launcher = types.SimpleNamespace(
+            _state_disk_ready=launcher._state_disk_ready,
             _LaunchError=launcher._LaunchError,
             _probe=lambda: fake_probe,
             _validate_request=launcher._validate_request,
@@ -669,6 +867,7 @@ class ServerAgentTests(unittest.TestCase):
             _canonical_task_roots=lambda hosts, tasks: (hosts, tasks),
         )
         fake_launcher = types.SimpleNamespace(
+            _state_disk_ready=launcher._state_disk_ready,
             _LaunchError=launcher._LaunchError,
             _probe=lambda: fake_probe,
             _validate_request=launcher._validate_request,
@@ -690,12 +889,12 @@ class ServerAgentTests(unittest.TestCase):
         cancel_finished = threading.Event()
         errors = []
 
-        def lock_for_race(path, lock_launcher, nonblocking=False):
+        def lock_for_race(path, lock_launcher, **options):
             if threading.current_thread().name == "waiter-thread":
                 worker_waiting.set()
                 if not cancel_finished.wait(3):
                     raise AssertionError("cancel did not finish")
-            return real_acquire(path, lock_launcher, nonblocking=nonblocking)
+            return real_acquire(path, lock_launcher, **options)
 
         def run_worker():
             try:
@@ -910,7 +1109,8 @@ class ServerAgentTests(unittest.TestCase):
              mock.patch.object(launcher, "_sharing_candidate_allowed", return_value=False) as sharing:
             agent._worker_iteration(record["jobKey"], str(self.job_path().parent), launcher, agent._new_idle_state(),
                                     tmux_executable="/usr/bin/tmux")
-        self.assertEqual(sharing.call_args.args[0], "/local-locks")
+        self.assertIn("/local-locks", sharing.call_args.args[0])
+        self.assertIn(str(self.job_path().parent), sharing.call_args.args[0])
         self.assertEqual(sharing.call_args.args[2], "GPU-one")
 
     def test_exit_recounts_idle_time_and_can_switch_from_gpu5_to_gpu6(self):

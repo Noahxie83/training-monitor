@@ -695,7 +695,8 @@ class ProductionMonitor implements ProductionMonitorApi {
             return;
           }
           this.pendingRemoteCancels = [
-            ...this.pendingRemoteCancels.filter((p) => !(p.hostId === pending.hostId && p.taskId === pending.taskId && p.armId === pending.armId)),
+            ...this.pendingRemoteCancels.filter((p) => !(p.hostId === pending.hostId && p.taskId === pending.taskId &&
+              p.armId === pending.armId && p.configHash === pending.configHash)),
             pending,
           ];
         },
@@ -1259,11 +1260,12 @@ class ProductionMonitor implements ProductionMonitorApi {
     }
 
     // Flush any queued forceLocal server-wait cancellations on reconnect!
+    let pendingCancels = await this.options.store.getPendingRemoteCancels?.(host.hostId) ?? this.pendingRemoteCancels;
     if (transport) {
-      const pending = await this.options.store.getPendingRemoteCancels?.(host.hostId) ?? this.pendingRemoteCancels;
-      const { flushed } = await flushPendingRemoteCancels(host.hostId, transport, pending, this.abort.signal);
+      const { flushed, remaining } = await flushPendingRemoteCancels(host.hostId, transport, pendingCancels, this.abort.signal);
       for (const item of flushed) await this.options.store.deleteRemoteCancel?.(item);
       this.pendingRemoteCancels = this.pendingRemoteCancels.filter((item) => !flushed.includes(item));
+      pendingCancels = remaining;
     }
 
     for (const task of tasks) {
@@ -1273,7 +1275,9 @@ class ProductionMonitor implements ProductionMonitorApi {
         ?? await transport.probeTask(task, this.abort.signal);
       this.lastTaskObservation.set(task.taskId, taskObservation);
       await this.collectTask(transport, task, host.target.kind, hostObservation, taskObservation);
-      await this.autoStart.evaluate(host, task, hostObservation, transport, this.abort.signal, { force: manual });
+      if (!pendingCancels.some((item) => item.hostId === host.hostId && item.taskId === task.taskId)) {
+        await this.autoStart.evaluate(host, task, hostObservation, transport, this.abort.signal, { force: manual });
+      }
     }
     const nowMs = this.options.clock();
     this.lastHostAttemptAtMs.set(host.hostId, nowMs);

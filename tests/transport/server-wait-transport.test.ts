@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { readFile } from 'node:fs/promises';
+import { inflateSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import { createTransport } from '../../src/transport/transport';
 import { encodeFrame } from '../../src/transport/protocol';
@@ -56,6 +57,7 @@ async function setup(wsl = false, requireWorkerUploadOnFirstEnsure = false) {
   const calls: any[] = [];
   const stdinSizes: number[] = [];
   let invalid = false;
+  let statusPatch: Record<string, unknown> = {};
   let workerPresent = !requireWorkerUploadOnFirstEnsure;
   const probeSource = await readFile('src/probe/readonly_probe.py', 'utf8');
   const launcherSource = await readFile('src/launch/launcher.py', 'utf8');
@@ -74,7 +76,9 @@ async function setup(wsl = false, requireWorkerUploadOnFirstEnsure = false) {
       requests.push(request);
       expect(source).not.toContain('--name "hello; not-a-shell"');
 
-      const agentB64 = source.match(/AGENT_SOURCE_B64 = "([^"\n]+)"/)?.[1];
+      const packed = source.match(/AGENT_ZLIB_B64 = "([^"\n]+)"/)![1]!;
+      const unpacked = inflateSync(Buffer.from(packed, 'base64')).toString('utf8');
+      const agentB64 = unpacked.match(/AGENT_SOURCE_B64 = "([^"\n]+)"/)?.[1];
       const hasFullWorker = Boolean(agentB64 && agentB64 !== '__SERVER_AGENT_SOURCE_B64__');
       if (hasFullWorker) {
         const workerSource = Buffer.from(agentB64!, 'base64').toString('utf8');
@@ -113,7 +117,9 @@ async function setup(wsl = false, requireWorkerUploadOnFirstEnsure = false) {
             sessionName: invalid ? 'bad;session' : null,
             selectedDeviceId: null,
           };
-      const body = encodeFrame(Buffer.from(JSON.stringify({ version: 1, requestId: request.requestId, sourceId: null, payload })));
+      const body = encodeFrame(Buffer.from(JSON.stringify({
+        version: 1, requestId: request.requestId, sourceId: null, payload: { ...payload, ...statusPatch },
+      })));
       child.stdout.end(body);
       child.stderr.end();
       child.emit('close', 0);
@@ -126,6 +132,7 @@ async function setup(wsl = false, requireWorkerUploadOnFirstEnsure = false) {
     calls,
     stdinSizes,
     invalid: () => { invalid = true; },
+    patchStatus: (patch: Record<string, unknown>) => { statusPatch = patch; },
     transport: createTransport(
       { hostId: 'h', host: registry.hosts[0]!, registry },
       { probeSource, launcherSource, serverAgentSource, spawn: spawn as never, registryProvider: async () => registry },
@@ -189,6 +196,32 @@ describe('SSH-only tmux wait transport', () => {
     const f = await setup();
     f.registry.tasks[0]!.enabled = false;
     await expect(f.transport.cancelServerWait!(f.registry.tasks[0]!, 'a'.repeat(64), signal)).resolves.toMatchObject({ state: 'cancelled' });
+  });
+
+  it('addresses the original state directory and scopes for an offline cancellation', async () => {
+    const f = await setup();
+    const oldTask = structuredClone(f.registry.tasks[0]!);
+    f.registry.hosts[0]!.stateDir = '/new/tm-state';
+    f.registry.hosts[0]!.allowedRoots = ['/new'];
+    f.registry.tasks = [];
+    await f.transport.cancelServerWait!(oldTask, 'a'.repeat(64), signal, {
+      stateDir: '/old/tm-state', hostAllowedRoots: ['/allowed'],
+    });
+    expect(f.requests[0]).toMatchObject({ stateDir: '/old/tm-state', hostAllowedRoots: ['/allowed'], taskId: oldTask.taskId });
+    await f.transport.cancelServerWait!(oldTask, 'a'.repeat(64), signal, { hostAllowedRoots: ['/allowed'] });
+    expect(f.requests[1]).not.toHaveProperty('stateDir');
+  });
+
+  it('accepts an unconfirmed started attempt with supervision details', async () => {
+    const f = await setup();
+    const task = f.registry.tasks[0]!;
+    f.patchStatus({ state: 'started', pid: 42, startedAt: '2026-11-11T00:00:30Z',
+      errorCode: 'SERVER_WAITER_REPAIR_PENDING', unconfirmed: true });
+    await expect(f.transport.getServerWait!(task, 'a'.repeat(64), signal)).resolves.toMatchObject({
+      state: 'started', pid: 42, errorCode: 'SERVER_WAITER_REPAIR_PENDING', unconfirmed: true,
+    });
+    f.patchStatus({ unconfirmed: false });
+    await expect(f.transport.getServerWait!(task, 'a'.repeat(64), signal)).rejects.toThrow('SERVER_WAIT_PROTOCOL_INVALID');
   });
 
   it('rejects malformed session metadata', async () => {

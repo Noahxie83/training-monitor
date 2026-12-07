@@ -13,6 +13,24 @@ const PHASE_CLASS: Record<AutoStartStatus['phase'], string> = {
   failed: 'auto-start-phase-failed',
 };
 
+export const MANAGED_TMUX_SESSION_RE = /^tm-wait-[a-f0-9]{40}$/;
+
+export function isTmuxAutoStartBackend(status?: AutoStartStatus | null): boolean {
+  return !status?.backend || status.backend === 'tmux';
+}
+
+export function hasManagedTmuxSession(status?: AutoStartStatus | null): boolean {
+  return (
+    isTmuxAutoStartBackend(status) &&
+    Boolean(status?.sessionName && MANAGED_TMUX_SESSION_RE.test(status.sessionName))
+  );
+}
+
+export function buildManagedTmuxPreviewCommand(status?: AutoStartStatus | null): string | null {
+  if (!hasManagedTmuxSession(status) || !status?.sessionName) return null;
+  return `tmux -S /tmp/training-monitor-$(id -u)/tmux.sock attach-session -t =${status.sessionName}`;
+}
+
 interface AutoStartPanelProps {
   config: AutoStartConfig;
   status?: AutoStartStatus | null;
@@ -46,6 +64,7 @@ export function AutoStartPanel({
 
   const phase = status?.phase ?? null;
   const unconfirmed = status?.remoteConfirmed === false;
+  const hasStartedPid = phase === 'started' && Boolean(status?.pid);
   const isStarting = phase === 'starting';
   const remaining = status ? Math.max(0, status.requiredIdleSeconds - status.idleElapsedSeconds) : 0;
   const countdownPct =
@@ -55,21 +74,25 @@ export function AutoStartPanel({
 
   const phaseText = !config.enabled
     ? t('autoStart.phaseOff')
-    : unconfirmed
-      ? t('autoStart.phaseUnconfirmed')
-      : phase === 'waiting'
-        ? t('autoStart.phaseWaiting')
-        : phase === 'countdown'
-          ? t('autoStart.phaseCountdown')
-          : phase === 'blocked'
-            ? t('autoStart.phaseBlocked')
-            : phase === 'starting'
-              ? t('autoStart.phaseStarting')
-              : phase === 'started'
-                ? t('autoStart.phaseStarted')
-                : phase === 'failed'
-                  ? t('autoStart.phaseFailed')
-                  : t('autoStart.phaseEnabled');
+    : hasStartedPid
+      ? unconfirmed
+        ? t('autoStart.phaseStartedUnconfirmed')
+        : t('autoStart.phaseStarted')
+      : unconfirmed
+        ? t('autoStart.phaseUnconfirmed')
+        : phase === 'waiting'
+          ? t('autoStart.phaseWaiting')
+          : phase === 'countdown'
+            ? t('autoStart.phaseCountdown')
+            : phase === 'blocked'
+              ? t('autoStart.phaseBlocked')
+              : phase === 'starting'
+                ? t('autoStart.phaseStarting')
+                : phase === 'started'
+                  ? t('autoStart.phaseStarted')
+                  : phase === 'failed'
+                    ? t('autoStart.phaseFailed')
+                    : t('autoStart.phaseEnabled');
 
   const gpuCount = config.requiredGpuCount ?? 1;
   const poolLabel =
@@ -115,9 +138,7 @@ export function AutoStartPanel({
       ? `${status.selectedDeviceId} · `
       : '';
 
-  const tmuxCommand = status?.sessionName
-    ? `tmux -L training-monitor-$(id -u) attach-session -t =${status.sessionName}`
-    : null;
+  const tmuxCommand = buildManagedTmuxPreviewCommand(status);
 
   const backendLabel = status?.backend ?? 'tmux';
 
@@ -213,7 +234,29 @@ export function AutoStartPanel({
 
       {config.enabled ? (
         <div className="auto-start-row-bottom">
-          {phase === 'countdown' && status && !unconfirmed ? (
+          {hasStartedPid && status ? (
+            <div className="auto-start-started-stack">
+              <p className="auto-start-note auto-start-note-started tabular-num">
+                {t('autoStart.serverHostedStarted', { backend: backendLabel })} · {t('autoStart.startedPid', { pid: status.pid })}
+                {status.selectedDeviceIds?.length
+                  ? ` · ${status.selectedDeviceIds.join(', ')}`
+                  : status.selectedDeviceId
+                    ? ` · ${status.selectedDeviceId}`
+                    : ''}
+                {status.startedAt ? ` · ${formatTimestamp(status.startedAt)}` : ''}
+              </p>
+              {(unconfirmed || status.errorCode) && (
+                <p className="auto-start-note auto-start-note-blocked" role="status">
+                  {t('autoStart.supervisionWarningLabel')}
+                  {statusMessage ??
+                    (unconfirmed
+                      ? t('autoStart.errors.SERVER_WAIT_UNCONFIRMED')
+                      : t('autoStart.supervisionDegradedFallback'))}
+                  {status.errorCode ? ` (${status.errorCode})` : ''}
+                </p>
+              )}
+            </div>
+          ) : phase === 'countdown' && status && !unconfirmed ? (
             <div className="auto-start-countdown-wrap">
               <div className="auto-start-countdown" aria-label={t('autoStart.countdownAria')}>
                 <span>
@@ -238,16 +281,6 @@ export function AutoStartPanel({
             <p className="auto-start-note auto-start-note-failed">
               {statusMessage ?? t('autoStart.phaseFailed')}
               {status?.errorCode ? ` (${status.errorCode})` : ''}
-            </p>
-          ) : phase === 'started' && status?.pid ? (
-            <p className="auto-start-note auto-start-note-started tabular-num">
-              {t('autoStart.serverHostedStarted', { backend: backendLabel })} · {t('autoStart.startedPid', { pid: status.pid })}
-              {status.selectedDeviceIds?.length
-                ? ` · ${status.selectedDeviceIds.join(', ')}`
-                : status.selectedDeviceId
-                  ? ` · ${status.selectedDeviceId}`
-                  : ''}
-              {status.startedAt ? ` · ${formatTimestamp(status.startedAt)}` : ''}
             </p>
           ) : !unconfirmed && config.execution === 'server_tmux' && status?.remoteConfirmed && status.errorCode !== 'SERVER_WAIT_CANCELLED' ? (
             <p className="auto-start-note text-muted">

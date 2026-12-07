@@ -346,6 +346,13 @@
   color: var(--text-secondary);
 }
 
+.auto-start-started-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
 .auto-start-note-started { color: var(--status-running); }
 .auto-start-note-blocked { color: var(--status-warning); }
 .auto-start-note-failed { color: var(--status-danger); }

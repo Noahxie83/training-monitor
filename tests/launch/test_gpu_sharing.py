@@ -52,7 +52,7 @@ class SharingTests(unittest.TestCase):
             def acquire(gpu):
                 req={'gpuSharing':{'groupId':'hdps','maxDevices':3,'maxWorkersPerDevice':2},'_gpuUuids':[gpu], 'sources':[{'path':str(status),'kind':'status_json'}]}
                 h=launcher._acquire_shared_gpu_locks(directory,req)
-                path=Path(req['_sharingSlotPath']);d=json.loads(path.read_text());d['pid']=os.getpid();path.write_text(json.dumps(d))
+                path=Path(req['_sharingSlotPaths'][0]);d=json.loads(path.read_text());d['pid']=os.getpid();path.write_text(json.dumps(d))
                 handles.append(h)
                 return h
             try:
