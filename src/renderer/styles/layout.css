@@ -223,22 +223,44 @@ html.platform-darwin {
 .host-inline-alert-main {
   display: flex;
   align-items: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 2px 8px;
   min-width: 0;
   flex: 1;
 }
 
+/* Shrinks to an ellipsis first; the details group wraps below once the message would drop under 260px */
 .host-inline-alert-text {
+  flex: 1 1 260px;
+  min-width: 0;
+  max-width: max-content;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.host-inline-alert-details {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px 12px;
 }
 
 .host-inline-alert-meta {
   color: var(--text-secondary);
   font-family: var(--font-mono);
   font-size: 11px;
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+
+.host-inline-alert-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+  gap: 6px;
 }
 
 /* Global loading & error strips */
@@ -304,6 +326,11 @@ html.platform-darwin {
   justify-content: space-between;
   gap: 8px;
   font-size: 11.5px;
+}
+
+.host-diag-latency-warn {
+  color: var(--status-warning);
+  font-weight: 600;
 }
 
 .host-diag-actions {

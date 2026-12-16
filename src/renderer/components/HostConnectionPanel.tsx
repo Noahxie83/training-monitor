@@ -35,6 +35,12 @@ export function HostConnectionPanel({
   const { locale, t } = useI18n();
   const disabled = registration?.enabled === false;
   const connected = !disabled && host.connection === 'connected';
+  const probeTimedOut = host.errorCode === 'PROBE_TIMEOUT';
+  const consecutiveFailures = host.consecutiveFailures ?? 0;
+  const awaitingRetry = !connecting && !connected && !disabled;
+  const showProbeDuration = probeTimedOut && host.lastProbeDurationMs !== null;
+  const showFailures = awaitingRetry && consecutiveFailures > 1;
+  const showNextRetry = awaitingRetry && Boolean(host.nextRetryAt);
   const message = error || translateHostError(locale, host.errorCode, host.kind, registration);
 
   // Zero vertical footprint when host is connected and healthy
@@ -69,32 +75,55 @@ export function HostConnectionPanel({
             · {message}
           </span>
         )}
-        {!connecting && !connected && !disabled && host.nextRetryAt && (
-          <span className="host-inline-alert-meta">
-            {t('header.hostNextRetry')}: {formatTimeOnly(host.nextRetryAt)}
+        {(showProbeDuration || showFailures || showNextRetry) && (
+          <span className="host-inline-alert-details">
+            {showProbeDuration && (
+              <span className="host-inline-alert-meta">
+                {t('header.hostProbeLatencyValue', { ms: Math.round(host.lastProbeDurationMs!) })}
+              </span>
+            )}
+            {showFailures && (
+              <span className="host-inline-alert-meta">
+                {t('header.hostConsecutiveFailuresValue', { count: consecutiveFailures })}
+              </span>
+            )}
+            {showNextRetry && (
+              <span className="host-inline-alert-meta">
+                {t('header.hostNextRetry')}: {formatTimeOnly(host.nextRetryAt!)}
+              </span>
+            )}
           </span>
         )}
       </div>
 
-      {disabled ? (
-        <button type="button" className="btn btn-secondary btn-xs" onClick={onOpenSettings}>
-          {t('header.hostEnableInSettings')}
-        </button>
-      ) : (
-        <button
-          type="button"
-          className={`btn btn-xs ${isDanger ? 'btn-primary' : 'btn-secondary'}`}
-          disabled={connecting || !registration}
-          onClick={onConnect}
-        >
-          <Icon name="refresh" size={12} className={connecting ? 'is-spinning' : ''} />
-          {connecting
-            ? t('header.hostConnecting')
-            : host.connection === 'disconnected'
-              ? t('header.hostReconnect')
-              : t('header.hostConnect')}
-        </button>
-      )}
+      <div className="host-inline-alert-actions">
+        {disabled ? (
+          <button type="button" className="btn btn-secondary btn-xs" onClick={onOpenSettings}>
+            {t('header.hostEnableInSettings')}
+          </button>
+        ) : (
+          <>
+            {probeTimedOut && (
+              <button type="button" className="btn btn-secondary btn-xs" onClick={() => onOpenSettings()}>
+                {t('header.hostAdjustTimeout')}
+              </button>
+            )}
+            <button
+              type="button"
+              className={`btn btn-xs ${isDanger ? 'btn-primary' : 'btn-secondary'}`}
+              disabled={connecting || !registration}
+              onClick={onConnect}
+            >
+              <Icon name="refresh" size={12} className={connecting ? 'is-spinning' : ''} />
+              {connecting
+                ? t('header.hostConnecting')
+                : host.connection === 'disconnected'
+                  ? t('header.hostReconnect')
+                  : t('header.hostConnect')}
+            </button>
+          </>
+        )}
+      </div>
     </section>
   );
 }

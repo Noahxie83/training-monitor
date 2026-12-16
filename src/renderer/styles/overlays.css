@@ -473,6 +473,13 @@
   gap: 10px;
 }
 
+/* Poll interval + probe timeout pair with one shared hint below */
+.host-timing-group {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
 .form-row-inline {
   display: flex;
   align-items: center;

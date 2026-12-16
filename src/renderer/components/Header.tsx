@@ -114,6 +114,10 @@ export function Header({
           ? t('header.hostDisconnected')
           : t('header.hostPending');
 
+  const probeTimeoutMs = activeReg?.probeTimeoutMs;
+  const consecutiveFailures = activeHost?.consecutiveFailures ?? 0;
+  const isProbeSlow = (activeHost?.lastProbeDurationMs ?? 0) >= (probeTimeoutMs ? probeTimeoutMs * 0.6 : 4000);
+
   const activeHostLabel = activeReg?.label || activeHost?.hostId || '';
   const activeErrorMessage = activeHost
     ? hostConnectionErrors[activeHost.hostId] || translateHostError(locale, activeHost.errorCode, activeHost.kind, activeReg)
@@ -192,7 +196,23 @@ export function Header({
                 {activeHost.lastProbeDurationMs !== null && (
                   <div className="host-diag-row">
                     <span className="text-muted">{t('header.hostProbeLatency')}</span>
-                    <span className="tabular-num">{Math.round(activeHost.lastProbeDurationMs)} ms</span>
+                    <span className={`tabular-num ${isProbeSlow ? 'host-diag-latency-warn' : ''}`}>
+                      {Math.round(activeHost.lastProbeDurationMs)} ms
+                    </span>
+                  </div>
+                )}
+                <div className="host-diag-row">
+                  <span className="text-muted">{t('header.hostProbeTimeout')}</span>
+                  <span className="tabular-num">
+                    {probeTimeoutMs !== undefined
+                      ? `${Math.round(probeTimeoutMs / 1000)}s`
+                      : t('header.hostProbeTimeoutAuto')}
+                  </span>
+                </div>
+                {!isConnected && consecutiveFailures > 0 && (
+                  <div className="host-diag-row">
+                    <span className="text-muted">{t('header.hostConsecutiveFailures')}</span>
+                    <span className="tabular-num">{consecutiveFailures}</span>
                   </div>
                 )}
                 {!isConnected && activeHost.nextRetryAt && (
@@ -210,6 +230,18 @@ export function Header({
                   </div>
                 )}
                 <div className="host-diag-actions">
+                  {!isDisabled && activeHost.errorCode === 'PROBE_TIMEOUT' && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-xs"
+                      onClick={() => {
+                        setDiagOpen(false);
+                        (onOpenHostSettings ?? onOpenSettings)();
+                      }}
+                    >
+                      {t('header.hostAdjustTimeout')}
+                    </button>
+                  )}
                   {isDisabled ? (
                     <button
                       type="button"

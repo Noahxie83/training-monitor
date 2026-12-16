@@ -228,6 +228,16 @@ function parsePollSeconds(raw: string, t: TranslateFn): { pollIntervalMs?: numbe
   return { pollIntervalMs: sec * 1000, error: null };
 }
 
+function parseProbeTimeoutSeconds(raw: string, t: TranslateFn): { probeTimeoutMs?: number; error: string | null } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { probeTimeoutMs: undefined, error: null };
+  const sec = Number(trimmed);
+  if (!/^\d+$/.test(trimmed) || sec < 5 || sec > 60) {
+    return { error: t('settings.validation.probeTimeoutInvalid') };
+  }
+  return { probeTimeoutMs: sec * 1000, error: null };
+}
+
 function DeleteHostConfirmModal({
   hostLabel,
   taskCount,
@@ -341,6 +351,7 @@ export function SettingsModal({
   const [newHostRoots, setNewHostRoots] = useState('');
   const [newHostStateDir, setNewHostStateDir] = useState('');
   const [newHostPollSec, setNewHostPollSec] = useState('5');
+  const [newHostProbeTimeoutSec, setNewHostProbeTimeoutSec] = useState('');
   const [newHostAllowJobControl, setNewHostAllowJobControl] = useState(false);
   const [newTargetFields, setNewTargetFields] = useState<TargetFormState>({ ...EMPTY_TARGET_FORM });
 
@@ -358,6 +369,7 @@ export function SettingsModal({
   const [editHostRoots, setEditHostRoots] = useState('');
   const [editHostStateDir, setEditHostStateDir] = useState('');
   const [editHostPollSec, setEditHostPollSec] = useState('5');
+  const [editHostProbeTimeoutSec, setEditHostProbeTimeoutSec] = useState('');
   const [editHostAllowJobControl, setEditHostAllowJobControl] = useState(false);
   const [editTargetFields, setEditTargetFields] = useState<TargetFormState>({ ...EMPTY_TARGET_FORM });
 
@@ -538,6 +550,7 @@ export function SettingsModal({
     setEditHostRoots(h.allowedRoots.join('; '));
     setEditHostStateDir(h.stateDir ?? '');
     setEditHostPollSec(String(Math.round((h.pollIntervalMs ?? 5000) / 1000)));
+    setEditHostProbeTimeoutSec(h.probeTimeoutMs !== undefined ? String(Math.round(h.probeTimeoutMs / 1000)) : '');
     setEditHostAllowJobControl(Boolean(h.allowJobControl));
     setEditTargetFields(targetToFormState(h.target));
     setValidationError(null);
@@ -564,6 +577,11 @@ export function SettingsModal({
       setValidationError(poll.error);
       return;
     }
+    const probeTimeout = parseProbeTimeoutSeconds(editHostProbeTimeoutSec, t);
+    if (probeTimeout.error) {
+      setValidationError(probeTimeout.error);
+      return;
+    }
     setHosts((prev) =>
       prev.map((h) => {
         if (h.hostId !== editingHostId) return h;
@@ -577,6 +595,8 @@ export function SettingsModal({
         else delete nextHost.stateDir;
         if (poll.pollIntervalMs && poll.pollIntervalMs !== 5000) nextHost.pollIntervalMs = poll.pollIntervalMs;
         else delete nextHost.pollIntervalMs;
+        if (probeTimeout.probeTimeoutMs !== undefined) nextHost.probeTimeoutMs = probeTimeout.probeTimeoutMs;
+        else delete nextHost.probeTimeoutMs;
         if (editHostAllowJobControl) nextHost.allowJobControl = true;
         else delete nextHost.allowJobControl;
         return nextHost;
@@ -619,6 +639,11 @@ export function SettingsModal({
       setValidationError(poll.error);
       return;
     }
+    const probeTimeout = parseProbeTimeoutSeconds(newHostProbeTimeoutSec, t);
+    if (probeTimeout.error) {
+      setValidationError(probeTimeout.error);
+      return;
+    }
 
     const newHost: HostRegistration = {
       hostId: id,
@@ -628,6 +653,7 @@ export function SettingsModal({
       target: built.target,
       ...(parsedStateDir.stateDir ? { stateDir: parsedStateDir.stateDir } : {}),
       ...(poll.pollIntervalMs && poll.pollIntervalMs !== 5000 ? { pollIntervalMs: poll.pollIntervalMs } : {}),
+      ...(probeTimeout.probeTimeoutMs !== undefined ? { probeTimeoutMs: probeTimeout.probeTimeoutMs } : {}),
       ...(newHostAllowJobControl ? { allowJobControl: true } : {}),
     };
 
@@ -637,6 +663,7 @@ export function SettingsModal({
     setNewHostRoots('');
     setNewHostStateDir('');
     setNewHostPollSec('5');
+    setNewHostProbeTimeoutSec('');
     setNewHostAllowJobControl(false);
     setNewTargetFields({ ...EMPTY_TARGET_FORM });
     setIsAddingHost(false);
@@ -680,6 +707,7 @@ export function SettingsModal({
     setNewHostRoots('');
     setNewHostStateDir('');
     setNewHostPollSec('5');
+    setNewHostProbeTimeoutSec('');
     setNewHostAllowJobControl(false);
     setNewTargetFields({ ...EMPTY_TARGET_FORM });
     setSaveSuccess(true);
@@ -715,6 +743,11 @@ export function SettingsModal({
         setValidationError(poll.error);
         return;
       }
+      const probeTimeout = parseProbeTimeoutSeconds(editHostProbeTimeoutSec, t);
+      if (probeTimeout.error) {
+        setValidationError(probeTimeout.error);
+        return;
+      }
       const hostIdx = currentHosts.findIndex((h) => h.hostId === editingHostId);
       if (hostIdx !== -1) {
         const nextHost: HostRegistration = {
@@ -727,6 +760,8 @@ export function SettingsModal({
         else delete nextHost.stateDir;
         if (poll.pollIntervalMs && poll.pollIntervalMs !== 5000) nextHost.pollIntervalMs = poll.pollIntervalMs;
         else delete nextHost.pollIntervalMs;
+        if (probeTimeout.probeTimeoutMs !== undefined) nextHost.probeTimeoutMs = probeTimeout.probeTimeoutMs;
+        else delete nextHost.probeTimeoutMs;
         if (editHostAllowJobControl) nextHost.allowJobControl = true;
         else delete nextHost.allowJobControl;
         currentHosts[hostIdx] = nextHost;
@@ -763,6 +798,11 @@ export function SettingsModal({
         setValidationError(poll.error);
         return;
       }
+      const probeTimeout = parseProbeTimeoutSeconds(newHostProbeTimeoutSec, t);
+      if (probeTimeout.error) {
+        setValidationError(probeTimeout.error);
+        return;
+      }
       currentHosts.push({
         hostId: id,
         label: newHostLabel.trim() || id,
@@ -771,6 +811,7 @@ export function SettingsModal({
         target: built.target,
         ...(parsedStateDir.stateDir ? { stateDir: parsedStateDir.stateDir } : {}),
         ...(poll.pollIntervalMs && poll.pollIntervalMs !== 5000 ? { pollIntervalMs: poll.pollIntervalMs } : {}),
+        ...(probeTimeout.probeTimeoutMs !== undefined ? { probeTimeoutMs: probeTimeout.probeTimeoutMs } : {}),
         ...(newHostAllowJobControl ? { allowJobControl: true } : {}),
       });
     }
@@ -804,6 +845,13 @@ export function SettingsModal({
             ? t('settings.validation.hostStateDirWin', { hostId: h.hostId })
             : t('settings.validation.hostStateDirPosix', { hostId: h.hostId }),
         );
+        return;
+      }
+      if (
+        h.probeTimeoutMs !== undefined &&
+        (!Number.isSafeInteger(h.probeTimeoutMs) || h.probeTimeoutMs < 5000 || h.probeTimeoutMs > 60000)
+      ) {
+        setValidationError(t('settings.validation.hostProbeTimeoutInvalid', { hostId: h.hostId }));
         return;
       }
       hostById.set(h.hostId, h);
@@ -1447,28 +1495,47 @@ export function SettingsModal({
                       </p>
                     )}
 
-                    <div className="form-row">
-                      <label className="form-label">
-                        {t('settings.formAllowedRoots')}
-                        <input
-                          type="text"
-                          className="form-input is-mono"
-                          placeholder={newHostKind === 'local' ? t('settings.placeholderRootsLocal') : '/workspace'}
-                          value={newHostRoots}
-                          onChange={(e) => setNewHostRoots(e.target.value)}
-                        />
-                      </label>
-                      <label className="form-label">
-                        {t('settings.formPollInterval')}
-                        <input
-                          type="number"
-                          min={2}
-                          max={60}
-                          className="form-input is-mono"
-                          value={newHostPollSec}
-                          onChange={(e) => setNewHostPollSec(e.target.value)}
-                        />
-                      </label>
+                    <label className="form-label">
+                      {t('settings.formAllowedRoots')}
+                      <input
+                        type="text"
+                        className="form-input is-mono"
+                        placeholder={newHostKind === 'local' ? t('settings.placeholderRootsLocal') : '/workspace'}
+                        value={newHostRoots}
+                        onChange={(e) => setNewHostRoots(e.target.value)}
+                      />
+                    </label>
+
+                    <div className="host-timing-group">
+                      <div className="form-row">
+                        <label className="form-label">
+                          {t('settings.formPollInterval')}
+                          <input
+                            type="number"
+                            min={2}
+                            max={60}
+                            className="form-input is-mono"
+                            value={newHostPollSec}
+                            onChange={(e) => setNewHostPollSec(e.target.value)}
+                          />
+                        </label>
+                        <label className="form-label">
+                          {t('settings.formProbeTimeout')}
+                          {/* Text input: type="number" reports unparsable input as '', which would silently mean "auto" */}
+                          <input
+                            type="text"
+                            inputMode="numeric"
+                            className="form-input is-mono"
+                            placeholder={t('settings.placeholderProbeTimeout')}
+                            aria-describedby="new-host-probe-timeout-hint"
+                            value={newHostProbeTimeoutSec}
+                            onChange={(e) => setNewHostProbeTimeoutSec(e.target.value)}
+                          />
+                        </label>
+                      </div>
+                      <p id="new-host-probe-timeout-hint" className="form-hint">
+                        {t('settings.formProbeTimeoutHint')}
+                      </p>
                     </div>
 
                     <label className="form-label">
@@ -1648,24 +1715,46 @@ export function SettingsModal({
                               />
                             )}
 
-                            <div className="form-row">
-                              <input
-                                type="text"
-                                className="form-input form-input-sm is-mono"
-                                placeholder={t('settings.formPythonPath')}
-                                aria-label={t('settings.editPythonPathAria')}
-                                value={editTargetFields.pythonPath}
-                                onChange={(e) => updateEditTarget('pythonPath', e.target.value)}
-                              />
-                              <input
-                                type="number"
-                                min={2}
-                                max={60}
-                                className="form-input form-input-sm is-mono"
-                                aria-label={t('settings.editPollIntervalAria')}
-                                value={editHostPollSec}
-                                onChange={(e) => setEditHostPollSec(e.target.value)}
-                              />
+                            <input
+                              type="text"
+                              className="form-input form-input-sm is-mono"
+                              placeholder={t('settings.formPythonPath')}
+                              aria-label={t('settings.editPythonPathAria')}
+                              value={editTargetFields.pythonPath}
+                              onChange={(e) => updateEditTarget('pythonPath', e.target.value)}
+                            />
+
+                            <div className="host-timing-group">
+                              <div className="form-row">
+                                <label className="form-label">
+                                  {t('settings.formPollInterval')}
+                                  <input
+                                    type="number"
+                                    min={2}
+                                    max={60}
+                                    className="form-input form-input-sm is-mono"
+                                    aria-label={t('settings.editPollIntervalAria')}
+                                    value={editHostPollSec}
+                                    onChange={(e) => setEditHostPollSec(e.target.value)}
+                                  />
+                                </label>
+                                <label className="form-label">
+                                  {t('settings.formProbeTimeout')}
+                                  <input
+                                    type="text"
+                                    inputMode="numeric"
+                                    className="form-input form-input-sm is-mono"
+                                    placeholder={t('settings.placeholderProbeTimeout')}
+                                    aria-label={t('settings.editProbeTimeoutAria')}
+                                    aria-describedby="edit-host-probe-timeout-hint"
+                                    value={editHostProbeTimeoutSec}
+                                    onChange={(e) => setEditHostProbeTimeoutSec(e.target.value)}
+                                  />
+                                </label>
+                              </div>
+                              <p id="edit-host-probe-timeout-hint" className="form-hint">
+                                {t('settings.formProbeTimeoutHint')}
+                              </p>
                             </div>
 
                             <input
@@ -1722,6 +1811,11 @@ export function SettingsModal({
                             <span className="tabular-num">
                               {t('settings.pollIntervalLabel', { sec: Math.round((h.pollIntervalMs ?? 5000) / 1000) })}
                             </span>
+                            {h.probeTimeoutMs !== undefined && (
+                              <span className="tabular-num">
+                                {t('settings.probeTimeoutLabel', { sec: Math.round(h.probeTimeoutMs / 1000) })}
+                              </span>
+                            )}
                             {h.allowedRoots.length > 0 && (
                               <code className="text-muted">{h.allowedRoots.join('; ')}</code>
                             )}
