@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 """Bounded, read-only probe body. Requests are embedded as base64 data or streamed via TMF1."""
+import atexit
 import base64
 import binascii
 import ctypes
@@ -32,6 +33,7 @@ MAX_PREAMBLE_JUNK_BYTES = 64 * 1024
 MAX_PROCESSES = 4096
 DEFAULT_MAX_FDS_PER_PROCESS = 4096
 MAX_FDS_PER_PROCESS = DEFAULT_MAX_FDS_PER_PROCESS
+MAX_SUBPROCESS_TIMEOUT_SECONDS = 5.0
 MAX_PROCESS_GPU_DEVICES = 64
 MAX_PROCESS_GPU_ROWS = 4096
 MAX_PROCESS_GPU_OUTPUT_BYTES = 256 * 1024
@@ -1738,7 +1740,7 @@ def scan_checkpoints(checkpoint_dirs, host_roots, task_dirs, time_budget=0.5):
 
 def _run_bounded_command(command, args, timeout_seconds=2.0, max_bytes=MAX_PROCESS_GPU_OUTPUT_BYTES, max_rows=None):
     """Capture a bounded stdout stream without retaining stderr or unbounded output."""
-    timeout_seconds = min(max(float(timeout_seconds), 0.0), 2.0)
+    timeout_seconds = min(max(float(timeout_seconds), 0.0), MAX_SUBPROCESS_TIMEOUT_SECONDS)
     deadline = time.monotonic() + timeout_seconds
     child = None
     selector = None
@@ -1852,69 +1854,100 @@ def _run_bounded_process_command(command, args, timeout_seconds=2.0):
     )
 
 
-def _query_process_gpu_csv():
+def _query_process_gpu_csv(*, include_names=False):
     executable = _find_nvidia_smi()
     if not executable:
         return None, "NVIDIA_SMI_UNAVAILABLE"
-    args = ["--query-compute-apps=pid,gpu_uuid,used_gpu_memory", "--format=csv,noheader,nounits"]
-    return _run_bounded_process_command(executable, args, timeout_seconds=2.0)
+    fields = "pid,gpu_uuid,used_gpu_memory" + (",process_name" if include_names else "")
+    args = ["--query-compute-apps=" + fields, "--format=csv,noheader,nounits"]
+    return _run_bounded_process_command(executable, args, timeout_seconds=2.5)
+
+
+def _parse_compute_apps(output, device_map, include_names):
+    """Keep row errors local to the PID. A standalone host query accepts fractional MiB."""
+    if not isinstance(output, bytes) or len(output) > MAX_PROCESS_GPU_OUTPUT_BYTES:
+        return [], "NVIDIA_SMI_RESPONSE_LIMIT"
+    try:
+        lines = output.decode("utf-8", "replace" if device_map is None else "strict").splitlines()
+    except UnicodeDecodeError:
+        return [], "NVIDIA_SMI_RESPONSE_INVALID"
+    if len(lines) > MAX_PROCESS_GPU_ROWS:
+        return [], "NVIDIA_SMI_RESPONSE_LIMIT"
+    rows = []
+    for line in lines:
+        cols = [part.strip() for part in line.split(",", 3)]
+        if not cols[0].isdecimal():
+            continue
+        try:
+            pid = int(cols[0])
+        except ValueError:
+            continue
+        uuid = cols[1] if len(cols) >= 2 else ""
+        command = cols[3] if len(cols) == 4 else ""
+        memory_mib = None
+        error = None
+        if device_map is None:
+            if len(cols) < 3 or not _is_valid_gpu_uuid(uuid):
+                continue
+            value = _parse_float_or_none(cols[2])
+            if value is not None and value >= 0:
+                memory_mib = round(value, 2)
+        elif len(cols) < 3 or (not include_names and len(cols) != 3):
+            error = "NVIDIA_SMI_RESPONSE_INVALID"
+        elif uuid not in device_map:
+            error = "GPU_DEVICE_UNMAPPED"
+        elif not _is_missing_gpu_value(cols[2]):
+            if re.fullmatch(r"[0-9]+", cols[2]):
+                try:
+                    memory_mib = int(cols[2])
+                except ValueError:
+                    pass
+            if memory_mib is None or memory_mib * 1024 * 1024 > 9007199254740991:
+                error = "NVIDIA_SMI_RESPONSE_INVALID"
+        rows.append((pid, uuid, memory_mib, command, error))
+    return rows, None
+
+
+def _active_processes_by_uuid(rows, proc_root, owners):
+    by_uuid = {}
+    for pid, uuid, mem_mib, cmd, error in rows:
+        if error or len(by_uuid.get(uuid, [])) >= 64:
+            continue
+        user = None
+        try:
+            if pid not in owners:
+                owners[pid] = os.stat(os.path.join(proc_root, str(pid)), follow_symlinks=False).st_uid
+            uid = owners[pid]
+            if uid is not None:
+                try:
+                    user = _pwd.getpwuid(uid).pw_name if _pwd is not None else str(uid)
+                except KeyError:
+                    user = str(uid)
+        except OSError:
+            owners[pid] = None
+        if not cmd:
+            try:
+                with open(os.path.join(proc_root, str(pid), "comm"), "r", encoding="utf-8", errors="replace") as stream:
+                    cmd = stream.read(128).strip()
+            except OSError:
+                cmd = f"pid:{pid}"
+        by_uuid.setdefault(uuid, []).append({
+            "pid": pid,
+            "command": cmd[:256],
+            "user": user,
+            "memoryMiB": mem_mib,
+            "smUtilPct": None,
+        })
+    return by_uuid
 
 
 def _query_gpu_active_processes(proc_root="/proc"):
     """Query active compute apps per GPU UUID for shared-server GPU occupancy visibility."""
-    executable = _find_nvidia_smi()
-    if not executable:
+    output, error = _query_process_gpu_csv(include_names=True)
+    if error:
         return {}
-    args = ["--query-compute-apps=pid,gpu_uuid,used_gpu_memory,process_name", "--format=csv,noheader,nounits"]
-    output, err = _run_bounded_process_command(executable, args, timeout_seconds=1.5)
-    if err or not isinstance(output, bytes):
-        return {}
-    by_uuid = {}
-    for line in output.decode("utf-8", "replace").splitlines()[:MAX_PROCESS_GPU_ROWS]:
-        cols = [part.strip() for part in line.split(",")]
-        if len(cols) < 3 or not cols[0].isdecimal():
-            continue
-        pid = int(cols[0])
-        uuid = cols[1]
-        if not _is_valid_gpu_uuid(uuid):
-            continue
-        mem_mib = None
-        if not _is_missing_gpu_value(cols[2]):
-            try:
-                val = float(cols[2])
-                if val >= 0:
-                    mem_mib = round(val, 2)
-            except ValueError:
-                mem_mib = None
-        cmd = cols[3] if len(cols) >= 4 and cols[3] else ""
-        user = None
-        try:
-            st = os.stat(os.path.join(proc_root, str(pid)), follow_symlinks=False)
-            if _pwd is not None:
-                try:
-                    user = _pwd.getpwuid(st.st_uid).pw_name
-                except KeyError:
-                    user = str(st.st_uid)
-            else:
-                user = str(st.st_uid)
-        except OSError:
-            pass
-        if not cmd:
-            try:
-                with open(os.path.join(proc_root, str(pid), "comm"), "r", encoding="utf-8", errors="replace") as s:
-                    cmd = s.read(128).strip()
-            except OSError:
-                cmd = f"pid:{pid}"
-        entries = by_uuid.setdefault(uuid, [])
-        if len(entries) < 64:
-            entries.append({
-                "pid": pid,
-                "command": cmd[:256],
-                "user": user,
-                "memoryMiB": mem_mib,
-                "smUtilPct": None,
-            })
-    return by_uuid
+    rows, _ = _parse_compute_apps(output, None, include_names=True)
+    return _active_processes_by_uuid(rows, proc_root, {})
 
 
 def _gpu_device_map(value):
@@ -2064,73 +2097,127 @@ def _process_gpu_payload(status, observed_at=None, error_code=None, samples=None
     }
 
 
-def _nvml_process_samples(device_map, allowed_pids, since_us):
-    """Optional recent SM counters; return no other process identifiers or details."""
-    class UtilizationSample(ctypes.Structure):
-        _fields_ = [
-            ("pid", ctypes.c_uint), ("timestamp", ctypes.c_ulonglong),
-            ("sm", ctypes.c_uint), ("memory", ctypes.c_uint),
-            ("encoder", ctypes.c_uint), ("decoder", ctypes.c_uint),
-        ]
+class _UtilizationSample(ctypes.Structure):
+    _fields_ = [
+        ("pid", ctypes.c_uint), ("timestamp", ctypes.c_ulonglong),
+        ("sm", ctypes.c_uint), ("memory", ctypes.c_uint),
+        ("encoder", ctypes.c_uint), ("decoder", ctypes.c_uint),
+    ]
 
-    library = None
-    initialized = False
-    result = []
-    try:
-        library = ctypes.CDLL("libnvidia-ml.so.1")
-        initialize = library.nvmlInit_v2
-        initialize.restype = ctypes.c_int
-        initialize.argtypes = []
-        if initialize() != 0:
-            return []
-        initialized = True
-        handle_for_uuid = library.nvmlDeviceGetHandleByUUID
+
+class _NvmlReset(Exception):
+    pass
+
+
+def _nvml_status(code):
+    # UNINITIALIZED, GPU_IS_LOST, RESET_REQUIRED, UNKNOWN invalidate cached handles.
+    if code in (1, 15, 16, 999):
+        raise _NvmlReset()
+    return code
+
+
+class _NvmlSession:
+    """Lazy process-wide state for the serial --serve loop."""
+
+    def __init__(self):
+        self.lib = None
+        self.initialized = False
+        self.handles = {}
+
+    def reset(self):
+        if self.initialized:
+            try:
+                self.lib.nvmlShutdown()
+            except (OSError, AttributeError, ValueError, TypeError):
+                pass
+        self.initialized = False
+        self.lib = None
+        self.handles.clear()
+
+    def initialize(self):
+        if self.initialized:
+            return True
+        lib = ctypes.CDLL("libnvidia-ml.so.1")
+        lib.nvmlInit_v2.restype = ctypes.c_int
+        lib.nvmlInit_v2.argtypes = []
+        handle_for_uuid = lib.nvmlDeviceGetHandleByUUID
         handle_for_uuid.restype = ctypes.c_int
         handle_for_uuid.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)]
-        query = library.nvmlDeviceGetProcessUtilization
+        query = lib.nvmlDeviceGetProcessUtilization
         query.restype = ctypes.c_int
-        query.argtypes = [ctypes.c_void_p, ctypes.POINTER(UtilizationSample), ctypes.POINTER(ctypes.c_uint), ctypes.c_ulonglong]
-        per_gpu_budget = 0.15
-        total_budget = max(0.3, min(1.5, per_gpu_budget * max(1, len(device_map))))
-        total_deadline = time.monotonic() + total_budget
-        for uuid, device_id in device_map.items():
-            now_mono = time.monotonic()
-            if now_mono > total_deadline:
-                break
-            device_deadline = min(total_deadline, now_mono + per_gpu_budget)
+        query.argtypes = [ctypes.c_void_p, ctypes.POINTER(_UtilizationSample), ctypes.POINTER(ctypes.c_uint), ctypes.c_ulonglong]
+        if _nvml_status(lib.nvmlInit_v2()) != 0:
+            return False
+        self.lib = lib
+        self.initialized = True
+        return True
+
+    def device(self, uuid):
+        if uuid not in self.handles:
             handle = ctypes.c_void_p()
-            if handle_for_uuid(uuid.encode("ascii"), ctypes.byref(handle)) != 0:
-                continue
-            count = ctypes.c_uint(0)
-            code = query(handle, None, ctypes.byref(count), since_us)
-            if code not in (0, 7) or not 0 < count.value <= 2048:
-                continue
-            capacity = min(2048, max(count.value + 32, count.value * 2))
-            buffer = (UtilizationSample * capacity)()
-            out_count = ctypes.c_uint(capacity)
-            fetch_code = query(handle, buffer, ctypes.byref(out_count), since_us)
-            if fetch_code == 7 and time.monotonic() < device_deadline:
-                capacity = min(4096, max(out_count.value + 64, capacity * 2))
-                buffer = (UtilizationSample * capacity)()
-                out_count = ctypes.c_uint(capacity)
-                fetch_code = query(handle, buffer, ctypes.byref(out_count), since_us)
-            if fetch_code != 0 or out_count.value > capacity:
-                continue
-            for row in buffer[:out_count.value]:
-                if row.pid in allowed_pids:
-                    result.append((row.pid, device_id, row.timestamp, row.sm))
-        return result
-    except (OSError, AttributeError, ValueError, TypeError):
+            if _nvml_status(self.lib.nvmlDeviceGetHandleByUUID(uuid.encode("ascii"), ctypes.byref(handle))) != 0:
+                return None
+            self.handles[uuid] = handle
+        return self.handles[uuid]
+
+
+_NVML = _NvmlSession()
+atexit.register(_NVML.reset)
+
+
+def _nvml_device_samples(handle, since_us, deadline):
+    query = _NVML.lib.nvmlDeviceGetProcessUtilization
+    count = ctypes.c_uint(0)
+    code = _nvml_status(query(handle, None, ctypes.byref(count), since_us))
+    if code not in (0, 7) or not 0 < count.value <= 2048:
         return []
-    finally:
-        if initialized and library is not None:
-            try:
-                library.nvmlShutdown()
-            except (OSError, AttributeError, ValueError):
-                pass
+    capacity = min(2048, max(count.value + 32, count.value * 2))
+    for _ in range(2):
+        if time.monotonic() >= deadline:
+            break
+        buffer = (_UtilizationSample * capacity)()
+        out_count = ctypes.c_uint(capacity)
+        code = _nvml_status(query(handle, buffer, ctypes.byref(out_count), since_us))
+        if code == 0 and out_count.value <= capacity:
+            return buffer[:out_count.value]
+        if code != 7:  # INSUFFICIENT_SIZE can race with newly started processes.
+            break
+        capacity = min(4096, max(out_count.value + 64, capacity * 2))
+    return []
 
 
-def _process_gpu_utilization(candidates, device_map, pairs):
+def _nvml_process_samples(device_map, allowed_pids, since_us, *, deadline=None):
+    """Optional recent SM counters; retry stale driver state once within the same budget."""
+    per_gpu_budget = 0.15
+    total_budget = max(0.3, min(1.5, per_gpu_budget * len(device_map)))
+    total_deadline = time.monotonic() + total_budget
+    if deadline is not None:
+        total_deadline = min(total_deadline, deadline)
+    for _ in range(2):
+        try:
+            if time.monotonic() >= total_deadline or not _NVML.initialize():
+                return []
+            result = []
+            for uuid, device_id in device_map.items():
+                now_mono = time.monotonic()
+                if now_mono >= total_deadline:
+                    break
+                device_deadline = min(total_deadline, now_mono + per_gpu_budget)
+                handle = _NVML.device(uuid)
+                if handle is None or time.monotonic() >= device_deadline:
+                    continue
+                for row in _nvml_device_samples(handle, since_us, device_deadline):
+                    if row.pid in allowed_pids:
+                        result.append((row.pid, device_id, row.timestamp, row.sm))
+            return result
+        except _NvmlReset:
+            _NVML.reset()
+        except (OSError, AttributeError, ValueError, TypeError):
+            return []
+    return []
+
+
+def _process_gpu_utilization(candidates, device_map, pairs, *, deadline=None):
     """Exclude buffered samples predating this PID instance or the last 5 seconds."""
     try:
         now_us = time.time_ns() // 1000
@@ -2139,8 +2226,10 @@ def _process_gpu_utilization(candidates, device_map, pairs):
         if not isinstance(hz, int) or hz <= 0:
             return {}
         boot_us = now_us - uptime_us
-        relevant = {uuid: device for uuid, device in device_map.items() if any(pair[1] == device for pair in pairs)}
-        samples = _nvml_process_samples(relevant, set(candidates), max(0, now_us - 5_000_000))
+        devices = {device for _, device in pairs}
+        relevant = {uuid: device for uuid, device in device_map.items() if device in devices}
+        options = {} if deadline is None else {"deadline": deadline}
+        samples = _nvml_process_samples(relevant, set(candidates), max(0, now_us - 5_000_000), **options)
         latest = {}
         upper_bound_us = now_us + CLOCK_SKEW_TOLERANCE_US
         for pid, device_id, timestamp, utilization in samples:
@@ -2160,129 +2249,157 @@ def _process_gpu_utilization(candidates, device_map, pairs):
         return {}
 
 
-def _sample_process_gpu(proc_root, boot_id, process_rows, gpu_devices, *, allow_cross_uid=False):
-    """Attribute aggregate compute-app rows only to stable, verified task PIDs (and container NSpids)."""
-    candidates = _process_gpu_candidates(process_rows, boot_id)
-    if candidates is None:
-        return _process_gpu_payload("unavailable", error_code="PROCESS_GPU_CANDIDATES_INVALID")
-    if not candidates:
-        if not process_rows:
-            return _process_gpu_payload("ok", observed_at=time.time_ns() // 1_000_000)
-        return _process_gpu_payload("unavailable", error_code="NO_VERIFIED_PROCESS_CANDIDATES")
+class _GpuTask:
+    """Keep permissions, namespace mapping and attribution local to one task."""
+
+    def __init__(self, payload, candidates, allow_cross_uid):
+        self.payload = payload
+        self.keys = candidates
+        self.allow_cross_uid = allow_cross_uid
+        self.aggregates = {}
+        self.error = None
+        self.nspid_to_host = {}
+        for row in payload["processes"]:
+            if isinstance(row, dict) and isinstance(row.get("processKey"), dict):
+                host_pid = row["processKey"].get("pid")
+                ns_pid = row.get("nsPid")
+                if type(host_pid) is int and type(ns_pid) is int and ns_pid > 0:
+                    self.nspid_to_host[ns_pid] = host_pid
+
+    def aggregate(self, rows, device_map):
+        for raw_pid, uuid, memory_mib, _, error in rows:
+            pid = raw_pid if raw_pid in self.keys else self.nspid_to_host.get(raw_pid)
+            if pid not in self.keys:
+                continue
+            if error:
+                self.error = error
+                self.aggregates.clear()
+                return
+            pair = (pid, device_map[uuid])
+            memory_bytes = None if memory_mib is None else memory_mib * 1024 * 1024
+            previous = self.aggregates.get(pair)
+            if previous is None or (memory_bytes is not None and memory_bytes > previous):
+                self.aggregates[pair] = memory_bytes
+
+    def result(self, utilization):
+        keys = [self.keys[pid] for pid in sorted(self.keys)]
+        if self.error:
+            return _process_gpu_payload("unavailable", error_code=self.error, process_keys=keys)
+        samples = []
+        for (pid, device_id), memory_bytes in sorted(self.aggregates.items()):
+            if pid not in self.keys:
+                continue
+            key = self.keys[pid]
+            samples.append({
+                "processKey": key,
+                "keyBeforeSample": key,
+                "keyAfterSample": key,
+                "deviceId": device_id,
+                "memoryBytes": memory_bytes,
+                "utilizationPercent": utilization.get((pid, device_id)),
+            })
+        return _process_gpu_payload("ok", observed_at=time.time_ns() // 1_000_000, samples=samples, process_keys=keys)
+
+
+def _filter_stable_gpu_keys(tasks, proc_root, boot_id, current_uid):
+    """Read each remaining PID once per pass, then narrow each task's keys independently."""
+    owners = {}
+    identities = {}
+    for task in tasks:
+        for pid, key in list(task.keys.items()):
+            if pid not in owners:
+                owners[pid] = None
+                try:
+                    owners[pid] = os.stat(os.path.join(proc_root, str(pid)), follow_symlinks=False).st_uid
+                    identities[pid] = _proc_identity(proc_root, pid, boot_id)
+                except (OSError, ValueError, UnicodeError):
+                    pass
+            expected = {"bootId": boot_id, "pid": pid, "startTicks": key["startTicks"]}
+            if (not task.allow_cross_uid and owners[pid] != current_uid) or identities.get(pid) != expected:
+                del task.keys[pid]
+    return owners
+
+
+def _batch_gpu_utilization(tasks, device_map, started_mono, timeout_budget_ms):
+    pairs = {pair for task in tasks for pair in task.aggregates}
+    if not pairs:
+        return {}
+    options = {}
+    if type(timeout_budget_ms) in (int, float) and 0 < timeout_budget_ms < float("inf"):
+        budget = timeout_budget_ms / 1000
+        elapsed = time.monotonic() - started_mono
+        if elapsed > budget * 0.65 or budget - elapsed < 2.5:
+            return {}
+        options["deadline"] = started_mono + budget
+    candidates = {pid: task.keys[pid] for task in tasks for pid, _ in task.aggregates}
+    return _process_gpu_utilization(candidates, device_map, pairs, **options)
+
+
+def _sample_process_gpu_batch(proc_root, boot_id, payloads, gpu_devices, *, active_devices=None,
+                              started_mono=None, timeout_budget_ms=None):
+    """Share the compute-apps and utilization snapshots across all verified tasks."""
     device_map = _gpu_device_map(gpu_devices)
-    if device_map is None:
-        return _process_gpu_payload("unavailable", error_code="GPU_DEVICE_LIST_INVALID")
-    if not device_map:
-        return _process_gpu_payload("unavailable", error_code="GPU_DEVICE_LIST_EMPTY")
     getuid = getattr(os, "getuid", None)
     current_uid = getuid() if callable(getuid) else None
-    if current_uid is None:
-        return _process_gpu_payload("unavailable", error_code="PROCESS_GPU_UID_UNAVAILABLE")
-
-    nspid_to_host = {}
-    for row in process_rows:
-        if isinstance(row, dict) and isinstance(row.get("processKey"), dict):
-            host_pid = row["processKey"].get("pid")
-            ns_pid = row.get("nsPid")
-            if isinstance(host_pid, int) and isinstance(ns_pid, int) and ns_pid > 0:
-                nspid_to_host[ns_pid] = host_pid
-
-    before = {}
-    for pid, expected in candidates.items():
-        try:
-            owner = os.stat(os.path.join(proc_root, str(pid)), follow_symlinks=False).st_uid
-            identity = _proc_identity(proc_root, pid, boot_id)
-        except (OSError, ValueError, UnicodeError):
-            continue
-        if (allow_cross_uid or owner == current_uid) and identity == {"bootId": boot_id, "pid": pid, "startTicks": expected["startTicks"]}:
-            before[pid] = expected
-    if not before:
-        return _process_gpu_payload("unavailable", error_code="NO_STABLE_PROCESS_CANDIDATES")
-
-    output, query_error = _query_process_gpu_csv()
-    after = {}
-    for pid, expected in before.items():
-        try:
-            owner = os.stat(os.path.join(proc_root, str(pid)), follow_symlinks=False).st_uid
-            identity = _proc_identity(proc_root, pid, boot_id)
-        except (OSError, ValueError, UnicodeError):
-            continue
-        if (allow_cross_uid or owner == current_uid) and identity == {"bootId": boot_id, "pid": pid, "startTicks": expected["startTicks"]}:
-            after[pid] = expected
-    process_keys = [after[pid] for pid in sorted(after)]
-    if query_error:
-        return _process_gpu_payload("unavailable", error_code=query_error, process_keys=process_keys)
-    if not isinstance(output, bytes) or len(output) > MAX_PROCESS_GPU_OUTPUT_BYTES:
-        return _process_gpu_payload("unavailable", error_code="NVIDIA_SMI_RESPONSE_LIMIT", process_keys=process_keys)
-    try:
-        text = output.decode("utf-8", "strict")
-    except UnicodeDecodeError:
-        return _process_gpu_payload("unavailable", error_code="NVIDIA_SMI_RESPONSE_INVALID", process_keys=process_keys)
-    lines = text.splitlines()
-    if len(lines) > MAX_PROCESS_GPU_ROWS:
-        return _process_gpu_payload("unavailable", error_code="NVIDIA_SMI_RESPONSE_LIMIT", process_keys=process_keys)
-
-    aggregates = {}
-    seen_rows = set()
-    for line in lines:
-        columns = [part.strip() for part in line.split(",")]
-        if not columns or not columns[0].isdecimal():
-            continue
-        raw_pid = int(columns[0])
-        pid = raw_pid if raw_pid in after else nspid_to_host.get(raw_pid)
-        if pid is None or pid not in after:
-            continue
-        if len(columns) != 3:
-            return _process_gpu_payload("unavailable", error_code="NVIDIA_SMI_RESPONSE_INVALID", process_keys=process_keys)
-        uuid = columns[1]
-        device_id = device_map.get(uuid)
-        if device_id is None:
-            return _process_gpu_payload("unavailable", error_code="GPU_DEVICE_UNMAPPED", process_keys=process_keys)
-        memory_text = columns[2]
-        if _is_missing_gpu_value(memory_text):
-            memory_bytes = None
-        elif re.fullmatch(r"[0-9]+", memory_text):
-            memory_mib = int(memory_text)
-            memory_bytes = memory_mib * 1024 * 1024
-            if memory_bytes > 9007199254740991:
-                return _process_gpu_payload("unavailable", error_code="NVIDIA_SMI_RESPONSE_INVALID", process_keys=process_keys)
+    tasks = []
+    for payload, allow_cross_uid in payloads:
+        rows = payload["processes"]
+        candidates = _process_gpu_candidates(rows, boot_id)
+        if candidates is None:
+            error = "PROCESS_GPU_CANDIDATES_INVALID"
+        elif not candidates:
+            if not rows:
+                payload["processGpu"] = _process_gpu_payload("ok", observed_at=time.time_ns() // 1_000_000)
+                continue
+            error = "NO_VERIFIED_PROCESS_CANDIDATES"
+        elif device_map is None:
+            error = "GPU_DEVICE_LIST_INVALID"
+        elif not device_map:
+            error = "GPU_DEVICE_LIST_EMPTY"
+        elif current_uid is None:
+            error = "PROCESS_GPU_UID_UNAVAILABLE"
         else:
-            return _process_gpu_payload("unavailable", error_code="NVIDIA_SMI_RESPONSE_INVALID", process_keys=process_keys)
-        row_key = (pid, device_id)
-        if row_key in seen_rows:
-            existing = aggregates[row_key]
-            if existing is None or (memory_bytes is not None and memory_bytes > existing):
-                aggregates[row_key] = memory_bytes
-        else:
-            seen_rows.add(row_key)
-            aggregates[row_key] = memory_bytes
+            tasks.append(_GpuTask(payload, candidates, allow_cross_uid))
+            continue
+        payload["processGpu"] = _process_gpu_payload("unavailable", error_code=error)
 
-    utilization = _process_gpu_utilization(after, device_map, aggregates) if aggregates else {}
+    _filter_stable_gpu_keys(tasks, proc_root, boot_id, current_uid)
+    for task in tasks:
+        if not task.keys:
+            task.payload["processGpu"] = _process_gpu_payload("unavailable", error_code="NO_STABLE_PROCESS_CANDIDATES")
+    tasks = [task for task in tasks if task.keys]
+    include_names = active_devices is not None
+    if not tasks and not include_names:
+        return
+
+    if include_names:
+        output, error = _query_process_gpu_csv(include_names=True)
+    else:
+        output, error = _query_process_gpu_csv()
+    owners = _filter_stable_gpu_keys(tasks, proc_root, boot_id, current_uid)
+    rows = []
+    if not error:
+        rows, error = _parse_compute_apps(output, device_map, include_names)
+    for task in tasks:
+        task.error = error
+        if not error:
+            task.aggregate(rows, device_map)
+
+    utilization = _batch_gpu_utilization(tasks, device_map, started_mono, timeout_budget_ms)
     if utilization:
-        for pid in list(after):
-            try:
-                owner = os.stat(os.path.join(proc_root, str(pid)), follow_symlinks=False).st_uid
-                identity = _proc_identity(proc_root, pid, boot_id)
-                stable = (allow_cross_uid or owner == current_uid) and identity == {"bootId": boot_id, "pid": pid, "startTicks": after[pid]["startTicks"]}
-            except (OSError, ValueError, UnicodeError):
-                stable = False
-            if not stable:
-                del after[pid]
-        process_keys = [after[pid] for pid in sorted(after)]
-    samples = []
-    for (pid, device_id), memory_bytes in sorted(aggregates.items()):
-        if pid not in after:
-            continue
-        key = after[pid]
-        samples.append({
-            "processKey": key,
-            "keyBeforeSample": key,
-            "keyAfterSample": key,
-            "deviceId": device_id,
-            "memoryBytes": memory_bytes,
-            "utilizationPercent": utilization.get((pid, device_id)),
-        })
-    return _process_gpu_payload("ok", observed_at=time.time_ns() // 1_000_000, samples=samples, process_keys=process_keys)
+        _filter_stable_gpu_keys(tasks, proc_root, boot_id, current_uid)
+    for task in tasks:
+        task.payload["processGpu"] = task.result(utilization)
+    if include_names:
+        active = _active_processes_by_uuid(rows, proc_root, owners)
+        for device in active_devices:
+            device["activeProcesses"] = active.get(device["uuid"], [])
+
+
+def _sample_process_gpu(proc_root, boot_id, process_rows, gpu_devices, *, allow_cross_uid=False):
+    payload = {"processes": process_rows}
+    _sample_process_gpu_batch(proc_root, boot_id, [(payload, allow_cross_uid)], gpu_devices)
+    return payload["processGpu"]
 
 
 def _sample(path, host_roots, task_directories, expected_identity, start, length, expected_sha256):
@@ -2669,7 +2786,7 @@ class AcceleratorCollector:
     def is_available(self):
         return False
 
-    def collect_devices(self, include_free=False, include_details=False, proc_root="/proc"):
+    def collect_devices(self, include_free=False, include_details=False, proc_root="/proc", *, defer_active_processes=False):
         raise NotImplementedError
 
     def collect_process_usage(self, proc_root, boot_id, process_rows, gpu_devices, *, allow_cross_uid=False):
@@ -2685,9 +2802,10 @@ class NvidiaCollector(AcceleratorCollector):
     def is_available(self):
         return bool(self._executable or _find_nvidia_smi())
 
-    def collect_devices(self, include_free=False, include_details=False, proc_root="/proc"):
+    def collect_devices(self, include_free=False, include_details=False, proc_root="/proc", *, defer_active_processes=False):
         return _query_linux_gpu(include_free=include_free, include_details=include_details,
-                                proc_root=proc_root, executable=self._executable)
+                                proc_root=proc_root, executable=self._executable,
+                                defer_active_processes=defer_active_processes)
 
     def collect_process_usage(self, proc_root, boot_id, process_rows, gpu_devices, *, allow_cross_uid=False):
         return _sample_process_gpu(proc_root, boot_id, process_rows, gpu_devices, allow_cross_uid=allow_cross_uid)
@@ -2699,7 +2817,7 @@ class RocmCollector(AcceleratorCollector):
     def is_available(self):
         return False
 
-    def collect_devices(self, include_free=False, include_details=False, proc_root="/proc"):
+    def collect_devices(self, include_free=False, include_details=False, proc_root="/proc", *, defer_active_processes=False):
         return {"status": "none", "acceleratorAvailability": "none", "observedAt": None, "csv": None, "errorCode": None}
 
 
@@ -2709,7 +2827,7 @@ class AppleMpsCollector(AcceleratorCollector):
     def is_available(self):
         return False
 
-    def collect_devices(self, include_free=False, include_details=False, proc_root="/proc"):
+    def collect_devices(self, include_free=False, include_details=False, proc_root="/proc", *, defer_active_processes=False):
         return {"status": "none", "acceleratorAvailability": "none", "observedAt": None, "csv": None, "errorCode": None}
 
 
@@ -2719,7 +2837,7 @@ class NoGpuFallbackCollector(AcceleratorCollector):
     def is_available(self):
         return True
 
-    def collect_devices(self, include_free=False, include_details=False, proc_root="/proc"):
+    def collect_devices(self, include_free=False, include_details=False, proc_root="/proc", *, defer_active_processes=False):
         return {"status": "none", "acceleratorAvailability": "none", "observedAt": None, "csv": None, "errorCode": None}
 
 
@@ -2939,7 +3057,7 @@ def _probe_task_impl(request, boot_id_override=None, gpu_devices_override=None, 
     return payload
 
 
-def _probe_host_impl(request):
+def _probe_host_impl(request, *, defer_active_processes=False):
     proc = request.get("proc", {})
     proc_root = proc.get("root", "/proc") if isinstance(proc, dict) else "/proc"
     try:
@@ -2949,7 +3067,7 @@ def _probe_host_impl(request):
         include_details = request.get("includeGpuDetails", True) is not False
         if request.get("includeGpu") is not False:
             gpu = select_accelerator_collector().collect_devices(
-                include_details=include_details, proc_root=proc_root)
+                include_details=include_details, proc_root=proc_root, defer_active_processes=defer_active_processes)
             if isinstance(gpu, dict):
                 if gpu.get("status") == "ok":
                     availability = "available"
@@ -3012,37 +3130,46 @@ def _dispatch(request):
     if op == "probe_host":
         return _probe_host_impl(request)
     if op == "probe_host_and_tasks":
-        host_payload = _probe_host_impl(request)
+        started_mono = time.monotonic()
+        raw_tasks = request.get("tasks", [])
+        tasks = [
+            task for task in raw_tasks[:64]
+            if isinstance(task, dict) and isinstance(task.get("taskId"), str)
+        ] if isinstance(raw_tasks, list) else []
+        include_process_gpu = request.get("includeProcessGpu") is True
+        defer_active = (bool(tasks) and include_process_gpu and request.get("includeGpu") is not False
+                        and request.get("includeGpuDetails") is not False)
+        host_payload = _probe_host_impl(request, defer_active_processes=defer_active)
         task_results = {}
-        if host_payload.get("scanComplete") is True and host_payload.get("hostBootId"):
-            gpu = host_payload.get("gpu")
-            gpu_devices = _gpu_devices_from_csv(gpu.get("csv")) if isinstance(gpu, dict) and gpu.get("status") == "ok" else []
-            include_process_gpu = bool(request.get("includeProcessGpu") is True and host_payload.get("acceleratorAvailability") != "none")
-            raw_tasks = request.get("tasks", [])
-            tasks = [
-                task for task in raw_tasks[:64]
-                if isinstance(task, dict) and isinstance(task.get("taskId"), str)
-            ] if isinstance(raw_tasks, list) else []
-            if tasks:
-                proc = request.get("proc", {})
-                proc_snapshot = _collect_proc_cmdline_snapshot(
-                    proc.get("root", "/proc"),
-                    include_cross_uid=any(task.get("allowCrossUidScan") is True for task in tasks),
+        if tasks and host_payload.get("scanComplete") is True and host_payload.get("hostBootId"):
+            proc = request.get("proc", {})
+            proc_root = proc.get("root", "/proc")
+            boot_id = host_payload["hostBootId"]
+            proc_snapshot = _collect_proc_cmdline_snapshot(
+                proc_root, include_cross_uid=any(task.get("allowCrossUidScan") is True for task in tasks),
+            )
+            gpu_payloads = []
+            for task in tasks:
+                payload = _probe_task_impl(
+                    {"op": "probe_task", "proc": proc, "includeProcessGpu": False, "task": task},
+                    boot_id_override=boot_id, proc_snapshot=proc_snapshot,
                 )
-                for task_item in tasks:
-                    sub_request = {
-                        "op": "probe_task",
-                        "proc": proc,
-                        "includeProcessGpu": include_process_gpu,
-                        "gpuDevices": gpu_devices,
-                        "task": task_item,
-                    }
-                    task_results[task_item["taskId"]] = _probe_task_impl(
-                        sub_request,
-                        boot_id_override=host_payload["hostBootId"],
-                        gpu_devices_override=gpu_devices,
-                        proc_snapshot=proc_snapshot,
+                task_results[task["taskId"]] = payload
+                gpu_payloads.append((payload, task.get("allowCrossUidScan") is True))
+            if include_process_gpu:
+                gpu = host_payload.get("gpu")
+                available = isinstance(gpu, dict) and gpu.get("status") == "ok"
+                gpu_devices = _gpu_devices_from_csv(gpu.get("csv")) if available else []
+                try:
+                    _sample_process_gpu_batch(
+                        proc_root, boot_id, gpu_payloads, gpu_devices,
+                        active_devices=gpu.get("devices", []) if defer_active and available else None,
+                        started_mono=started_mono, timeout_budget_ms=request.get("timeoutBudgetMs"),
                     )
+                except Exception:
+                    # An optional accelerator failure must not discard scans, logs or checkpoints.
+                    for payload, _ in gpu_payloads:
+                        payload.setdefault("processGpu", _process_gpu_payload("unavailable", error_code="PROCESS_GPU_SAMPLE_FAILED"))
         return {"host": host_payload, "tasks": task_results}
     if op == "scan_rotation":
         payload = scan_rotation_candidates(
@@ -3059,7 +3186,7 @@ def _dispatch(request):
     return {"errorCode": "REQUEST_OP_UNSUPPORTED", "errorScope": "request", "phase": "dispatch"}
 
 
-def _query_linux_gpu(include_free=False, include_details=False, proc_root="/proc", executable=None):
+def _query_linux_gpu(include_free=False, include_details=False, proc_root="/proc", executable=None, *, defer_active_processes=False):
     """Read GPU metrics in a single bounded nvidia-smi query with graceful CPU fallback."""
     executable = executable or _find_nvidia_smi()
     if not executable:
@@ -3078,7 +3205,7 @@ def _query_linux_gpu(include_free=False, include_details=False, proc_root="/proc
     output, error_code = _run_bounded_command(
         executable,
         args,
-        timeout_seconds=2.0,
+        timeout_seconds=3.5,
         max_bytes=max_bytes,
     )
     if error_code is not None:
@@ -3092,7 +3219,7 @@ def _query_linux_gpu(include_free=False, include_details=False, proc_root="/proc
     decoded = output.decode("utf-8", "replace")
     observed_at = time.time_ns() // 1_000_000
     if include_details:
-        active_procs = _query_gpu_active_processes(proc_root=proc_root)
+        active_procs = {} if defer_active_processes else _query_gpu_active_processes(proc_root=proc_root)
         details, basic_csv = _parse_gpu_details_csv(decoded, active_procs)
         return {
             "status": "ok",

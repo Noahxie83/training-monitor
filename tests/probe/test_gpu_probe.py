@@ -76,8 +76,105 @@ def _fake_popen_factory(stdout_bytes=b"", returncode=0, raise_exc=None, delay_wa
     return _factory, recorded
 
 
+class NvmlSessionTests(unittest.TestCase):
+    def setUp(self):
+        self.session = probe._NvmlSession()
+        self.enterContext(mock.patch.object(probe, "_NVML", self.session))
+        self.addCleanup(self.session.reset)
+        self.lib = mock.Mock()
+        self.lib.nvmlInit_v2.return_value = 0
+        self.lib.nvmlDeviceGetHandleByUUID.return_value = 0
+        self.lib.nvmlDeviceGetProcessUtilization.side_effect = self.query
+        self.load = self.enterContext(mock.patch.object(probe.ctypes, "CDLL", return_value=self.lib))
+
+    @staticmethod
+    def query(handle, buffer, count, since_us):
+        count._obj.value = 1
+        if buffer is None:
+            return 7
+        buffer[0].pid = 42
+        buffer[0].timestamp = 123
+        buffer[0].sm = 80
+        return 0
+
+    def sample(self, **options):
+        return probe._nvml_process_samples({"GPU-aaa": "GPU 0"}, {42}, 100, **options)
+
+    def test_reuses_initialized_library_and_device_until_shutdown(self):
+        for _ in range(3):
+            self.assertEqual(self.sample(), [(42, "GPU 0", 123, 80)])
+        self.load.assert_called_once_with("libnvidia-ml.so.1")
+        self.lib.nvmlInit_v2.assert_called_once()
+        self.lib.nvmlDeviceGetHandleByUUID.assert_called_once()
+        self.lib.nvmlShutdown.assert_not_called()
+        self.session.reset()
+        self.session.reset()
+        self.lib.nvmlShutdown.assert_called_once()
+        self.assertFalse(self.session.handles)
+
+    def test_uninitialized_query_refreshes_cached_handle_once(self):
+        self.sample()
+        def stale(*args):
+            self.lib.nvmlDeviceGetProcessUtilization.side_effect = self.query
+            return 1
+
+        self.lib.nvmlDeviceGetProcessUtilization.side_effect = stale
+        self.assertEqual(self.sample(), [(42, "GPU 0", 123, 80)])
+        self.assertEqual(self.lib.nvmlInit_v2.call_count, 2)
+        self.assertEqual(self.lib.nvmlDeviceGetHandleByUUID.call_count, 2)
+        self.lib.nvmlShutdown.assert_called_once()
+
+    def test_repeated_driver_errors_stop_after_one_retry_and_clear_state(self):
+        for code in (15, 16, 999):
+            with self.subTest(code=code):
+                self.lib.reset_mock()
+                self.lib.nvmlDeviceGetHandleByUUID.return_value = code
+                self.assertEqual(self.sample(), [])
+                self.assertEqual(self.lib.nvmlInit_v2.call_count, 2)
+                self.assertEqual(self.lib.nvmlShutdown.call_count, 2)
+                self.assertFalse(self.session.initialized)
+
+    def test_deadline_prevents_initialization_and_late_fetch(self):
+        with mock.patch.object(probe.time, "monotonic", return_value=10) as clock:
+            self.assertEqual(self.sample(deadline=10), [])
+            self.load.assert_not_called()
+            def slow_count(*args):
+                clock.return_value = 10.1
+                return self.query(*args)
+
+            self.lib.nvmlDeviceGetProcessUtilization.side_effect = slow_count
+            self.assertEqual(self.sample(deadline=10.05), [])
+            self.lib.nvmlDeviceGetProcessUtilization.assert_called_once()
+
+
 class GpuProbeTests(unittest.TestCase):
     """Mock-based unit tests for GPU aggregate querying, streaming limits, MIG/N/A, and CPU fallback."""
+
+    def test_bounded_command_default_and_five_second_cap(self):
+        for kwargs, expected in [({}, 2.0), ({"timeout_seconds": 3.5}, 3.5),
+                                 ({"timeout_seconds": 5.0}, 5.0), ({"timeout_seconds": 8}, 5.0)]:
+            popen, _ = _fake_popen_factory()
+            child = popen(["fake"])
+            with self.subTest(kwargs=kwargs), \
+                 mock.patch.object(probe.subprocess, "Popen", return_value=child), \
+                 mock.patch.object(probe.time, "monotonic", return_value=10.0), \
+                 mock.patch.object(child, "wait", wraps=child.wait) as wait:
+                self.assertEqual(probe._run_bounded_command("fake", [], **kwargs), (b"", None))
+                self.assertEqual(wait.call_args_list[0], mock.call(timeout=expected))
+
+    def test_active_processes_use_comm_fallback_and_preserve_commas(self):
+        output = b"123, GPU-aaa, 12, \n234, GPU-aaa, 8.5, python3, --arg=1\n"
+        with mock.patch.object(probe, "_find_nvidia_smi", return_value="/usr/bin/nvidia-smi"), \
+             mock.patch.object(probe, "_run_bounded_process_command", return_value=(output, None)) as run, \
+             mock.patch.object(probe.os, "stat", return_value=types.SimpleNamespace(st_uid=1234)), \
+             mock.patch.object(probe, "_pwd", types.SimpleNamespace(getpwuid=lambda uid: types.SimpleNamespace(pw_name="owner"))), \
+             mock.patch("builtins.open", mock.mock_open(read_data="train\n")) as opened:
+            active = probe._query_gpu_active_processes("/fake")["GPU-aaa"]
+        self.assertEqual(run.call_args.kwargs["timeout_seconds"], 2.5)
+        self.assertEqual(opened.call_args.args[0], os.path.join("/fake", "123", "comm"))
+        self.assertEqual([p["command"] for p in active], ["train", "python3, --arg=1"])
+        self.assertEqual(active[0]["user"], "owner")
+        self.assertEqual(active[1]["memoryMiB"], 8.5)
 
     def test_query_linux_gpu_exact_command_arguments_and_device_metrics_only(self):
         popen_fn, recorded = _fake_popen_factory(b"0, GPU-mock-uuid-1, 15, 2048, 8192\n")
@@ -164,7 +261,7 @@ class GpuProbeTests(unittest.TestCase):
         self.assertIn("0, GPU-1, 0, 0, 8192\n", result["csv"])
         self.assertIn("\ufffd", result["csv"])
 
-    def test_query_linux_gpu_2s_timeout_returns_timeout_code(self):
+    def test_query_linux_gpu_timeout_returns_timeout_code(self):
         popen_fn, _ = _fake_popen_factory(b"", delay_wait_timeout=True)
         with mock.patch.object(probe, "_find_nvidia_smi", return_value="/usr/bin/nvidia-smi"), \
              mock.patch.object(probe.subprocess, "Popen", side_effect=popen_fn):

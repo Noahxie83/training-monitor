@@ -9,7 +9,7 @@ import type { Registry } from '../../src/shared/contracts';
 import { createRegistryStore } from '../../src/registry/config';
 import { createDefaultRegistry } from '../../src/registry/presets';
 import { loadRotationCatalog } from '../../src/registry/rotation-catalog';
-import { createTransport, projectTaskObservation, runBoundedChild } from '../../src/transport/transport';
+import { createTransport, HostSessionPool, projectTaskObservation, resolveBatchProbeTimeoutMs, resolveHostProbeTimeoutMs, runBoundedChild } from '../../src/transport/transport';
 import { encodeFrame, FrameStreamDecoder } from '../../src/transport/protocol';
 
 let directory: string | undefined;
@@ -136,6 +136,56 @@ function spawnRealServePython(mutateRequest?: (req: Record<string, unknown>) => 
     return proxy;
   });
 }
+
+describe('probe timeouts', () => {
+  test('scales batch timeouts with task count and bounds overrides', () => {
+    for (const count of [-1, 0, 1, 6]) expect(resolveBatchProbeTimeoutMs({}, count)).toBe(15_000);
+    expect(resolveBatchProbeTimeoutMs({}, 8)).toBe(16_000);
+    expect(resolveBatchProbeTimeoutMs({}, 64)).toBe(30_000);
+    expect(resolveBatchProbeTimeoutMs({ probeTimeoutMs: 1 }, 8)).toBe(5_000);
+    expect(resolveBatchProbeTimeoutMs({ probeTimeoutMs: 99_999 }, 8)).toBe(60_000);
+    expect(resolveHostProbeTimeoutMs({})).toBe(10_000);
+    expect(resolveHostProbeTimeoutMs({ probeTimeoutMs: 6_000 })).toBe(6_000);
+  });
+
+  test.each([undefined, 5_000, 24_000])('forwards eligible batch budget and operation timeouts with override %s', async (override) => {
+    const registry = makeRegistry();
+    const host = registry.hosts[0]!;
+    if (override !== undefined) host.probeTimeoutMs = override;
+    const task = registry.tasks[0]!;
+    for (let i = 2; i <= 8; ++i) registry.tasks.push({ ...task, taskId: 'task-' + i, sources: [] });
+    const sessionPool = new HostSessionPool();
+    const call = vi.spyOn(sessionPool, 'call').mockResolvedValue({ processes: [], errorCode: 'SOURCE_MISSING' });
+    const ref = { kind: 'registered_rotation' as const, sourceId: 'task-log', candidateId: 'c', registrationId: 'r' };
+    const transport = createTransport({ hostId: host.hostId, host, registry }, {
+      probeSource: 'pass', sessionPool,
+      rotationCatalog: {
+        status: 'configured',
+        listCandidates: () => [ref],
+        resolveCandidate: async () => ({ ...ref, taskId: task.taskId, path: '/allowed/run/train.log.1', currentPath: '/allowed/run/train.log', allowedDirectories: task.allowedDirectories }),
+      },
+    });
+    const signal = new AbortController().signal;
+    await transport.probeHostAndTasks!([...registry.tasks, { ...task, taskId: 'unregistered' }], signal);
+    expect(call.mock.calls[0]![3]).toMatchObject({ op: 'probe_host_and_tasks', timeoutBudgetMs: override ?? 16_000 });
+    await transport.probeHost(signal);
+    await transport.probeTask(task, signal);
+    call.mockResolvedValueOnce({ processes: [] });
+    await transport.discoverProcesses!(signal);
+    const registration = await transport.createRegistrationReference(task.taskId);
+    const expected = { generation: 'g', revision: 0, committedOffset: '0' };
+    await expect(transport.readLog({ kind: 'current', sourceId: 'task-log', offset: '0', limitBytes: 10, expected, registration, anchors: [] }, signal)).rejects.toThrow('SOURCE_MISSING');
+    await transport.scanArchiveCandidates('task-log', registration, [{ startOffset: '0', length: 1, sha256: 'a'.repeat(64) }], signal);
+    expect(call.mock.calls.map(args => [args[3].op, args[6]?.timeoutMs])).toEqual([
+      ['probe_host_and_tasks', override ?? 16_000],
+      ['probe_host', override ?? 10_000],
+      ['probe_task', override ?? 8_000],
+      ['discover_processes', Math.max(10_000, override ?? 10_000)],
+      ['read_log', override ?? 8_000],
+      ['scan_rotation', override ?? 8_000],
+    ]);
+  });
+});
 
 describe('registry and rotation catalog', () => {
   test('starts with a clean empty v2 registry and persists with revision CAS', async () => {

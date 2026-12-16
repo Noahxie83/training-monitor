@@ -46,7 +46,7 @@ class ReadOnlyProbeTests(unittest.TestCase):
         self.assertEqual(result["csv"], "0, GPU-a, 0, 512, 8192\n")
         self.assertEqual(run.call_args.args[0], "/usr/bin/nvidia-smi")
         self.assertEqual(run.call_args.args[1], ["--query-gpu=index,uuid,utilization.gpu,memory.used,memory.total", "--format=csv,noheader,nounits"])
-        self.assertEqual(run.call_args.kwargs["timeout_seconds"], 2.0)
+        self.assertEqual(run.call_args.kwargs["timeout_seconds"], 3.5)
         self.assertEqual(run.call_args.kwargs["max_bytes"], 16 * 1024)
         self.assertNotIn("compute-apps", " ".join(run.call_args.args[1]))
 

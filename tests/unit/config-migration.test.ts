@@ -37,6 +37,7 @@ describe('v1 -> v2 registry migration and config recovery', () => {
         {
           hostId: 'lab-campus',
           label: 'Lab Campus',
+          probeTimeoutMs: 24_000,
           enabled: true,
           allowedRoots: ['/data2/cy/xzn'],
           target: { kind: 'ssh', alias: 'lab-campus' },
@@ -89,6 +90,8 @@ describe('v1 -> v2 registry migration and config recovery', () => {
     expect(migrated.version).toBe(2);
     expect(migrated.revision).toBe(7);
     expect(migrated.hosts).toHaveLength(2);
+    expect(migrated.hosts[0]?.probeTimeoutMs).toBe(24_000);
+    expect(migrated.hosts[1]).not.toHaveProperty('probeTimeoutMs');
     expect(migrated.hosts[0]).toMatchObject({ hostId: 'lab-campus', target: { kind: 'ssh', alias: 'lab-campus' } });
     expect(migrated.hosts[1]).toMatchObject({ hostId: 'wsl-local', target: { kind: 'wsl', distribution: 'Ubuntu-26.04' } });
     expect(migrated.tasks[0]).toMatchObject({

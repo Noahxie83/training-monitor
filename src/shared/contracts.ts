@@ -306,6 +306,8 @@ export interface HostRegistration {
   stateDir?: string;
   /** Optional per-host poll interval in milliseconds (default 5000, allowed 2000..60000). */
   pollIntervalMs?: number;
+  /** Optional per-host probe timeout in milliseconds (allowed 5000..60000). */
+  probeTimeoutMs?: number;
   /** Opt-in remote job control flag (default false). */
   allowJobControl?: boolean;
 }

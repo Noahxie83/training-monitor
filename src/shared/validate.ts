@@ -265,7 +265,7 @@ export function validateRegistry(value: unknown): Registry {
   if (root.version !== 2 || !Number.isSafeInteger(root.revision) || (root.revision as number) < 0 || !Array.isArray(root.hosts) || !Array.isArray(root.tasks)) throw new TypeError('INVALID_REGISTRY');
   const hosts = root.hosts.map((entry) => {
     const host = object(entry, 'INVALID_REGISTRY');
-    exact(host, ['hostId', 'label', 'enabled', 'allowedRoots', 'target', 'stateDir', 'pollIntervalMs', 'allowJobControl'], 'INVALID_REGISTRY');
+    exact(host, ['hostId', 'label', 'enabled', 'allowedRoots', 'target', 'stateDir', 'pollIntervalMs', 'probeTimeoutMs', 'allowJobControl'], 'INVALID_REGISTRY');
     const target = validateHostTarget(host.target, 'INVALID_REGISTRY');
     const allowWin = target.kind === 'local';
     if (
@@ -286,6 +286,9 @@ export function validateRegistry(value: unknown): Registry {
       throw new TypeError('INVALID_REGISTRY');
     }
     if (host.pollIntervalMs !== undefined && (typeof host.pollIntervalMs !== 'number' || !Number.isSafeInteger(host.pollIntervalMs) || host.pollIntervalMs < 2000 || host.pollIntervalMs > 60000)) {
+      throw new TypeError('INVALID_REGISTRY');
+    }
+    if (host.probeTimeoutMs !== undefined && (typeof host.probeTimeoutMs !== 'number' || !Number.isSafeInteger(host.probeTimeoutMs) || host.probeTimeoutMs < 5000 || host.probeTimeoutMs > 60000)) {
       throw new TypeError('INVALID_REGISTRY');
     }
     if (host.allowJobControl !== undefined && typeof host.allowJobControl !== 'boolean') {

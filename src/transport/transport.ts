@@ -51,7 +51,17 @@ export interface ChildLimits { timeoutMs?: number; stdoutLimitBytes?: number; st
 const STDERR_DIAGNOSTIC_LIMIT_BYTES = 4 * 1024;
 const SIGKILL_ESCALATION_MS = 1_500;
 const EPIPE_CLOSE_GRACE_MS = 20;
-const INITIAL_SSH_TIMEOUT_MS = 10_000;
+export const DEFAULT_REQUEST_TIMEOUT_MS = 8_000;
+export const SSH_CONNECT_GRACE_MS = 6_000;
+
+export function resolveBatchProbeTimeoutMs(host: Pick<HostRegistration, 'probeTimeoutMs'>, taskCount: number): number {
+  if (typeof host.probeTimeoutMs === 'number') return Math.min(60_000, Math.max(5_000, host.probeTimeoutMs));
+  return Math.min(30_000, Math.max(15_000, 12_000 + Math.max(0, taskCount) * 500));
+}
+
+export function resolveHostProbeTimeoutMs(host: Pick<HostRegistration, 'probeTimeoutMs'>): number {
+  return typeof host.probeTimeoutMs === 'number' ? host.probeTimeoutMs : 10_000;
+}
 
 type FailureScope = 'host' | 'task' | 'request' | 'source';
 type FailurePhase =
@@ -738,7 +748,7 @@ class PersistentHostSession {
     terminateProcessTree(child, { detached: this.detached, platform: this.platform });
   }
 
-  request(payload: Record<string, unknown>, signal: AbortSignal, timeoutMs = 8_000): Promise<unknown> {
+  request(payload: Record<string, unknown>, signal: AbortSignal, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS): Promise<unknown> {
     const run = this.tail.then(async () => {
       const attempts = this.commandAttempts();
       while (true) {
@@ -765,6 +775,7 @@ class PersistentHostSession {
     const sourceId = (request.sourceId as string | null) ?? null;
     if (signal.aborted) throw coded('PROBE_CANCELLED', 'request', 'probe', requestId, sourceId);
     const connecting = !this.alive;
+    const effectiveTimeoutMs = timeoutMs + (connecting && this.target.kind === 'ssh' ? SSH_CONNECT_GRACE_MS : 0);
     if (connecting) {
       await this.start(signal, requestId);
     }
@@ -798,7 +809,7 @@ class PersistentHostSession {
         signal.removeEventListener('abort', abortListener);
         reject(coded('PROBE_TIMEOUT', 'host', 'probe', requestId, sourceId));
         this.failSession(coded('PROBE_TIMEOUT', 'host', 'probe', requestId, sourceId));
-      }, connecting && this.target.kind === 'ssh' && timeoutMs === 8_000 ? INITIAL_SSH_TIMEOUT_MS : timeoutMs);
+      }, effectiveTimeoutMs);
       timer.unref?.();
       signal.addEventListener('abort', abortListener, { once: true });
       this.pending.set(requestId, { sourceId, resolve, reject, timer, abortListener, signal });
@@ -866,7 +877,7 @@ export class HostSessionPool {
       this.sessions.set(hostId, entry);
       void previous?.session.close();
     }
-    return entry.session.request(request, signal, options.timeoutMs ?? 8_000);
+    return entry.session.request(request, signal, options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
   }
 
   hasActiveSession(hostId: string): boolean {
@@ -1117,7 +1128,7 @@ export function createTransport(context: TransportHostContext, options: CreateTr
     return { registry, host };
   };
 
-  const callProbeSession = (host: HostRegistration, request: Record<string, unknown>, signal: AbortSignal, timeoutMs = 8_000) =>
+  const callProbeSession = (host: HostRegistration, request: Record<string, unknown>, signal: AbortSignal, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS) =>
     sessionPool.call(host.hostId, host.target, options.probeSource, request, signal, spawnChild, { timeoutMs, platform });
 
   const parseServerWaitPayload = (data: Record<string, unknown>, armId: string, configHash: string): ServerWaitResult => {
@@ -1412,7 +1423,7 @@ export function createTransport(context: TransportHostContext, options: CreateTr
           includeSystemHealth: true,
           diskPaths: [...new Set(registry.tasks.filter((task) => task.hostId === host.hostId && task.enabled)
             .flatMap((task) => pathScopes(host, task).taskAllowedDirectories))],
-        }, signal);
+        }, signal, resolveHostProbeTimeoutMs(host));
         const data = payload && typeof payload === 'object' ? payload as Record<string, unknown> : {};
         return await projectHostData(host, data, signal);
       } catch (error) {
@@ -1458,11 +1469,13 @@ export function createTransport(context: TransportHostContext, options: CreateTr
           });
         }
         const useWindowsNvidia = host.target.kind === 'wsl' || (host.target.kind === 'local' && platform === 'win32');
+        const batchTimeoutMs = resolveBatchProbeTimeoutMs(host, eligibleTasks.length);
         const payload = await callProbeSession(host, {
           version: PROTOCOL_VERSION,
           requestId: randomUUID(),
           sourceId: null,
           op: 'probe_host_and_tasks',
+          timeoutBudgetMs: batchTimeoutMs,
           includeGpu: !useWindowsNvidia,
           includeGpuDetails: !useWindowsNvidia,
           includeProcessGpu: !useWindowsNvidia,
@@ -1470,7 +1483,7 @@ export function createTransport(context: TransportHostContext, options: CreateTr
           diskPaths: [...new Set(eligibleTasks.flatMap(({ task }) => pathScopes(host, task).taskAllowedDirectories))],
           proc: { root: '/proc' },
           tasks: eligibleTasks.map((item) => item.requestTask),
-        }, signal);
+        }, signal, batchTimeoutMs);
         const root = payload && typeof payload === 'object' ? payload as Record<string, unknown> : {};
         const hostData = root.host && typeof root.host === 'object' ? root.host as Record<string, unknown> : root;
         const hostObs = await projectHostData(host, hostData, signal);
@@ -1515,7 +1528,7 @@ export function createTransport(context: TransportHostContext, options: CreateTr
             checkpointDirectories: registered.checkpointDirectories,
             ...(registered.allowCrossUidScan ? { allowCrossUidScan: true } : {}),
           },
-        }, signal);
+        }, signal, host.probeTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
         const observation = projectTaskObservation(registered, payload, now());
         const data = payload && typeof payload === 'object' ? payload as Record<string, unknown> : {};
         return attachTaskProcessGpu(host, registered, observation, data);
@@ -1549,7 +1562,7 @@ export function createTransport(context: TransportHostContext, options: CreateTr
         sourceId: null,
         op: 'discover_processes',
         proc: { root: '/proc' },
-      }, signal, 10_000) as Record<string, unknown>;
+      }, signal, Math.max(10_000, host.probeTimeoutMs ?? 10_000)) as Record<string, unknown>;
       if (typeof payload?.errorCode === 'string' && payload.errorCode.length > 0) {
         throw coded(payload.errorCode, 'host', 'process_scan');
       }
@@ -1694,7 +1707,7 @@ export function createTransport(context: TransportHostContext, options: CreateTr
         anchors: request.anchors,
         expected: request.expected,
         kind: request.kind,
-      }, signal);
+      }, signal, host.probeTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
       const data = payload && typeof payload === 'object' ? payload as Record<string, unknown> : {};
       if (typeof data.errorCode === 'string') throw coded(data.errorCode, validErrorScope(data.errorScope) ?? 'source', validProbePhase(data.phase) ?? 'source_read', requestId, request.sourceId);
       if (data.ok !== true || data.expected === undefined || JSON.stringify(data.expected) !== JSON.stringify(request.expected)) throw coded(typeof data.errorCode === 'string' ? data.errorCode : 'PROTOCOL_CAS_MISMATCH');
@@ -1734,7 +1747,7 @@ export function createTransport(context: TransportHostContext, options: CreateTr
         candidates: resolved.map((item) => item.path),
         ...pathScopes(host, link.task),
         anchors,
-      }, signal);
+      }, signal, host.probeTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
       const data = payload && typeof payload === 'object' ? payload as Record<string, unknown> : {};
       if (typeof data.errorCode === 'string') return { status: 'inconclusive', candidates: [], errorCode: data.errorCode, errorScope: validErrorScope(data.errorScope) ?? 'source', phase: validProbePhase(data.phase) ?? 'archive_scan', requestId, sourceId, observedAt };
       const candidates = [];

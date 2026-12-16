@@ -71,6 +71,29 @@ function attachPersistentResponder(
 }
 
 describe('HostSessionPool reuse, auto-reconnect, stderr classification, and local target', () => {
+  it.each([8_000, 15_000, 23_456])('adds 6000 ms only on cold SSH requests with a %i ms timeout', async (timeoutMs) => {
+    const pool = new HostSessionPool();
+    const spawn = vi.fn(() => {
+      const child = new FakeChild();
+      attachPersistentResponder(child, () => ({}));
+      return child;
+    });
+    const signal = new AbortController().signal;
+    const timer = vi.spyOn(globalThis, 'setTimeout');
+    try {
+      const ssh = makeRegistry().hosts[0]!.target;
+      await pool.call('h1', ssh, 'pass', { requestId: 'cold' }, signal, spawn as never, { timeoutMs });
+      expect(timer).toHaveBeenLastCalledWith(expect.any(Function), timeoutMs + 6_000);
+      await pool.call('h1', ssh, 'pass', { requestId: 'warm' }, signal, spawn as never, { timeoutMs });
+      expect(timer).toHaveBeenLastCalledWith(expect.any(Function), timeoutMs);
+      await pool.call('h2', { kind: 'local' }, 'pass', { requestId: 'local' }, signal, spawn as never, { timeoutMs });
+      expect(timer).toHaveBeenLastCalledWith(expect.any(Function), timeoutMs);
+    } finally {
+      timer.mockRestore();
+      await pool.closeAll();
+    }
+  });
+
   it('reuses a single SSH process across 3 consecutive polling rounds and auto-reconnects after mid-session drop', async () => {
     const registry = makeRegistry();
     const pool = new HostSessionPool();

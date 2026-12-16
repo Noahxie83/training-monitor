@@ -15,6 +15,16 @@ const registry = {
 };
 
 describe('shared contracts', () => {
+  it('accepts only safe integer host probe timeouts from 5000 through 60000 ms', () => {
+    const withTimeout = (probeTimeoutMs: unknown) => ({ ...registry, hosts: [{ ...registry.hosts[0], probeTimeoutMs }] });
+    for (const ms of [5_000, 12_345, 60_000]) {
+      expect(validateRegistry(withTimeout(ms)).hosts[0]?.probeTimeoutMs).toBe(ms);
+    }
+    for (const invalid of [4_999, 60_001, 5_000.5, NaN, Infinity, '5000', null, false]) {
+      expect(() => validateRegistry(withTimeout(invalid))).toThrow('INVALID_REGISTRY');
+    }
+  });
+
   it('accepts arbitrary algorithm names and independent log formats while retaining legacy registrations', () => {
     const custom: any = structuredClone(registry);
     custom.tasks[0].algorithm = 'Transformer / 自定义算法';

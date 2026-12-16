@@ -86,6 +86,7 @@ export function migrateRegistry(raw: unknown): RegistryMigrationResult {
       };
       if (typeof host.stateDir === 'string') migratedHost.stateDir = host.stateDir;
       if (typeof host.pollIntervalMs === 'number') migratedHost.pollIntervalMs = host.pollIntervalMs;
+      if (typeof host.probeTimeoutMs === 'number') migratedHost.probeTimeoutMs = host.probeTimeoutMs;
       if (typeof host.allowJobControl === 'boolean') migratedHost.allowJobControl = host.allowJobControl;
       return migratedHost;
     });
