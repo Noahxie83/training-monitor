@@ -356,9 +356,18 @@ class WaiterResilienceTests(unittest.TestCase):
         self.assertEqual(reply["state"], "cancelled")
         spawn.assert_not_called()
 
-    def test_restores_a_cancelled_pending_wait_after_its_wrapper_exits(self):
+    def cancelled_pending_wait(self, *, delay_wrapper_exit=False):
         ensure = self.request(retryOnExit=False)
         bundle = self.worker_bundle()
+        exit_gate = self.root / "wrapper-may-exit"
+        if delay_wrapper_exit:
+            marker = b"        _release_file_lock(lifetime_fd)\n\n\ndef _storage_exhausted"
+            self.assertIn(marker, bundle)
+            pause = ("        _release_file_lock(lifetime_fd)\n"
+                     "        exit_deadline = time.monotonic() + 10\n"
+                     f"        while not os.path.exists({str(exit_gate)!r}) and time.monotonic() < exit_deadline:\n"
+                     "            time.sleep(0.02)\n\n\ndef _storage_exhausted")
+            bundle = bundle.replace(marker, pause.encode(), 1)
         manager = agent._lightweight_launcher()
         cancel = self.request("cancel_server_wait")
         workers = []
@@ -380,6 +389,8 @@ class WaiterResilienceTests(unittest.TestCase):
 
         self.addCleanup(reap_workers)
         self.addCleanup(agent.cancel_server_wait, cancel, manager)
+        if delay_wrapper_exit:
+            self.addCleanup(exit_gate.touch, exist_ok=True)
         tracker = mock.patch.object(agent.subprocess, "Popen", side_effect=track_worker)
         tracker.start()
         self.addCleanup(tracker.stop)
@@ -388,13 +399,48 @@ class WaiterResilienceTests(unittest.TestCase):
         first_owner = self.wait_for(lambda: self.record().get("watcherOwner"))
         cancelled = agent.cancel_server_wait(cancel, manager)
         self.assertTrue(cancelled["cancelledWait"])
-        self.wait_for(lambda: agent._probe_lifetime_lock(str(self.state), self.job_key, launcher) == "missing")
+        return ensure, bundle, manager, workers, first_owner, cancelled
 
+    def test_restores_a_cancelled_pending_wait_after_its_wrapper_exits(self):
+        ensure, bundle, manager, workers, first_owner, cancelled = self.cancelled_pending_wait()
+        workers[0].wait(timeout=4)
+        self.assertEqual(agent._probe_lifetime_lock(str(self.state), self.job_key, launcher), "missing")
         restored = agent.restore_server_wait(self.request("restore_server_wait", cancelToken=cancelled["cancelToken"]), manager)
+        self.assertTrue(restored["restoreAcknowledged"])
         self.assertTrue(restored["restorePending"])
-        agent.ensure_server_wait(ensure, launcher, worker_source=bundle)
+        ensured = agent.ensure_server_wait(ensure, launcher, worker_source=bundle)
+        self.assertEqual(ensured["state"], "waiting")
+        self.assertIn(ensured["errorCode"], (None, "SERVER_WAIT_UNCONFIRMED"))
+        self.assertEqual(len(workers), 2)
+        # A freshly spawned wrapper can acknowledge after the manager's short polling budget.
         self.wait_for(lambda: self.record().get("watcherOwner") not in (None, first_owner))
-        self.assertEqual(agent.get_server_wait(self.request("get_server_wait"), manager)["state"], "waiting")
+        confirmed = agent.get_server_wait(self.request("get_server_wait"), manager)
+        self.assertEqual(confirmed["state"], "waiting")
+        self.assertNotIn("unconfirmed", confirmed)
+        self.assertIsNone(self.record().get("pid"))
+
+    def test_restoring_while_old_wrapper_is_exiting_recovers_on_get_and_second_ensure(self):
+        ensure, bundle, manager, workers, first_owner, cancelled = self.cancelled_pending_wait(delay_wrapper_exit=True)
+        self.wait_for(lambda: agent._probe_lifetime_lock(str(self.state), self.job_key, launcher) == "missing")
+        self.assertIsNone(workers[0].poll())
+        restored = agent.restore_server_wait(self.request("restore_server_wait", cancelToken=cancelled["cancelToken"]), manager)
+        self.assertTrue(restored["restoreAcknowledged"])
+        self.assertTrue(restored["restorePending"])
+        overlapping = agent.ensure_server_wait(ensure, launcher, worker_source=bundle)
+        self.assertEqual((overlapping["state"], overlapping["errorCode"]), ("waiting", "SERVER_WAIT_UNCONFIRMED"))
+        self.assertTrue(overlapping["unconfirmed"])
+        self.assertEqual(len(workers), 1)
+        (self.root / "wrapper-may-exit").touch()
+        workers[0].wait(timeout=4)
+        lost = agent.get_server_wait(self.request("get_server_wait"), manager)
+        self.assertEqual(lost["errorCode"], "SERVER_WAITER_LOST")
+        self.assertTrue(lost["restorePending"])
+        second = agent.ensure_server_wait(ensure, launcher, worker_source=bundle)
+        self.assertEqual(second["state"], "waiting")
+        self.assertIn(second["errorCode"], (None, "SERVER_WAIT_UNCONFIRMED"))
+        self.wait_for(lambda: self.record().get("watcherOwner") not in (None, first_owner))
+        self.assertEqual(len(workers), 2)
+        self.assertNotIn("unconfirmed", agent.get_server_wait(self.request("get_server_wait"), manager))
         self.assertIsNone(self.record().get("pid"))
 
     def test_lifetime_probe_does_not_create_or_treat_io_failure_as_absence(self):

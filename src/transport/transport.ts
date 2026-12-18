@@ -15,6 +15,8 @@ import type {
   Registry,
   TaskRegistration,
 } from '../shared/contracts';
+import { launchConfigHash } from '../launch/controller';
+import { validateAutoStartConfig } from '../shared/auto-start';
 import type { ReadReply, SourceObservation } from '../logs/types';
 import type { RotationCatalogLoad } from '../registry/rotation-catalog';
 import { commandSpecFor, stoppedWslListArgs } from './commands';
@@ -516,7 +518,7 @@ function encodeOneShotScript(source: string, request: Record<string, unknown>): 
   if (!source.includes('__MONITOR_REQUEST_B64__')) throw coded('PROBE_TEMPLATE_INVALID');
   const encoded = Buffer.from(JSON.stringify(request), 'utf8').toString('base64');
   if (typeof request.op === 'string' && ['get_server_wait', 'ensure_server_wait', 'cancel_server_wait',
-    'cancel_server_waits', 'restore_server_wait', 'refresh_server_wait_guard'].includes(request.op)) {
+    'cancel_server_waits', 'restore_server_wait', 'refresh_server_wait_guard', 'resolve_server_wait_guard'].includes(request.op)) {
     const packed = deflateSync(source).toString('base64');
     return Buffer.from(`import base64, zlib\nREQUEST_B64 = "${encoded}"\n` +
       `AGENT_ZLIB_B64 = "${packed}"\n` +
@@ -918,6 +920,7 @@ async function invokeOneShotScript(
   spawnChild: SpawnLike,
   limits: ChildLimits = {},
   platform = process.platform,
+  requireZeroExit = false,
 ): Promise<unknown> {
   const target = context.host.target;
   if (target.kind === 'wsl') {
@@ -950,6 +953,7 @@ async function invokeOneShotScript(
   try { parsed = JSON.parse(frames[0]!.toString('utf8')); } catch { throw coded('PROTOCOL_JSON_INVALID'); }
   const expected = { requestId: String(request.requestId), sourceId: (request.sourceId as string | null) ?? null };
   const envelope = validateProbeEnvelope(parsed, expected);
+  if (requireZeroExit && child.exitCode !== 0) throw coded('SERVER_WAIT_MUTATION_UNCONFIRMED');
   return envelope.payload;
 }
 
@@ -1137,7 +1141,7 @@ export function createTransport(context: TransportHostContext, options: CreateTr
   const parseServerWaitPayload = (data: Record<string, unknown>, armId: string, configHash: string): ServerWaitResult => {
     const requiredKeys = ['state', 'armId', 'configHash', 'idleElapsedSeconds', 'requiredIdleSeconds', 'lastCheckedAt', 'startedAt', 'pid', 'errorCode', 'message', 'sessionName', 'selectedDeviceId'];
     const optionalKeys = ['errorParams', 'selectedDeviceIds', 'retryCount', 'maxRetries', 'exitCode', 'backend', 'unconfirmed',
-      'processKey', 'previousExit', 'cancelledWait', 'cancelToken', 'restorePending', 'guardAdopted'];
+      'processKey', 'previousExit', 'cancelledWait', 'cancelToken', 'restorePending', 'guardAdopted', 'guardReplaced', 'guardResolved', 'restoreAcknowledged'];
     const allowedKeys = new Set([...requiredKeys, ...optionalKeys]);
     if (
       !data || typeof data !== 'object' || Array.isArray(data) ||
@@ -1161,7 +1165,7 @@ export function createTransport(context: TransportHostContext, options: CreateTr
       (data.processKey !== undefined && (!isStrongProcessKey(data.processKey as ProcessKey) || (data.processKey as ProcessKey).pid !== data.pid)) ||
       (data.previousExit !== undefined && !validPreviousExit(data.previousExit)) ||
       (data.cancelToken !== undefined && (typeof data.cancelToken !== 'string' || !/^[0-9a-f-]{36}$/.test(data.cancelToken))) ||
-      ['cancelledWait', 'restorePending', 'guardAdopted'].some(key => key in data && data[key] !== true) ||
+      ['cancelledWait', 'restorePending', 'guardAdopted', 'guardReplaced', 'guardResolved', 'restoreAcknowledged'].some(key => key in data && data[key] !== true) ||
       ('unconfirmed' in data && data.unconfirmed !== true) ||
       (data.state === 'started' && (data.pid === null || data.startedAt === null))
     ) {
@@ -1177,7 +1181,7 @@ export function createTransport(context: TransportHostContext, options: CreateTr
       Number.isSafeInteger(exit.exitCode);
   }
 
-  type WaitOperation = 'ensure_server_wait' | 'get_server_wait' | 'cancel_server_wait' | 'restore_server_wait' | 'refresh_server_wait_guard';
+  type WaitOperation = 'ensure_server_wait' | 'get_server_wait' | 'cancel_server_wait' | 'restore_server_wait' | 'refresh_server_wait_guard' | 'resolve_server_wait_guard';
   function serverWaitTarget(
     op: WaitOperation,
     host: HostRegistration,
@@ -1186,7 +1190,7 @@ export function createTransport(context: TransportHostContext, options: CreateTr
     configHash: string,
     originalScope?: ServerWaitCancelScope,
   ) {
-    const originalCancel = op === 'cancel_server_wait' && originalScope !== undefined;
+    const originalCancel = (op === 'cancel_server_wait' || op === 'resolve_server_wait_guard') && originalScope !== undefined;
     const registered = originalCancel ? task : liveRegistration;
     if (!registered?.autoStart || registered.hostId !== host.hostId ||
         (!originalCancel && fingerprint(task, host) !== fingerprint(registered, host)) || !/^[a-f0-9]{64}$/.test(configHash)) {
@@ -1207,7 +1211,12 @@ export function createTransport(context: TransportHostContext, options: CreateTr
     configHash: string,
     signal: AbortSignal,
     originalScope?: ServerWaitCancelScope,
-    mutation?: { cancelToken: string } | { next: ServerWaitCancelItem },
+    mutation?: { cancelToken: string } | {
+      next: ServerWaitCancelItem;
+      allowIdleReplacement?: boolean;
+      rearmFinished?: boolean;
+      commit?: boolean;
+    },
   ): Promise<ServerWaitResult> => {
     if (context.host.target.kind !== 'ssh') throw coded('SERVER_WAIT_SSH_ONLY');
     const { registry, host } = await currentContext();
@@ -1228,47 +1237,54 @@ export function createTransport(context: TransportHostContext, options: CreateTr
         ...(stateDir ? { stateDir } : {}),
       };
       if (mutation && 'cancelToken' in mutation) req.cancelToken = mutation.cancelToken;
-      if (mutation && 'next' in mutation) {
-        const nextConfig = mutation.next.task.autoStart;
-        if (!nextConfig?.enabled || nextConfig.execution !== 'server_tmux' || mutation.next.task.taskId !== task.taskId ||
-            mutation.next.task.hostId !== task.hostId) throw coded('REGISTRY_CHANGED');
+      const transfer = mutation && 'next' in mutation ? mutation : undefined;
+      const launchTask = transfer?.next.task ?? registered;
+      const launchConfig = launchTask.autoStart!;
+      if (transfer) {
+        if (!launchConfig.enabled || launchConfig.execution !== 'server_tmux' || launchTask.taskId !== task.taskId ||
+            launchTask.hostId !== task.hostId) throw coded('REGISTRY_CHANGED');
         Object.assign(req, {
           previousArmId: config.armId, previousConfigHash: configHash,
-          armId: nextConfig.armId, configHash: mutation.next.configHash, requiredIdleSeconds: nextConfig.idleSeconds,
+          armId: launchConfig.armId, configHash: transfer.next.configHash,
+          ...(op === 'resolve_server_wait_guard' ? { commit: transfer.commit } : {
+            allowIdleReplacement: transfer.allowIdleReplacement ?? false,
+            rearmFinished: transfer.rearmFinished ?? false,
+          }),
         });
       }
-      if (op === 'ensure_server_wait') {
+      if (op === 'ensure_server_wait' || op === 'refresh_server_wait_guard') {
+        validateAutoStartConfig(launchConfig, launchTask);
         Object.assign(req, {
-          idleSeconds: config.idleSeconds,
-          retryOnExit: config.retryOnExit ?? false,
-          ...(typeof config.maxRetries === 'number' ? { maxRetries: config.maxRetries } : {}),
-          ...(typeof config.retryBackoffSeconds === 'number' ? { retryBackoffSeconds: config.retryBackoffSeconds } : {}),
-          ...(typeof config.requiredGpuCount === 'number' ? { requiredGpuCount: config.requiredGpuCount } : {}),
+          idleSeconds: launchConfig.idleSeconds,
+          retryOnExit: launchConfig.retryOnExit ?? false,
+          ...(typeof launchConfig.maxRetries === 'number' ? { maxRetries: launchConfig.maxRetries } : {}),
+          ...(typeof launchConfig.retryBackoffSeconds === 'number' ? { retryBackoffSeconds: launchConfig.retryBackoffSeconds } : {}),
+          ...(typeof launchConfig.requiredGpuCount === 'number' ? { requiredGpuCount: launchConfig.requiredGpuCount } : {}),
           launchRequest: {
             version: PROTOCOL_VERSION,
             requestId,
             sourceId: null,
             op: 'launch_task',
             taskId: task.taskId,
-            armId: config.armId,
-            configHash,
+            armId: req.armId,
+            configHash: req.configHash,
             ...scopes,
-            ...(host.stateDir ? { stateDir: host.stateDir } : {}),
-            entryPaths: registered.entryPaths,
-            sources: registered.sources,
-            launch: config.launch,
+            ...(stateDir ? { stateDir } : {}),
+            entryPaths: launchTask.entryPaths,
+            sources: launchTask.sources,
+            launch: launchConfig.launch,
             gpuDevices: [],
-            ...(config.gpuDeviceIds?.length ? { gpuDeviceIds: config.gpuDeviceIds } : {}),
-            ...(config.gpuExcludeIds?.length ? { gpuExcludeIds: config.gpuExcludeIds } : {}),
-            ...(typeof config.requiredGpuCount === 'number' ? { requiredGpuCount: config.requiredGpuCount } : {}),
-            cudaVisibleDevicesMode: config.cudaVisibleDevicesMode ?? 'index',
+            ...(launchConfig.gpuDeviceIds?.length ? { gpuDeviceIds: launchConfig.gpuDeviceIds } : {}),
+            ...(launchConfig.gpuExcludeIds?.length ? { gpuExcludeIds: launchConfig.gpuExcludeIds } : {}),
+            ...(typeof launchConfig.requiredGpuCount === 'number' ? { requiredGpuCount: launchConfig.requiredGpuCount } : {}),
+            cudaVisibleDevicesMode: launchConfig.cudaVisibleDevicesMode ?? 'index',
             useSupervisor: true,
             useLocalLocks: true,
-            maxUtilizationPercent: config.maxUtilizationPercent,
-            maxMemoryMiB: config.maxMemoryMiB,
-            ...(config.minFreeMemoryMiB ? { minFreeMemoryMiB: config.minFreeMemoryMiB } : {}),
-            ...(config.minFreeDiskMiB ? { minFreeDiskMiB: config.minFreeDiskMiB } : {}),
-            ...(config.gpuSharing ? { gpuSharing: config.gpuSharing } : {}),
+            maxUtilizationPercent: launchConfig.maxUtilizationPercent,
+            maxMemoryMiB: launchConfig.maxMemoryMiB,
+            ...(launchConfig.minFreeMemoryMiB ? { minFreeMemoryMiB: launchConfig.minFreeMemoryMiB } : {}),
+            ...(launchConfig.minFreeDiskMiB ? { minFreeDiskMiB: launchConfig.minFreeDiskMiB } : {}),
+            ...(launchConfig.gpuSharing ? { gpuSharing: launchConfig.gpuSharing } : {}),
           },
         });
       }
@@ -1277,7 +1293,12 @@ export function createTransport(context: TransportHostContext, options: CreateTr
 
     if (op !== 'ensure_server_wait') {
       const request = baseRequest(randomUUID());
-      const data = await invokeOneShotScript({ ...context, host, registry }, agent, request, signal, spawnChild, { timeoutMs: 20_000 }) as Record<string, unknown>;
+      // Transferring a policy needs the full launcher for validation and a process scan under the remote task lock.
+      const script = op === 'refresh_server_wait_guard' ? getWorkerBundle()?.template : agent;
+      if (!script) throw coded('SERVER_WAIT_UNAVAILABLE');
+      const strictExit = op !== 'get_server_wait' && op !== 'cancel_server_wait';
+      const data = await invokeOneShotScript({ ...context, host, registry }, script, request, signal, spawnChild,
+        { timeoutMs: 20_000 }, platform, strictExit) as Record<string, unknown>;
       return parseServerWaitPayload(data, request.armId as string, request.configHash as string);
     }
 
@@ -1490,19 +1511,38 @@ export function createTransport(context: TransportHostContext, options: CreateTr
     cancelServerWaits,
     restoreServerWait: async (task, hash, cancelToken, signal) => {
       const result = await serverWait('restore_server_wait', task, hash, signal, undefined, { cancelToken });
-      if (!result.unconfirmed && (result.state === 'missing' || result.restorePending) &&
-          context.host.enabled && task.enabled && task.autoStart?.enabled) {
-        return serverWait('ensure_server_wait', task, hash, signal);
+      if (result.restoreAcknowledged && !result.unconfirmed && result.state !== 'failed' && !result.errorCode &&
+          (result.state === 'missing' || result.restorePending) && context.host.enabled && task.enabled && task.autoStart?.enabled) {
+        // The token has been restored durably. If wrapper repair is interrupted, GET/ENSURE can resume it.
+        await serverWait('ensure_server_wait', task, hash, signal).catch(() => undefined);
       }
       return result;
     },
-    refreshServerWaitGuard: async (previous, next, signal) => {
-      const transfer = () => serverWait('refresh_server_wait_guard', previous.task, previous.configHash, signal, undefined, { next });
+    refreshServerWaitGuard: async (previous, next, signal, options) => {
+      const transfer = () => serverWait('refresh_server_wait_guard', previous.task, previous.configHash, signal, undefined, { next, ...options });
       try { return await transfer(); } catch (error) {
         if (signal.aborted) throw error;
-        // The same old/new arm pair can recover a lost acknowledgment without creating a waiter.
+        // A repeated request addresses the same inert reservation and original guard.
         return transfer();
       }
+    },
+    resolveServerWaitGuard: async (previous, next, commit, signal, scope) => {
+      const resolve = () => serverWait('resolve_server_wait_guard', previous.task, previous.configHash, signal, scope ?? {}, { next, commit });
+      let result: ServerWaitResult;
+      try { result = await resolve(); } catch (error) {
+        if (signal.aborted) throw error;
+        result = await resolve();
+      }
+      if (result.guardResolved && !result.unconfirmed && result.restorePending) {
+        const item = commit ? next : previous;
+        // This is an existing, identity-bound arm. The agent repairs its watcher instead of creating a fresh wait.
+        const { registry, host } = await currentContext();
+        const registered = registry.tasks.find(task => task.taskId === item.task.taskId && task.hostId === host.hostId);
+        if (registered && launchConfigHash(host, registered) === item.configHash) {
+          await serverWait('ensure_server_wait', registered, item.configHash, signal);
+        }
+      }
+      return result;
     },
     async close() {
       if (ownsPool) await sessionPool.closeAll();

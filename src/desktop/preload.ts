@@ -19,6 +19,7 @@ import {
   validateMonitorSnapshot,
   validateMonitorUpdate,
   validatePreferences,
+  validatePreferencesPatch,
   validateRecentAlerts,
   validateRefreshScope,
   validateRegistry,
@@ -71,11 +72,11 @@ const api: MonitorApi = {
   async getLogs(query) { return validateLogPage(await ipcRenderer.invoke(c.logs, validateLogQuery(query))); },
   async searchLogs(query) { return validateLogSearchPage(await ipcRenderer.invoke(c.search, validateLogSearchRequest(query))); },
   async cancelRequest(requestId) { if (typeof requestId !== 'string' || !requestId) throw new TypeError('INVALID_REQUEST_ID'); await ipcRenderer.invoke(c.cancel, requestId); },
-  async getRegistry() { return validateRegistry(await ipcRenderer.invoke(c.getRegistry)); },
+  async getRegistry() { return validateRegistry(await ipcRenderer.invoke(c.getRegistry), true); },
   async saveRegistry(registry, options) {
-    const validated = validateRegistry(registry);
-    const payload = options === undefined ? validated : { registry: validated, options: validateSaveRegistryOptions(options) };
-    return validateRegistry(await ipcRenderer.invoke(c.saveRegistry, payload));
+    const validated = validateRegistry(registry, true);
+    const payload = options === undefined ? validated : { registry: validated, options: validateSaveRegistryOptions(options, true) };
+    return validateRegistry(await ipcRenderer.invoke(c.saveRegistry, payload), true);
   },
   async getPreferences() { return validatePreferences(await ipcRenderer.invoke(c.getPrefs)); },
   async savePreferences(value) { return validatePreferences(await ipcRenderer.invoke(c.savePrefs, validatePreferences(value))); },
@@ -154,7 +155,7 @@ const desktop: DesktopApi = {
     await ipcRenderer.invoke(c.openGpu, hostId);
   },
   async openGroupWindow(groupId) { await ipcRenderer.invoke(c.openGroup, validateGroupId(groupId)); },
-  async focusTaskInMain(taskId) { await ipcRenderer.invoke(c.focusTaskInMain, validateTaskId(taskId)); },
+  async focusTaskInMain(taskId) { await ipcRenderer.invoke(c.focusTaskInMain, validateTaskId(taskId, 'INVALID_TASK_ID', true)); },
   onGroupSelected: listenForGroup(c.groupSelected, value => value),
   onFocusGroup: listenForGroup(c.focusGroup, value => {
     if (value && typeof value === 'object' && Object.keys(value).length === 1 && Object.hasOwn(value, 'groupId')) {
@@ -169,6 +170,9 @@ const desktop: DesktopApi = {
     const handler = (_event: Electron.IpcRendererEvent, value: unknown) => listener(validateRecentAlerts(value));
     ipcRenderer.on(c.alertsChanged, handler);
     return () => { ipcRenderer.removeListener(c.alertsChanged, handler); };
+  },
+  async patchPreferences(patch) {
+    return validatePreferences(await ipcRenderer.invoke(c.patchPreferences, validatePreferencesPatch(patch)));
   },
   async setActiveTask(taskId) { await ipcRenderer.invoke(c.activeTask, taskId); },
   async copyDiagnosticText(text) { await ipcRenderer.invoke(c.copyDiagnostic, text); },
@@ -191,7 +195,7 @@ const desktop: DesktopApi = {
     return () => { ipcRenderer.removeListener(c.preferencesChanged, handler); };
   },
   onRegistryChanged(listener) {
-    const handler = (_event: Electron.IpcRendererEvent, value: Registry) => listener(validateRegistry(value));
+    const handler = (_event: Electron.IpcRendererEvent, value: Registry) => listener(validateRegistry(value, true));
     ipcRenderer.on(c.registryChanged, handler);
     return () => { ipcRenderer.removeListener(c.registryChanged, handler); };
   },

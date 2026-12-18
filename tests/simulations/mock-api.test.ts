@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createMockApi } from '../../src/mocks/api';
+import { createMockApi, createMockDesktopApi } from '../../src/mocks/api';
 import { validateLogEvent, validateLogPage, validateLogSearchPage, validateMonitorUpdate } from '../../src/shared/validate';
 
 describe('mock monitor API', () => {
@@ -7,7 +7,21 @@ describe('mock monitor API', () => {
     const api = createMockApi({ demo: true });
     expect((await api.getSnapshot()).demo).toBe(true);
     expect(await api.getPreferences()).toEqual({ theme: 'system' });
-    expect(await api.savePreferences({ theme: 'dark' })).toEqual({ theme: 'dark' });
+    expect(await api.savePreferences({ theme: 'dark' })).toEqual({ theme: 'dark', revision: 1 });
+  });
+
+  it('patches preferences through the mock desktop bridge and broadcasts the saved revision', async () => {
+    const monitor = createMockApi();
+    const desktop = createMockDesktopApi(monitor);
+    const received: unknown[] = [];
+    const unsubscribe = desktop.onPreferencesChanged(prefs => received.push(prefs));
+    await desktop.patchPreferences!({ theme: 'dark', groupProgressModesPatch: { Campaign: 'sum', Other: 'max' } });
+    const result = await desktop.patchPreferences!({ sidebarViewMode: 'group', groupProgressModesPatch: { Campaign: null } });
+    expect(result).toEqual({ theme: 'dark', revision: 2, sidebarViewMode: 'group', groupProgressModes: { Other: 'max' } });
+    expect(await monitor.getPreferences()).toEqual(result);
+    expect(received).toHaveLength(2);
+    expect(received[1]).toEqual(result);
+    unsubscribe();
   });
 
   it('uses revision compare-and-swap for registry saves', async () => {

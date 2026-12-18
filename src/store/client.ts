@@ -1,4 +1,4 @@
-import type { PendingRemoteCancel } from '../launch/reconcile';
+import type { PendingRemoteCancel, WaitReconcileIntent } from '../launch/reconcile';
 import { Worker } from 'node:worker_threads';
 import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
@@ -123,6 +123,12 @@ class StoreClientImpl implements InternalClient {
   enqueueRemoteCancel(item: PendingRemoteCancel): Promise<void> { return this.call({ method: 'enqueueRemoteCancel', args: [item] }); }
   getPendingRemoteCancels(hostId: string): Promise<PendingRemoteCancel[]> { return this.call({ method: 'getPendingRemoteCancels', args: [hostId] }); }
   deleteRemoteCancel(item: PendingRemoteCancel): Promise<void> { return this.call({ method: 'deleteRemoteCancel', args: [item] }); }
+  saveWaitIntents(intents: WaitReconcileIntent[]): Promise<void> { return this.call({ method: 'saveWaitIntents', args: [intents] }); }
+  getWaitIntents(hostId?: string): Promise<WaitReconcileIntent[]> { return this.call({ method: 'getWaitIntents', args: [hostId] }); }
+  deleteWaitIntent(intent: WaitReconcileIntent): Promise<void> { return this.call({ method: 'deleteWaitIntent', args: [intent] }); }
+  promoteStagedCancel(intent: Extract<WaitReconcileIntent, { kind: 'staged-cancel' }>): Promise<void> {
+    return this.call({ method: 'promoteStagedCancel', args: [intent] });
+  }
   getCursor(sourceId: string): Promise<CursorState | null> { return this.call({ method: 'getCursor', args: [sourceId] }); }
   registerSource(sourceId: string, observation: SourceObservation, taskId: string): Promise<CursorState> { return this.call({ method: 'registerSource', args: [sourceId, observation, taskId] }); }
   saveObservation(observation: PersistedObservation): Promise<void> { return this.call({ method: 'saveObservation', args: [observation] }); }
@@ -232,6 +238,12 @@ class RestartableStoreClient implements InternalClient {
   enqueueRemoteCancel(item: PendingRemoteCancel): Promise<void> { return this.runWithRestart((c) => c.enqueueRemoteCancel(item)); }
   getPendingRemoteCancels(hostId: string): Promise<PendingRemoteCancel[]> { return this.runWithRestart((c) => c.getPendingRemoteCancels(hostId)); }
   deleteRemoteCancel(item: PendingRemoteCancel): Promise<void> { return this.runWithRestart((c) => c.deleteRemoteCancel(item)); }
+  saveWaitIntents(intents: WaitReconcileIntent[]): Promise<void> { return this.runWithRestart(c => c.saveWaitIntents(intents)); }
+  getWaitIntents(hostId?: string): Promise<WaitReconcileIntent[]> { return this.runWithRestart(c => c.getWaitIntents(hostId)); }
+  deleteWaitIntent(intent: WaitReconcileIntent): Promise<void> { return this.runWithRestart(c => c.deleteWaitIntent(intent)); }
+  promoteStagedCancel(intent: Extract<WaitReconcileIntent, { kind: 'staged-cancel' }>): Promise<void> {
+    return this.runWithRestart(c => c.promoteStagedCancel(intent));
+  }
   getCursor(sourceId: string): Promise<CursorState | null> { return this.runWithRestart((c) => c.getCursor(sourceId)); }
   registerSource(sourceId: string, observation: SourceObservation, taskId: string): Promise<CursorState> { return this.runWithRestart((c) => c.registerSource(sourceId, observation, taskId)); }
   saveObservation(observation: PersistedObservation): Promise<void> { return this.runWithRestart((c) => c.saveObservation(observation)); }

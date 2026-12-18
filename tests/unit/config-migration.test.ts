@@ -5,7 +5,9 @@ import path from 'node:path';
 import { createRegistryStore, migrateRegistry } from '../../src/registry/config';
 import { createPreferencesStore, migratePreferences } from '../../src/registry/preferences';
 import { createDefaultRegistry } from '../../src/registry/presets';
-import type { ConfigRecoveryNotice } from '../../src/shared/contracts';
+import type { ConfigRecoveryNotice, Registry } from '../../src/shared/contracts';
+import { validateRegistry, validateTaskId } from '../../src/shared/validate';
+import { liveRegistry } from '../simulations/live-monitor-fixture';
 
 const dirs: string[] = [];
 afterEach(async () => {
@@ -31,9 +33,39 @@ describe('v1 -> v2 registry migration and config recovery', () => {
     await store.saveWindowBounds('gpu', gpu);
     await store.saveWindowBounds('group', group);
     expect(await createPreferencesStore(dir).load()).toEqual({
-      theme: 'system', sidebarViewMode: 'group', groupProgressModes: { 'Campaign 1': 'max' },
+      theme: 'system', revision: 1, sidebarViewMode: 'group', groupProgressModes: { 'Campaign 1': 'max' },
       windowBounds: { group, gpu }, alerts: { groupCompletedNotification: false },
     });
+  });
+
+  it('rejects new unsupported opaque task IDs while preserving manageable legacy registrations on disk', async () => {
+    const ids = JSON.parse(await readFile('tests/fixtures/wait-task-ids.json', 'utf8')) as {
+      canonical: string[]; legacy: string[]; invalid: string[]; lengthCases: { unit: string; count: number; valid: boolean }[];
+    };
+    const valid = [...ids.canonical, ...ids.lengthCases.filter(entry => entry.valid).map(entry => entry.unit.repeat(entry.count))];
+    const invalid = [...ids.invalid, ...ids.lengthCases.filter(entry => !entry.valid).map(entry => entry.unit.repeat(entry.count))];
+    const dir = await makeTempDir('monitor-opaque-ids-');
+    const initial = liveRegistry();
+    const baseline = initial.tasks[0]!;
+    const tasks = (ids: string[]) => ids.map((taskId, index) => ({ ...baseline, taskId,
+      sources: [{ ...baseline.sources[0]!, sourceId: `log-${index}` }],
+    }));
+    const legacy: Registry = { ...initial, tasks: tasks(ids.legacy) };
+    await writeFile(path.join(dir, 'registry.json'), JSON.stringify(legacy));
+    const store = createRegistryStore(dir);
+    const loaded = await store.loadRegistry();
+    expect(loaded.tasks.map(task => task.taskId)).toEqual(ids.legacy);
+    for (const taskId of valid) {
+      expect(validateTaskId(taskId)).toBe(taskId);
+      expect(validateRegistry({ ...initial, tasks: tasks([taskId]) }).tasks[0]?.taskId).toBe(taskId);
+    }
+    for (const taskId of [...ids.legacy, ...invalid]) {
+      expect(() => validateTaskId(taskId)).toThrow('INVALID_TASK_ID');
+      expect(() => validateRegistry({ ...initial, tasks: tasks([taskId]) })).toThrow('INVALID_REGISTRY');
+    }
+    await expect(store.saveRegistry({ ...loaded, tasks: tasks([ids.legacy[0]!, 'new/./unsupported']) })).rejects.toThrow('REGISTRY_INVALID');
+    const saved = await store.saveRegistry({ ...loaded, tasks: tasks([ids.legacy[0]!, ...valid]) });
+    expect(saved.tasks.map(task => task.taskId)).toEqual([ids.legacy[0], ...valid]);
   });
 
   it('creates an empty neutral v2 default registry with no personal presets', async () => {
@@ -219,7 +251,7 @@ describe('v1 -> v2 registry migration and config recovery', () => {
       store.save({ theme: 'light', minimizeToTrayOnClose: false, launchAtLogin: true }),
     ]);
     expect(await store.load()).toEqual({
-      theme: 'light',
+      theme: 'light', revision: 1,
       minimizeToTrayOnClose: false,
       launchAtLogin: true,
       windowBounds: { main, gpu },

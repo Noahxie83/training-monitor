@@ -1,3 +1,5 @@
+import base64
+import errno
 import json
 import os
 from pathlib import Path
@@ -25,7 +27,7 @@ class ServerAgentBatchCancelTests(unittest.TestCase):
         return {
             "op": "cancel_server_wait",
             "version": 1,
-            "requestId": task_id,
+            "requestId": "cancel-item",
             "sourceId": None,
             "taskId": task_id,
             "armId": str(uuid.uuid4()),
@@ -82,14 +84,44 @@ class ServerAgentBatchCancelTests(unittest.TestCase):
         duplicate = self.dispatch([pending])["results"][0]
         self.assertNotIn("cancelToken", duplicate)
         restore = {**pending, "op": "restore_server_wait", "cancelToken": str(uuid.uuid4())}
-        self.assertEqual(agent._dispatch(restore, self.launcher)["state"], "cancelled")
+        self.assertNotIn("restoreAcknowledged", agent._dispatch(restore, self.launcher))
         restore["cancelToken"] = cancelled["cancelToken"]
-        self.assertEqual(agent._dispatch(restore, self.launcher)["state"], "countdown")
+        self.assertTrue(agent._dispatch(restore, self.launcher)["restoreAcknowledged"])
         self.assertEqual(json.loads(path.read_text())["state"], "countdown")
         with mock.patch.object(agent, "_observe_waiter", return_value=("alive", None, None)):
             self.assertEqual(agent._dispatch({**pending, "op": "get_server_wait"}, self.launcher)["state"], "countdown")
-        self.assertEqual(agent._dispatch({**missing, "op": "restore_server_wait", "cancelToken": fence["cancelToken"]},
-                                         self.launcher)["state"], "missing")
+        restored = agent._dispatch({**missing, "op": "restore_server_wait", "cancelToken": fence["cancelToken"]}, self.launcher)
+        self.assertEqual(restored["state"], "missing")
+        self.assertTrue(restored["restoreAcknowledged"])
+
+    def test_restore_write_enospc_returns_exit_two_without_acknowledgment(self):
+        item = self.item("pending")
+        path = self.seed(item, "waiting")
+        cancel = self.dispatch([item])["results"][0]
+        restore = {**item, "op": "restore_server_wait", "cancelToken": cancel["cancelToken"]}
+        encoded = base64.b64encode(json.dumps(restore).encode()).decode("ascii")
+        with mock.patch.object(agent, "REQUEST_B64", encoded), \
+             mock.patch.object(agent, "_write_json", side_effect=OSError(errno.ENOSPC, "no space")):
+            code, frame = agent._manager_main()
+        self.assertEqual(code, 2)
+        payload = frame["payload"]
+        self.assertEqual((payload["armId"], payload["configHash"]), (item["armId"], item["configHash"]))
+        self.assertEqual((payload["state"], payload["errorCode"]), ("failed", "STATE_DISK_SPACE_LOW"))
+        self.assertNotIn("restoreAcknowledged", payload)
+        self.assertEqual(json.loads(path.read_text())["state"], "cancelled")
+        self.assertTrue(agent._dispatch(restore, self.launcher)["restoreAcknowledged"])
+        self.assertEqual(json.loads(path.read_text())["state"], "waiting")
+
+    def test_explicitly_acknowledges_restore_of_an_already_failed_record(self):
+        item = self.item("previously-failed")
+        path = self.seed(item, "failed")
+        cancel = self.dispatch([item])["results"][0]
+        restore = {**item, "op": "restore_server_wait", "cancelToken": cancel["cancelToken"]}
+        result = agent._dispatch(restore, self.launcher)
+        self.assertEqual(result["state"], "blocked")
+        self.assertTrue(result["restoreAcknowledged"])
+        self.assertIsNone(result["errorCode"])
+        self.assertEqual(json.loads(path.read_text())["state"], "failed")
 
     def test_batch_rejects_invalid_identity_and_out_of_scope_paths_without_mutating_waits(self):
         item = self.item("pending")
@@ -97,7 +129,7 @@ class ServerAgentBatchCancelTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as outside:
             link = self.root / "outside"
             link.symlink_to(outside, target_is_directory=True)
-            for change, code in (({"taskId": "../invalid"}, "INVALID_REQUEST"),
+            for change, code in (({"taskId": "\0invalid"}, "INVALID_REQUEST"),
                                  ({"taskAllowedDirectories": [str(link)]}, "PATH_OUTSIDE_ALLOWED_ROOT"),
                                  ({"stateDir": str(link / "state")}, "STATE_DIRECTORY_INVALID")):
                 with self.subTest(change=change):
@@ -105,3 +137,40 @@ class ServerAgentBatchCancelTests(unittest.TestCase):
                     self.assertEqual(reply["errorCode"], code)
                     self.assertTrue(reply["unconfirmed"])
                     self.assertEqual(json.loads(path.read_text())["state"], "waiting")
+
+    def test_opaque_task_ids_match_the_shared_contract_and_legacy_lookup_requires_identity(self):
+        fixture = json.loads((test_server_agent.ROOT / "tests" / "fixtures" / "wait-task-ids.json").read_text(encoding="utf-8"))
+        valid = list(fixture["canonical"])
+        invalid = list(fixture["invalid"])
+        for case in fixture["lengthCases"]:
+            (valid if case["valid"] else invalid).append(case["unit"] * case["count"])
+        for task_id in valid:
+            with self.subTest(task_id=task_id):
+                self.assertNotIn("legacyTaskId", agent._validate_manager_request(self.item(task_id)))
+                self.assertEqual(self.dispatch([self.item(task_id)])["results"][0]["state"], "cancelled")
+        for task_id in invalid:
+            with self.subTest(task_id=task_id), self.assertRaisesRegex(agent._AgentError, "INVALID_REQUEST"):
+                agent._validate_manager_request(self.item(task_id))
+
+        other = self.root / "other"
+        other.mkdir()
+        for task_id in fixture["legacy"]:
+            with self.subTest(task_id=task_id):
+                item = self.item(task_id)
+                self.assertTrue(agent._validate_manager_request(item)["legacyTaskId"])
+                missing = self.dispatch([item])["results"][0]
+                self.assertEqual(missing["state"], "missing")
+                self.assertNotIn("cancelToken", missing)
+                path = self.seed(item, "failed")
+                self.assertEqual(path.parent, Path(self.state))
+                self.assertEqual(agent._dispatch({**item, "op": "get_server_wait"}, self.launcher)["state"], "failed")
+                wrong_scope = {**item, "taskAllowedDirectories": [str(other)]}
+                self.assertEqual(self.dispatch([wrong_scope])["results"][0]["errorCode"], "CONFIG_CHANGED")
+                wrong_hash = {**item, "configHash": "b" * 64}
+                self.assertEqual(self.dispatch([wrong_hash])["results"][0]["errorCode"], "CONFIG_CHANGED")
+                self.assertEqual(json.loads(path.read_text())["state"], "failed")
+                cancelled = self.dispatch([item])["results"][0]
+                self.assertEqual(cancelled["state"], "cancelled")
+                self.assertEqual(cancelled["taskId"], task_id)
+                result = agent._dispatch({**item, "op": "restore_server_wait", "cancelToken": cancelled["cancelToken"]}, self.launcher)
+                self.assertTrue(result["restoreAcknowledged"])

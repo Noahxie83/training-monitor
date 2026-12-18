@@ -12,13 +12,14 @@ import type {
   LogSourceSnapshot,
   MetricSeriesResponse,
   Preferences,
+  PreferencesPatch,
   Registry,
   SaveRegistryOptions,
   TaskSnapshot,
   WebhookChannelConfig,
 } from './contracts';
 
-export type { SaveRegistryOptions } from './contracts';
+export type { PreferencesPatch, SaveRegistryOptions } from './contracts';
 
 export interface MonitorSnapshot {
   version: 1;
@@ -109,6 +110,7 @@ export interface MonitorApi {
   saveRegistry(registry: Registry, options?: SaveRegistryOptions): Promise<Registry>;
   getPreferences(): Promise<Preferences>;
   savePreferences(value: Preferences): Promise<Preferences>;
+  patchPreferences?(patch: PreferencesPatch): Promise<Preferences>;
   copyRegisteredPath(value: { taskId: string; sourceId?: string }): Promise<void>;
   getMetricSeries?(query: MetricSeriesQuery): Promise<MetricSeriesResponse>;
   getGpuSeries?(query: GpuSeriesQuery): Promise<GpuSeriesResponse>;
@@ -158,6 +160,7 @@ export interface CopyCommandRequest {
 /** Native window and host-environment actions are separate from the portable monitor data API. */
 export interface DesktopApi {
   platform?: string;
+  patchPreferences?(patch: PreferencesPatch): Promise<Preferences>;
   openGpuWindow(hostId?: string): Promise<void>;
   openGroupWindow?(groupId: string): Promise<void>;
   focusTaskInMain?(taskId: string): Promise<void>;

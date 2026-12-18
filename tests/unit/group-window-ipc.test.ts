@@ -1,10 +1,14 @@
 import { EventEmitter } from 'node:events';
+import { mkdtemp, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { BrowserWindowConstructorOptions, BrowserWindow } from 'electron';
 import { CHANNELS } from '../../src/desktop/channels';
 import { registerMonitorIpc } from '../../src/desktop/ipc';
 import { createGroupWindowManager, createWindowGeometry } from '../../src/desktop/window';
 import { createMockApi } from '../../src/mocks/api';
+import { createPreferencesStore } from '../../src/registry/preferences';
 import type { MonitorApi } from '../../src/shared/api';
 import type { AlertEvent, WindowBounds } from '../../src/shared/contracts';
 
@@ -123,6 +127,88 @@ describe('group window IPC', () => {
     expect(save).not.toHaveBeenCalled();
     await expect(handler(sender(trustedOrigin), { registry, options })).resolves.toMatchObject({ revision: 1 });
     expect(save).toHaveBeenCalledWith(registry, options);
+  });
+
+  it('accepts already registered legacy task IDs for focus and save and rejects new ones at IPC', async () => {
+    const registered = await createMockApi({ demo: true }).getRegistry();
+    const legacyId = 'alias/./worker';
+    registered.tasks[0]!.taskId = legacyId;
+    const save = vi.fn(async () => registered);
+    const contents = { send: vi.fn(), isLoadingMainFrame: () => false };
+    dispose = registerMonitorIpc({ ...createMockApi(), getRegistry: async () => registered, saveRegistry: save }, {
+      openGpuWindow: vi.fn(), showMainWindow: () => ({ webContents: contents, isDestroyed: () => false } as unknown as BrowserWindow),
+    });
+    const focus = mocks.handlers.get(CHANNELS.focusTaskInMain)!;
+    await focus(sender(trustedOrigin), legacyId);
+    expect(contents.send).toHaveBeenCalledWith(CHANNELS.focusTask, { taskId: legacyId, hostId: registered.hosts[0]!.hostId });
+    const saveRegistry = mocks.handlers.get(CHANNELS.saveRegistry)!;
+    await saveRegistry(sender(trustedOrigin), { registry: registered, options: { guardRefreshTaskIds: [legacyId] } });
+    expect(save).toHaveBeenCalledOnce();
+    const newId = structuredClone(registered);
+    newId.tasks[0]!.taskId = 'new/../worker';
+    await expect(saveRegistry(sender(trustedOrigin), newId)).rejects.toThrow('INVALID_REGISTRY');
+    expect(save).toHaveBeenCalledOnce();
+  });
+
+  it('serializes unresolved guard transfers across IPC and publishes the registry if already committed', async () => {
+    const api = createMockApi({ demo: true });
+    const before = await api.getRegistry();
+    const after = { ...before, revision: before.revision + 1 };
+    const original = '11111111-2222-4333-8444-555555555555';
+    const replacement = '99999999-2222-4333-8444-555555555555';
+    const { hostId, taskId } = before.tasks[0]!;
+    const error = Object.assign(new Error('unresolved'), {
+      errorCode: 'GUARD_TRANSFER_UNRESOLVED', errorParams: { taskCount: 1, committed: true }, unresolvedRestores: [],
+      unresolvedTransfers: [{ hostId, taskId, previous: { task: { autoStart: { armId: original } } },
+        next: { task: { autoStart: { armId: replacement } } } }],
+    });
+    const window = { webContents: { send: vi.fn() }, isDestroyed: () => false };
+    mocks.windows.push(window);
+    dispose = registerMonitorIpc({ ...api, getRegistry: async () => after, saveRegistry: vi.fn().mockRejectedValue(error) });
+    await expect(mocks.handlers.get(CHANNELS.saveRegistry)!(sender(trustedOrigin), before)).rejects.toThrow(
+      `GUARD_TRANSFER_UNRESOLVED:1:committed:${JSON.stringify({ unresolvedRestores: [], unresolvedTransfers: [
+        { hostId, taskId, previousArmId: original, nextArmId: replacement },
+      ] })}`,
+    );
+    expect(window.webContents.send).toHaveBeenCalledExactlyOnceWith(CHANNELS.registryChanged, after);
+  });
+
+  it('merges field-level preference requests from two windows and broadcasts each persisted revision', async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), 'monitor-patch-preferences-'));
+    try {
+      const store = createPreferencesStore(directory);
+      await store.save({ theme: 'light', groupProgressModes: { Before: 'sum', Other: 'max' }, launchAtLogin: true });
+      const api = createMockApi();
+      const main = { webContents: { send: vi.fn() }, isDestroyed: () => false };
+      mocks.windows.push(main);
+      createGroupWindowManager().open('Before');
+      const group = mocks.windows[1] as typeof main;
+      dispose = registerMonitorIpc({ ...api, getPreferences: store.load, patchPreferences: store.patch });
+      const patch = mocks.handlers.get(CHANNELS.patchPreferences)!;
+      const groupSender = sender(`${trustedOrigin}?view=group&groupId=Before`);
+      const rename = patch(groupSender, { groupProgressModesPatch: { Before: null, After: 'sum' } });
+      const theme = patch(sender(trustedOrigin), { theme: 'dark' });
+      const sidebar = patch(sender(trustedOrigin), { sidebarViewMode: 'group' });
+      const modes = patch(groupSender, { groupProgressModesPatch: { New: 'tasks' } });
+      const results = await Promise.all([rename, theme, sidebar, modes]);
+      expect(results).toMatchObject([
+        { revision: 2, theme: 'light', groupProgressModes: { After: 'sum', Other: 'max' } },
+        { revision: 3, theme: 'dark' }, { revision: 4, theme: 'dark', sidebarViewMode: 'group' },
+        { revision: 5, theme: 'dark', sidebarViewMode: 'group', groupProgressModes: { After: 'sum', Other: 'max', New: 'tasks' } },
+      ]);
+      const persisted = await createPreferencesStore(directory).load();
+      expect(persisted).toEqual({ revision: 5, theme: 'dark', sidebarViewMode: 'group', launchAtLogin: true,
+        groupProgressModes: { After: 'sum', Other: 'max', New: 'tasks' } });
+      for (const window of [main, group]) {
+        const broadcasts = window.webContents.send.mock.calls.filter(([channel]) => channel === CHANNELS.preferencesChanged);
+        expect(broadcasts.map(([, preferences]) => preferences)).toEqual(results);
+      }
+      await expect(patch(sender(trustedOrigin, false), { theme: 'light' })).rejects.toThrow('UNAUTHORIZED_SENDER');
+      for (const invalid of [{ revision: 1 }, { groupProgressModesPatch: { ' Before ': 'sum' } }, { groupProgressModesPatch: { After: true } }]) {
+        await expect(patch(groupSender, invalid)).rejects.toThrow('INVALID_PREFERENCES');
+      }
+      expect(await store.load()).toEqual(persisted);
+    } finally { await rm(directory, { recursive: true, force: true }); }
   });
 
   it('broadcasts explicit alert dismissal and clear to all open windows', async () => {

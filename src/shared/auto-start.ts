@@ -15,6 +15,8 @@ const integer = (value: unknown, min: number, max: number) =>
 export const validArmId = (value: unknown): value is string =>
   typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
 
+export const MAX_RETRY_BACKOFF_SECONDS = 86400;
+
 const GPU_ID_RE = /^GPU (0|[1-9]\d{0,3})$/;
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const MODULE_NAME_RE = /^[A-Za-z_][A-Za-z0-9_.]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$/;
@@ -68,7 +70,7 @@ export function validateAutoStartConfig(
   if (c.maxRetries !== undefined && !integer(c.maxRetries, 0, 100)) {
     throw new TypeError('INVALID_AUTO_START');
   }
-  if (c.retryBackoffSeconds !== undefined && !integer(c.retryBackoffSeconds, 0, 86400)) {
+  if (c.retryBackoffSeconds !== undefined && !integer(c.retryBackoffSeconds, 0, MAX_RETRY_BACKOFF_SECONDS)) {
     throw new TypeError('INVALID_AUTO_START');
   }
   if (c.gpuSharing !== undefined) {

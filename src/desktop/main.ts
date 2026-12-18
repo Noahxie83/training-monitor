@@ -7,7 +7,7 @@ import { createPreferencesStore } from '../registry/preferences';
 import { createRegistryStore } from '../registry/config';
 import { ConfigRecoveryDeclined } from '../registry/recovery';
 import { RECENT_ALERT_LIMIT, type MonitorApi, type MonitorSnapshot } from '../shared/api';
-import type { ConfigRecoveryNotice, Preferences } from '../shared/contracts';
+import type { ConfigRecoveryNotice, Preferences, PreferencesPatch } from '../shared/contracts';
 import { openStore } from '../store/client';
 import { createTransport, HostSessionPool } from '../transport/transport';
 import { configureDefaultSession, createGpuWindowManager, createGroupWindowManager, createWindow, createWindowGeometry, sendToWindowWhenLoaded } from './window';
@@ -79,14 +79,14 @@ function startDesktop(userData: string, isolated: boolean): void {
   }
 
   let preferencesTail = Promise.resolve();
-  function savePreferences(value: Preferences): Promise<Preferences> {
+  function writePreferences(value: Preferences | PreferencesPatch, patch: boolean): Promise<Preferences> {
     const saved = preferencesTail.then(async () => {
       const previous = (await preferencesStore.load()).launchAtLogin ?? false;
-      const enabled = value.launchAtLogin ?? false;
+      const enabled = value.launchAtLogin ?? (patch ? previous : false);
       const updateLoginItem = !isolated && previous !== enabled;
       if (updateLoginItem) await setLaunchAtLogin(enabled);
       try {
-        return await preferencesStore.save(value);
+        return patch ? await preferencesStore.patch(value) : await preferencesStore.save(value as Preferences);
       } catch (error) {
         if (updateLoginItem) {
           await setLaunchAtLogin(previous).catch((reason) => console.error('MONITOR_LOGIN_ITEM_ROLLBACK_FAILED', reason));
@@ -97,6 +97,9 @@ function startDesktop(userData: string, isolated: boolean): void {
     preferencesTail = saved.then(() => undefined, () => undefined);
     return saved;
   }
+
+  const savePreferences = (value: Preferences) => writePreferences(value, false);
+  const patchPreferences = (value: PreferencesPatch) => writePreferences(value, true);
 
   async function releaseResources(): Promise<void> {
     disposeIpc?.();
@@ -146,7 +149,7 @@ function startDesktop(userData: string, isolated: boolean): void {
     preferences = await preferencesStore.load();
     let api: MonitorApi;
     if (demo) {
-      api = { ...createMockApi({ demo: true, writeExport: (file, content) => writeFile(file, content, 'utf8') }), getPreferences: () => preferencesStore.load(), savePreferences };
+      api = { ...createMockApi({ demo: true, writeExport: (file, content) => writeFile(file, content, 'utf8') }), getPreferences: () => preferencesStore.load(), savePreferences, patchPreferences };
     } else {
       const registryStore = createRegistryStore(userData, { confirmRecovery });
       const registryProvider = () => registryStore.loadRegistry();
@@ -171,6 +174,7 @@ function startDesktop(userData: string, isolated: boolean): void {
         clock: Date.now,
         preferencesProvider: () => preferencesStore.load(),
         preferencesSaver: savePreferences,
+        preferencesPatcher: patchPreferences,
         onAlert: (alert) => {
           if (preferences.alerts?.desktopNotifications === false) return;
           showDesktopAlert(alert, (taskId, hostId) => {

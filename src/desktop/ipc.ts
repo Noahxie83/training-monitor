@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import type { CopyCommandRequest, MonitorApi, OpenSshTerminalRequest } from '../shared/api';
 import type { AlertEvent, Preferences, Registry, SaveRegistryOptions } from '../shared/contracts';
 import { MONITOR_API_KEYS } from '../shared/api';
-import type { HostUnreachableReconcileError } from '../launch/reconcile';
+import type { GuardTransferReconcileError, HostUnreachableReconcileError, ReconcileFailures } from '../launch/reconcile';
 import { CHANNELS } from './channels';
 import { rendererEntryUrl, sendToWindowWhenLoaded, syncWindowTheme } from './window';
 import { discoverSshHosts, discoverWslDistros } from '../transport/discovery';
@@ -26,6 +26,7 @@ import {
   validateMonitorSnapshot,
   validateMonitorUpdate,
   validatePreferences,
+  validatePreferencesPatch,
   validateRecentAlerts,
   validateRegistry,
   validateSaveRegistryOptions,
@@ -72,6 +73,20 @@ export function registerMonitorIpc(api: MonitorApi, windows?: MonitorWindows): (
       if (!window.isDestroyed()) window.webContents.send(CHANNELS.alertsChanged, alerts);
     }
     windows?.onAlertsChanged?.(alerts);
+  };
+  const publishRegistry = (registry: Registry) => {
+    for (const window of BrowserWindow.getAllWindows()) {
+      if (!window.isDestroyed()) window.webContents.send(CHANNELS.registryChanged, registry);
+    }
+    return registry;
+  };
+  const publishPreferences = (preferences: Preferences) => {
+    syncWindowTheme(preferences.theme);
+    windows?.onPreferencesChanged?.(preferences);
+    for (const window of BrowserWindow.getAllWindows()) {
+      if (!window.isDestroyed()) window.webContents.send(CHANNELS.preferencesChanged, preferences);
+    }
+    return preferences;
   };
   const managedSession = async (hostId: string, taskId?: string): Promise<string | undefined> => {
     if (!taskId) return undefined;
@@ -129,42 +144,51 @@ export function registerMonitorIpc(api: MonitorApi, windows?: MonitorWindows): (
     [CHANNELS.logs, async (event, arg) => { assertSender(event); return validateLogPage(await api.getLogs(validateLogQuery(arg))); }],
     [CHANNELS.search, async (event, arg) => { assertSender(event); return validateLogSearchPage(await api.searchLogs(validateLogSearchRequest(arg))); }],
     [CHANNELS.cancel, async (event, arg) => { assertSender(event); if (typeof arg !== 'string' || !arg) throw new TypeError('INVALID_REQUEST_ID'); await api.cancelRequest(arg); }],
-    [CHANNELS.getRegistry, async (event) => { assertSender(event); return validateRegistry(await api.getRegistry()); }],
+    [CHANNELS.getRegistry, async (event) => { assertSender(event); return validateRegistry(await api.getRegistry(), true); }],
     [CHANNELS.saveRegistry, async (event, arg) => {
       assertSender(event);
+      const existingIds = new Set((await api.getRegistry()).tasks.map(task => task.taskId));
       let rawRegistry: unknown = arg;
       let options: SaveRegistryOptions | undefined;
       if (arg && typeof arg === 'object' && !Array.isArray(arg) && Object.hasOwn(arg, 'registry') && !Object.hasOwn(arg, 'version')) {
         const wrapped = arg as { registry?: unknown; options?: unknown };
         if (Object.keys(wrapped).some((k) => k !== 'registry' && k !== 'options')) throw new TypeError('INVALID_REGISTRY');
         rawRegistry = wrapped.registry;
-        if (wrapped.options !== undefined) options = validateSaveRegistryOptions(wrapped.options);
+        if (wrapped.options !== undefined) options = validateSaveRegistryOptions(wrapped.options, existingIds);
       }
-      const registry = await api.saveRegistry(validateRegistry(rawRegistry), options).then(validateRegistry).catch((error: unknown) => {
-        const reconcile = error as Partial<HostUnreachableReconcileError>;
+      const registry = await api.saveRegistry(validateRegistry(rawRegistry, existingIds), options).then(value => validateRegistry(value, true)).catch(async (error: unknown) => {
+        const reconcile = error as Partial<HostUnreachableReconcileError | GuardTransferReconcileError> & Partial<ReconcileFailures>;
+        const unresolvedRestores = reconcile?.unresolvedRestores?.map(({ hostId, taskId, armId }) => ({ hostId, taskId, armId })) ?? [];
+        const unresolvedTransfers = reconcile?.unresolvedTransfers?.map(({ hostId, taskId, previous, next }) => ({
+          hostId, taskId, previousArmId: previous.task.autoStart?.armId, nextArmId: next.task.autoStart?.armId,
+        })) ?? [];
+        const details = JSON.stringify({ unresolvedRestores, unresolvedTransfers });
         if (reconcile?.errorCode === 'HOST_UNREACHABLE_RECONCILE' && Number.isSafeInteger(reconcile.errorParams?.taskCount)) {
           // Electron serializes the invoke error message across the process boundary.
-          throw new Error(`${reconcile.errorCode}:${reconcile.errorParams!.taskCount}`);
+          throw new Error(`${reconcile.errorCode}:${reconcile.errorParams!.taskCount}${unresolvedRestores.length ? `:${details}` : ''}`);
         }
+        if (reconcile?.errorCode === 'GUARD_TRANSFER_UNRESOLVED' || reconcile?.errorCode === 'GUARD_TRANSFER_ABORTED') {
+          if (reconcile.errorParams?.committed) publishRegistry(validateRegistry(await api.getRegistry(), true));
+          throw new Error(`${reconcile.errorCode}:${reconcile.errorParams?.taskCount ?? 1}:${reconcile.errorParams?.committed ? 'committed' : 'aborted'}:${details}`);
+        }
+        if (unresolvedRestores.length || unresolvedTransfers.length) throw new Error(`${(error as Error).message}:${details}`);
         throw error;
       });
-      for (const window of BrowserWindow.getAllWindows()) {
-        if (!window.isDestroyed()) window.webContents.send(CHANNELS.registryChanged, registry);
-      }
-      return registry;
+      return publishRegistry(registry);
     }],
     [CHANNELS.getPrefs, async (event) => { assertSender(event); return validatePreferences(await api.getPreferences()); }],
     [CHANNELS.savePrefs, async (event, arg) => {
       assertSender(event);
       const requested = validatePreferences(arg);
       delete requested.windowBounds;
-      const preferences = validatePreferences(await api.savePreferences(requested));
-      syncWindowTheme(preferences.theme);
-      windows?.onPreferencesChanged?.(preferences);
-      for (const window of BrowserWindow.getAllWindows()) {
-        if (!window.isDestroyed()) window.webContents.send(CHANNELS.preferencesChanged, preferences);
-      }
-      return preferences;
+      return publishPreferences(validatePreferences(await api.savePreferences(requested)));
+    }],
+    [CHANNELS.patchPreferences, async (event, arg) => {
+      assertSender(event);
+      const patch = validatePreferencesPatch(arg);
+      delete patch.windowBounds;
+      if (!api.patchPreferences) throw new Error('PREFERENCES_PATCH_UNAVAILABLE');
+      return publishPreferences(validatePreferences(await api.patchPreferences(patch)));
     }],
     [CHANNELS.metricSeries, async (event, arg) => {
       assertSender(event);
@@ -226,16 +250,17 @@ export function registerMonitorIpc(api: MonitorApi, windows?: MonitorWindows): (
     }],
     [CHANNELS.focusTaskInMain, async (event, arg) => {
       assertSender(event);
-      const taskId = validateTaskId(arg);
-      const task = validateRegistry(await api.getRegistry()).tasks.find(item => item.taskId === taskId);
+      const registration = validateRegistry(await api.getRegistry(), true);
+      const taskId = validateTaskId(arg, 'INVALID_TASK_ID', new Set(registration.tasks.map(task => task.taskId)));
+      const task = registration.tasks.find(item => item.taskId === taskId);
       if (!task) throw new Error('TASK_NOT_REGISTERED');
       const window = windows?.showMainWindow?.();
       if (window) sendToWindowWhenLoaded(window, CHANNELS.focusTask, { taskId, hostId: task.hostId });
     }],
-    [CHANNELS.activeTask, (event, arg) => {
+    [CHANNELS.activeTask, async (event, arg) => {
       assertSender(event);
-      if (arg !== null && (typeof arg !== 'string' || !arg || arg.length > 256)) throw new TypeError('INVALID_TASK_ID');
-      windows?.setActiveTask?.(arg, event.sender);
+      const taskId = arg === null ? null : validateTaskId(arg, 'INVALID_TASK_ID', new Set((await api.getRegistry()).tasks.map(task => task.taskId)));
+      windows?.setActiveTask?.(taskId, event.sender);
     }],
     [CHANNELS.dismissAlert, async (event, arg) => {
       assertSender(event);
@@ -259,7 +284,7 @@ export function registerMonitorIpc(api: MonitorApi, windows?: MonitorWindows): (
       if (typeof arg !== 'string' || !arg || Buffer.byteLength(arg) > 32 * 1024) throw new TypeError('INVALID_DIAGNOSTIC_TEXT');
       clipboard.writeText(arg);
     }],
-    [CHANNELS.copy, async (event, arg) => { assertSender(event); if (!arg || typeof arg !== 'object' || Array.isArray(arg) || Object.keys(arg).some((k) => !['taskId', 'sourceId'].includes(k))) throw new TypeError('INVALID_COPY_REQUEST'); const req = arg as { taskId?: unknown; sourceId?: unknown }; if (typeof req.taskId !== 'string' || (req.sourceId !== undefined && typeof req.sourceId !== 'string')) throw new TypeError('INVALID_COPY_REQUEST'); const reg = validateRegistry(await api.getRegistry()); const task = reg.tasks.find((x) => x.taskId === req.taskId && x.enabled); const source = task?.sources.find((x) => req.sourceId === undefined || x.sourceId === req.sourceId); if (!source) throw new Error('PATH_NOT_REGISTERED'); clipboard.writeText(source.path); }],
+    [CHANNELS.copy, async (event, arg) => { assertSender(event); if (!arg || typeof arg !== 'object' || Array.isArray(arg) || Object.keys(arg).some((k) => !['taskId', 'sourceId'].includes(k))) throw new TypeError('INVALID_COPY_REQUEST'); const req = arg as { taskId?: unknown; sourceId?: unknown }; if (typeof req.taskId !== 'string' || (req.sourceId !== undefined && typeof req.sourceId !== 'string')) throw new TypeError('INVALID_COPY_REQUEST'); const reg = validateRegistry(await api.getRegistry(), true); const task = reg.tasks.find((x) => x.taskId === req.taskId && x.enabled); const source = task?.sources.find((x) => req.sourceId === undefined || x.sourceId === req.sourceId); if (!source) throw new Error('PATH_NOT_REGISTERED'); clipboard.writeText(source.path); }],
     [CHANNELS.discoverSsh, async (event) => { assertSender(event); return validateDiscoveredSshHosts(await discoverSshHosts()); }],
     [CHANNELS.discoverWsl, async (event) => { assertSender(event); return validateDiscoveredWslDistros(await discoverWslDistros()); }],
     [CHANNELS.openSshTerminal, async (event, arg) => {
@@ -269,12 +294,12 @@ export function registerMonitorIpc(api: MonitorApi, windows?: MonitorWindows): (
       }
       const req = arg as OpenSshTerminalRequest;
       if (typeof req.hostId !== 'string' || !req.hostId || req.hostId.length > 256 ||
-          (req.taskId !== undefined && (typeof req.taskId !== 'string' || !req.taskId || req.taskId.length > 256)) ||
           (req.kind !== undefined && req.kind !== 'ssh' && req.kind !== 'tmux_attach') ||
           (req.command !== undefined && (typeof req.command !== 'string' || req.command.length > 1024 || /[\u0000-\u001f\u007f]/.test(req.command)))) {
         throw new TypeError('INVALID_TERMINAL_REQUEST');
       }
-      const reg = validateRegistry(await api.getRegistry());
+      const reg = validateRegistry(await api.getRegistry(), true);
+      if (req.taskId !== undefined) validateTaskId(req.taskId, 'INVALID_TASK_ID', new Set(reg.tasks.map(task => task.taskId)));
       const host = reg.hosts.find((h) => h.hostId === req.hostId);
       if (!host) throw new Error('HOST_NOT_REGISTERED');
       if (req.kind === 'tmux_attach') {
@@ -294,7 +319,8 @@ export function registerMonitorIpc(api: MonitorApi, windows?: MonitorWindows): (
           (req.sourceId !== undefined && typeof req.sourceId !== 'string')) {
         throw new TypeError('INVALID_COPY_COMMAND_REQUEST');
       }
-      const reg = validateRegistry(await api.getRegistry());
+      const reg = validateRegistry(await api.getRegistry(), true);
+      if (req.taskId !== undefined) validateTaskId(req.taskId, 'INVALID_TASK_ID', new Set(reg.tasks.map(task => task.taskId)));
       const host = reg.hosts.find((h) => h.hostId === req.hostId);
       if (!host) throw new Error('HOST_NOT_REGISTERED');
       const task = req.taskId ? reg.tasks.find((t) => t.taskId === req.taskId) : undefined;

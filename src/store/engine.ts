@@ -1,4 +1,4 @@
-import type { PendingRemoteCancel } from '../launch/reconcile';
+import { waitIntentKey, type PendingRemoteCancel, type WaitReconcileIntent } from '../launch/reconcile';
 import { DatabaseSync } from 'node:sqlite';
 import { statfs, stat, open, mkdir } from 'node:fs/promises';
 import path from 'node:path';
@@ -446,6 +446,50 @@ export class StoreEngine {
     this.db.prepare(`
       DELETE FROM pending_remote_cancels WHERE host_id=? AND task_id=? AND arm_id=? AND config_hash=?
     `).run(item.hostId, item.taskId, item.armId, item.configHash);
+  }
+
+  saveWaitIntents(intents: WaitReconcileIntent[]): void {
+    this.begin();
+    try {
+      const write = this.db.prepare(`
+        INSERT INTO wait_reconcile_intents(intent_key, host_id, payload_json)
+        VALUES (?, ?, ?) ON CONFLICT(intent_key) DO UPDATE SET payload_json=excluded.payload_json
+      `);
+      for (const intent of intents) {
+        write.run(waitIntentKey(intent), intent.item.hostId, JSON.stringify(intent));
+      }
+      this.commit();
+    } catch (error) {
+      this.rollback();
+      throw error;
+    }
+  }
+
+  getWaitIntents(hostId?: string): WaitReconcileIntent[] {
+    const rows = (hostId === undefined
+      ? this.db.prepare('SELECT payload_json FROM wait_reconcile_intents ORDER BY rowid').all()
+      : this.db.prepare('SELECT payload_json FROM wait_reconcile_intents WHERE host_id=? ORDER BY rowid').all(hostId)
+    ) as { payload_json: string }[];
+    return rows.map(row => JSON.parse(row.payload_json) as WaitReconcileIntent);
+  }
+
+  deleteWaitIntent(intent: WaitReconcileIntent): void {
+    this.db.prepare('DELETE FROM wait_reconcile_intents WHERE intent_key=?').run(waitIntentKey(intent));
+  }
+
+  promoteStagedCancel(intent: Extract<WaitReconcileIntent, { kind: 'staged-cancel' }>): void {
+    this.begin();
+    try {
+      const stored = this.db.prepare('SELECT payload_json FROM wait_reconcile_intents WHERE intent_key=?').get(waitIntentKey(intent)) as { payload_json: string } | undefined;
+      if (stored && stored.payload_json === JSON.stringify(intent)) {
+        this.enqueueRemoteCancel(intent.item);
+        this.deleteWaitIntent(intent);
+      }
+      this.commit();
+    } catch (error) {
+      this.rollback();
+      throw error;
+    }
   }
 
   async getCursor(sourceId: string): Promise<CursorState | null> { this.assertOpen(); return this.cursor(sourceId, this.readDb); }

@@ -1,5 +1,8 @@
-import { flushPendingRemoteCancels, reconcileServerWaitsForRegistryChange, restoreServerWait, targetsEnabledServerWait,
-  type PendingRemoteCancel, type ServerWaitRestore } from '../launch/reconcile';
+import {
+  flushPendingRemoteCancels, guardTransferError, reconcileServerWaitsForRegistryChange, resolveGuardTransfer,
+  restoreServerWait, targetsEnabledServerWait, withReconcileFailures,
+  type PendingGuardTransfer, type ServerWaitRestore, type WaitReconcileIntent,
+} from '../launch/reconcile';
 import { AutoStartController, launchConfigHash } from '../launch/controller';
 import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -31,6 +34,7 @@ import type {
   LogSourceSnapshot,
   MetricSeriesResponse,
   Preferences,
+  PreferencesPatch,
   ProcessKey,
   Registry,
   ResourceMetric,
@@ -61,7 +65,7 @@ import { projectTask } from '../domain/lifecycle';
 import { projectResources } from '../domain/resources';
 import { areProcessKeysEqual, isRegisteredProcessEntry, isStrongProcessKey, makeRunId, processEntry } from '../domain/identity';
 import { ingestStructuredBaselineRead } from '../domain/evidence';
-import { validatePreferences, validateRegistry, validateSaveRegistryOptions } from '../shared/validate';
+import { mergePreferences, validatePreferences, validatePreferencesPatch, validateRegistry, validateSaveRegistryOptions } from '../shared/validate';
 import { nextBackoffMs } from './backoff';
 import { CollectorScheduler } from './scheduler';
 import { isRegisteredGpuProcess } from '../transport/gpu';
@@ -88,6 +92,7 @@ export interface ProductionMonitorOptions {
   bindingStateProvider?: (taskId: string) => BindingState;
   preferencesProvider?: () => Promise<Preferences>;
   preferencesSaver?: (preferences: Preferences) => Promise<Preferences>;
+  preferencesPatcher?: (patch: PreferencesPatch) => Promise<Preferences>;
   onAlert?: (alert: AlertEvent) => void | Promise<void>;
   auditJobControl?: (entry: JobControlAuditEntry) => void | Promise<void>;
 }
@@ -107,8 +112,13 @@ function taskMonitoringPolicy({ group: _group, autoStart: _autoStart, ...task }:
   return { ...task, label: task.taskId };
 }
 
-function pendingCancelKey(item: PendingRemoteCancel): string {
-  return JSON.stringify([item.hostId, item.taskId, item.armId, item.configHash]);
+function registryCommitHash(registry: Registry): string {
+  return createHash('sha256').update(JSON.stringify(registry)).digest('hex');
+}
+
+function guardTargetMatches(registry: Registry, item: PendingGuardTransfer, replacement: boolean): boolean {
+  const target = replacement ? item.next : item.previous;
+  return targetsEnabledServerWait(registry, item.hostId, item.taskId, target.task.autoStart!.armId, target.configHash);
 }
 
 const HOST_PROBE_INTERVAL_MS = 5_000;
@@ -539,10 +549,9 @@ class ProductionMonitor implements ProductionMonitorApi {
   private readonly lastTaskObservation = new Map<string, TaskObservation>();
   private readonly publishedLogSignatures = new Map<string, BoundedSignatureCache>();
   private readonly seededLogSources = new Set<string>();
-  private readonly pendingRemoteCancels = new Map<string, PendingRemoteCancel>();
-  private readonly pendingWaitRestores = new Map<string, ServerWaitRestore>();
   private readonly abort = new AbortController();
   private registryTail: Promise<void> = Promise.resolve();
+  private preferencesTail: Promise<void> = Promise.resolve();
   private lastRetentionAtMs = 0;
   private started = false;
   private stopped = false;
@@ -581,6 +590,7 @@ class ProductionMonitor implements ProductionMonitorApi {
     if (this.stopped) throw new Error('MONITOR_STOPPED');
     this.started = true;
     const registry = await this.options.registryProvider();
+    await this.recoverStagedCancels(registry).catch(() => undefined);
     for (const host of registry.hosts) this.hostTargets.set(host.hostId, JSON.stringify(host.target));
     const snapshot = projectRegistrySnapshot(await this.options.store.getSnapshot(), registry);
     for (const host of snapshot.hosts) {
@@ -699,38 +709,81 @@ class ProductionMonitor implements ProductionMonitorApi {
 
   async saveRegistry(registry: Registry, options?: SaveRegistryOptions): Promise<Registry> {
     if (!this.options.registrySaver) throw new Error('REGISTRY_SAVE_UNAVAILABLE');
-    const validated = validateRegistry(registry);
-    const saveOptions = options === undefined ? undefined : validateSaveRegistryOptions(options);
+    const candidate = validateRegistry(registry, true);
+    const requestedOptions = options === undefined ? undefined : validateSaveRegistryOptions(options, true);
     return this.serializeRegistryChange(async () => {
       if (this.stopped) throw new Error('MONITOR_STOPPED');
       const current = await this.options.registryProvider();
-      if (validated.revision !== current.revision) throw new Error('REVISION_CONFLICT');
+      if (candidate.revision !== current.revision) throw new Error('REVISION_CONFLICT');
+      const existingIds = new Set(current.tasks.map(task => task.taskId));
+      const validated = validateRegistry(candidate, existingIds);
+      const saveOptions = requestedOptions === undefined ? undefined : validateSaveRegistryOptions(requestedOptions, existingIds);
+      // Resolve every staged cancellation before allowing another registry revision to be committed.
+      await this.recoverStagedCancels(current);
+      const existingIntents = await this.options.store.getWaitIntents?.() ?? [];
+      const blocked = existingIntents.flatMap(intent => {
+        if (intent.kind !== 'transfer') return [];
+        const item = intent.item;
+        const matchesNew = guardTargetMatches(current, item, true);
+        return guardTargetMatches(validated, item, matchesNew) ? [] : [item];
+      });
+      if (blocked.length) throw guardTransferError({ unresolvedRestores: [], unresolvedTransfers: blocked }, blocked.length);
+
       const reconciliation = await reconcileServerWaitsForRegistryChange(current, validated, this.options.transportProvider, this.abort.signal, {
         forceLocal: saveOptions?.forceLocal === true,
         guardRefreshTaskIds: saveOptions?.guardRefreshTaskIds,
         now: this.options.clock,
-        onRestoreNeeded: item => this.pendingWaitRestores.set(item.task.taskId, item),
+        persistIntents: intents => this.persistWaitIntents(intents),
+        deleteIntent: intent => this.deleteWaitIntent(intent),
       });
+      const expected = { ...reconciliation.registry, revision: current.revision + 1 };
+      const expectedHash = registryCommitHash(expected);
+      const staged = reconciliation.pendingCancels.map((item): Extract<WaitReconcileIntent, { kind: 'staged-cancel' }> => ({
+        kind: 'staged-cancel', item, registryHash: expectedHash,
+      }));
+      try {
+        // Publish cancellation intent before the registry can commit, so a failed write can never authorize it.
+        if (staged.length) await this.persistWaitIntents(staged);
+      } catch (error) {
+        throw withReconcileFailures(error, await reconciliation.restoreCancelledWaits());
+      }
       let saved: Registry;
       try {
         saved = await this.options.registrySaver!(reconciliation.registry);
       } catch (error) {
-        await reconciliation.restoreCancelledWaits();
-        throw error;
-      }
-      for (const pending of reconciliation.pendingCancels) {
-        const key = pendingCancelKey(pending);
-        this.pendingRemoteCancels.set(key, pending);
-        if (this.options.store.enqueueRemoteCancel) {
-          try {
-            await this.options.store.enqueueRemoteCancel(pending);
-            this.pendingRemoteCancels.delete(key);
-          } catch {
-            // Keep the committed cancellation in memory if the store is temporarily unavailable.
+        const actual = await this.options.registryProvider().catch(() => undefined);
+        if (actual && registryCommitHash(actual) === expectedHash) {
+          saved = actual;
+        } else {
+          // When the registry read itself fails, leave the recovery decisions in SQLite.
+          if (!actual || actual.revision !== current.revision || registryCommitHash(actual) !== registryCommitHash(current)) {
+            throw withReconcileFailures(error, { unresolvedRestores: reconciliation.restores, unresolvedTransfers: reconciliation.transfers });
           }
+          const failures = await reconciliation.restoreCancelledWaits();
+          await Promise.all(staged.map(intent => this.deleteWaitIntent(intent).catch(() => undefined)));
+          throw withReconcileFailures(error, failures);
         }
       }
+      // A crash or SQLite failure here leaves the staged intent tied to the exact committed revision.
+      await this.recoverStagedCancels(saved).catch(() => undefined);
+      await Promise.all(reconciliation.restores.map(item => this.deleteWaitIntent({ kind: 'restore', item }).catch(() => undefined)));
+      const unresolvedTransfers = (await Promise.all(reconciliation.transfers.map(async item => {
+        try {
+          const host = saved.hosts.find(host => host.hostId === item.hostId);
+          if (host && guardTargetMatches(saved, item, true)) {
+            const transport = await this.options.transportProvider(host, saved);
+            if (await resolveGuardTransfer(transport, item, true, AbortSignal.timeout(45_000))) {
+              await this.deleteWaitIntent({ kind: 'transfer', item });
+              return null;
+            }
+          }
+        } catch {
+          // The durable transfer is retried on reconnect.
+        }
+        return item;
+      }))).filter((item): item is PendingGuardTransfer => item !== null);
       this.autoStart.synchronize(saved);
+      for (const item of unresolvedTransfers) this.autoStart.markReconcilePending(item.taskId, 'GUARD_TRANSFER_UNRESOLVED');
       this.syncRegisteredTasks(saved);
       this.syncRegisteredHosts(saved);
       this.syncHostSchedules(saved);
@@ -743,8 +796,40 @@ class ProductionMonitor implements ProductionMonitorApi {
       if (enabledIds.length > 0 && !this.stopped && !this.collectionPaused) {
         void this.refreshSelectedHosts(saved, enabledIds, {}, false).catch(() => undefined);
       }
+      if (unresolvedTransfers.length) {
+        throw guardTransferError({ unresolvedRestores: [], unresolvedTransfers }, unresolvedTransfers.length, true);
+      }
       return structuredClone(saved);
     });
+  }
+
+  private async persistWaitIntents(intents: WaitReconcileIntent[]): Promise<void> {
+    if (!this.options.store.saveWaitIntents || !this.options.store.getWaitIntents ||
+        !this.options.store.deleteWaitIntent || !this.options.store.promoteStagedCancel) {
+      throw new Error('RECONCILE_STORE_UNAVAILABLE');
+    }
+    await this.options.store.saveWaitIntents(intents);
+  }
+
+  private async deleteWaitIntent(intent: WaitReconcileIntent): Promise<void> {
+    if (!this.options.store.deleteWaitIntent) throw new Error('RECONCILE_STORE_UNAVAILABLE');
+    await this.options.store.deleteWaitIntent(intent);
+  }
+
+  private async recoverStagedCancels(registry: Registry, hostId?: string): Promise<void> {
+    const intents = await this.options.store.getWaitIntents?.(hostId) ?? [];
+    const registryHash = registryCommitHash(registry);
+    for (const intent of intents) {
+      if (intent.kind !== 'staged-cancel') continue;
+      const item = intent.item;
+      if (item.targetRevision === registry.revision && intent.registryHash === registryHash &&
+          !targetsEnabledServerWait(registry, item.hostId, item.taskId, item.armId, item.configHash)) {
+        if (!this.options.store.promoteStagedCancel) throw new Error('RECONCILE_STORE_UNAVAILABLE');
+        await this.options.store.promoteStagedCancel(intent);
+      } else {
+        await this.deleteWaitIntent(intent);
+      }
+    }
   }
 
   private serializeRegistryChange<T>(action: () => Promise<T>): Promise<T> {
@@ -968,12 +1053,29 @@ class ProductionMonitor implements ProductionMonitorApi {
     return structuredClone(await this.options.preferencesProvider?.() ?? this.preferences);
   }
 
+  private serializePreferencesChange(action: () => Promise<Preferences>): Promise<Preferences> {
+    const saved = this.preferencesTail.then(async () => {
+      this.preferences = await action();
+      return structuredClone(this.preferences);
+    });
+    this.preferencesTail = saved.then(() => undefined, () => undefined);
+    return saved;
+  }
+
   async savePreferences(value: Preferences): Promise<Preferences> {
     const validated = validatePreferences(value);
-    this.preferences = this.options.preferencesSaver
-      ? await this.options.preferencesSaver(validated)
-      : structuredClone(validated);
-    return structuredClone(this.preferences);
+    return this.serializePreferencesChange(async () => this.options.preferencesSaver
+      ? await this.options.preferencesSaver(validated) : structuredClone(validated));
+  }
+
+  async patchPreferences(value: PreferencesPatch): Promise<Preferences> {
+    const patch = validatePreferencesPatch(value);
+    return this.serializePreferencesChange(async () => {
+      if (this.options.preferencesPatcher) return this.options.preferencesPatcher(patch);
+      const current = await this.options.preferencesProvider?.() ?? this.preferences;
+      const merged = { ...mergePreferences(current, patch), revision: (current.revision ?? 0) + 1 };
+      return this.options.preferencesSaver ? this.options.preferencesSaver(merged) : merged;
+    });
   }
 
   async copyRegisteredPath(): Promise<void> {
@@ -1291,7 +1393,7 @@ class ProductionMonitor implements ProductionMonitorApi {
       await this.options.store.saveHostSamples?.([hostRow]).catch(() => undefined);
     }
 
-    const pendingCancels = transport ? await this.reconcileReconnectedHost(host.hostId, transport) : [];
+    const pendingWaits = transport ? await this.reconcileReconnectedHost(host.hostId, transport) : new Map<string, string>();
 
     for (const task of tasks) {
       if (this.abort.signal.aborted) return;
@@ -1303,9 +1405,11 @@ class ProductionMonitor implements ProductionMonitorApi {
       const observedKey = prior?.currentRun?.mainProcessKey;
       const disappeared = observedKey !== undefined && taskObservation.freshness === 'fresh' && taskObservation.scanComplete &&
         taskObservation.processScanError === null && !taskObservation.processes.some(process => areProcessKeysEqual(process.key, observedKey));
-      const attempt = () => disappeared ? this.autoStart.getManagedAttempt(task.taskId, observedKey, prior?.processes.main?.observedAt ?? prior?.statusObservedAt ?? null) : undefined;
+      const attempt = () => disappeared ? this.autoStart.getManagedAttempt(task.taskId, observedKey) : undefined;
       const previouslyManaged = attempt();
-      if (!pendingCancels.some((item) => item.hostId === host.hostId && item.taskId === task.taskId)) {
+      const pendingCode = pendingWaits.get(task.taskId);
+      if (pendingCode) this.autoStart.markReconcilePending(task.taskId, pendingCode);
+      else {
         const exitCheck = disappeared && (prior?.lifecycle === 'running' || previouslyManaged?.exitCode === null);
         await this.autoStart.evaluate(host, task, hostObservation, transport, this.abort.signal, { force: manual || exitCheck });
       }
@@ -1320,34 +1424,56 @@ class ProductionMonitor implements ProductionMonitorApi {
     }
   }
 
-  private async reconcileReconnectedHost(hostId: string, transport: Transport): Promise<PendingRemoteCancel[]> {
-    const stored = await this.options.store.getPendingRemoteCancels?.(hostId) ?? [];
-    if (stored.length === 0 && ![...this.pendingRemoteCancels.values()].some(item => item.hostId === hostId) &&
-        ![...this.pendingWaitRestores.values()].some(item => item.task.hostId === hostId)) return [];
+  private async reconcileReconnectedHost(hostId: string, transport: Transport): Promise<Map<string, string>> {
+    const pending = new Map<string, string>();
+    const [stored, intents] = await Promise.all([
+      this.options.store.getPendingRemoteCancels?.(hostId) ?? [],
+      this.options.store.getWaitIntents?.(hostId) ?? [],
+    ]);
+    if (stored.length === 0 && intents.length === 0) return pending;
     return this.serializeRegistryChange(async () => {
       const current = await this.options.registryProvider();
-      for (const [taskId, item] of this.pendingWaitRestores) {
-        if (item.task.hostId !== hostId) continue;
-        if (!targetsEnabledServerWait(current, hostId, taskId, item.task.autoStart!.armId, item.configHash) ||
-            await restoreServerWait(transport, item, this.abort.signal)) this.pendingWaitRestores.delete(taskId);
+      await this.recoverStagedCancels(current, hostId).catch(() => undefined);
+      for (const intent of await this.options.store.getWaitIntents?.(hostId) ?? []) {
+        const item = intent.item;
+        if (intent.kind === 'staged-cancel') {
+          pending.set(item.taskId, 'HOST_UNREACHABLE_RECONCILE');
+          continue;
+        }
+        if (intent.kind === 'transfer') {
+          const transfer = intent.item;
+          const commit = guardTargetMatches(current, transfer, true);
+          const abort = guardTargetMatches(current, transfer, false);
+          if ((commit || abort) && await resolveGuardTransfer(transport, transfer, commit, this.abort.signal)) {
+            await this.deleteWaitIntent(intent).catch(() => undefined);
+          } else {
+            pending.set(transfer.taskId, 'GUARD_TRANSFER_UNRESOLVED');
+          }
+          continue;
+        }
+        const restore = intent.item;
+        const stillEnabled = targetsEnabledServerWait(current, restore.hostId, restore.taskId, restore.armId, restore.configHash);
+        const registered = current.tasks.find(task => task.taskId === restore.taskId && task.hostId === hostId);
+        if (!stillEnabled || (registered && await restoreServerWait(transport, { ...restore, task: registered }, this.abort.signal))) {
+          await this.deleteWaitIntent(intent).catch(() => undefined);
+        } else {
+          pending.set(restore.taskId, 'SERVER_WAIT_RESTORE_UNRESOLVED');
+        }
       }
-      const queued = new Map((await this.options.store.getPendingRemoteCancels?.(hostId) ?? []).map(item => [pendingCancelKey(item), item]));
-      for (const [key, item] of this.pendingRemoteCancels) if (item.hostId === hostId) queued.set(key, item);
-      const discard: PendingRemoteCancel[] = [];
-      const pending = [...queued.values()].filter(item => {
+      const queued = await this.options.store.getPendingRemoteCancels?.(hostId) ?? [];
+      const cancellable = [];
+      for (const item of queued) {
         if ((item.targetRevision !== undefined && item.targetRevision > current.revision) ||
             targetsEnabledServerWait(current, item.hostId, item.taskId, item.armId, item.configHash)) {
-          discard.push(item);
-          return false;
+          await this.options.store.deleteRemoteCancel?.(item);
+        } else {
+          cancellable.push(item);
         }
-        return true;
-      });
-      const { flushed, remaining } = await flushPendingRemoteCancels(hostId, transport, pending, this.abort.signal);
-      for (const item of [...discard, ...flushed]) {
-        await this.options.store.deleteRemoteCancel?.(item);
-        this.pendingRemoteCancels.delete(pendingCancelKey(item));
       }
-      return remaining;
+      const { flushed, remaining } = await flushPendingRemoteCancels(hostId, transport, cancellable, this.abort.signal);
+      for (const item of flushed) await this.options.store.deleteRemoteCancel?.(item);
+      for (const item of remaining) pending.set(item.taskId, 'HOST_UNREACHABLE_RECONCILE');
+      return pending;
     });
   }
 
@@ -1409,6 +1535,12 @@ class ProductionMonitor implements ProductionMonitorApi {
     const sourceStates: PersistedObservation['sourceStates'] = Object.create(null);
     const sourceGenerations: Record<string, string> = Object.create(null);
     const prior = this.previousTasks.get(task.taskId) ?? null;
+    const waitStatus = this.autoStart.getStatus(task.taskId);
+    const confirmedStarting = task.autoStart?.enabled === true && waitStatus?.armId === task.autoStart.armId &&
+      waitStatus.remoteConfirmed === true && waitStatus.phase === 'starting' && !waitStatus.errorCode;
+    if (confirmedStarting && (prior?.lifecycle === 'completed' || prior?.lifecycle === 'failed')) {
+      bindingState = this.initialBinding(task.taskId);
+    }
 
     const logSources = task.sources.filter((source) => source.kind === 'log');
     const logCache: LogSamplingCache = { cursors: new Map(), tails: new Map(), trainingOutputs: new WeakMap() };
@@ -1539,7 +1671,7 @@ class ProductionMonitor implements ProductionMonitorApi {
       checkpoint = toPublicCheckpoint(record);
     }
 
-    const managedExitCode = managed?.exitCode;
+    const managedExitCode = confirmedStarting ? undefined : managed?.exitCode;
     const managedExitPending = managedExitCode === null;
     const logOnlyActive = task.attributionMode === 'log_only' &&
       (newlyCommittedEvents.length > 0 || Object.keys(outputSamples).length > 0);
@@ -1558,6 +1690,7 @@ class ProductionMonitor implements ProductionMonitorApi {
       managedExitPending,
       logOnlyActive,
       logRunRestarted,
+      confirmedStarting,
       resources: taskResources(hostObservation.gpu, prior, observedAt, procMetrics),
     });
     if (projected.attributionConfidence === 'log_only' && projected.lifecycle === 'running') {
@@ -1567,7 +1700,7 @@ class ProductionMonitor implements ProductionMonitorApi {
       projected.logRunSources = terminalLogSources ?? prior?.logRunSources ?? cursorIdentities();
     }
     projected = retainObservedRun(projected, task, taskObservation);
-    projected = projectStatusRecord(projected, task, hostObservation, taskObservation, prior, managedExitPending);
+    projected = projectStatusRecord(projected, task, hostObservation, taskObservation, prior, managedExitPending, confirmedStarting);
     projected = withTaskGpu(projected, prior, task, taskObservation, observedAt);
     const snapshot = this.storeSnapshotFor(projected, task);
     if (newlyCommittedEvents.length > 0) {

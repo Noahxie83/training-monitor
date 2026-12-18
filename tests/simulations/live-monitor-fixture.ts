@@ -58,6 +58,7 @@ class LiveTransport implements Transport {
   ensureServerWait?: Transport['ensureServerWait'];
   cancelServerWait?: Transport['cancelServerWait'];
   refreshServerWaitGuard?: Transport['refreshServerWaitGuard'];
+  resolveServerWaitGuard?: Transport['resolveServerWaitGuard'];
   hostCalls = 0;
   taskCalls = 0;
   readCalls: ReadRequest[] = [];

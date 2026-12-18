@@ -17,10 +17,10 @@ export function projectStatusRecord(
   observation: TaskObservation,
   previous: TaskSnapshot | null = null,
   managedExitPending = false,
+  confirmedStarting = false,
 ): TaskSnapshot {
   if (host.connection !== 'connected' || host.freshness !== 'fresh' || !host.scanComplete || host.errorCode ||
       observation.freshness !== 'fresh' || !observation.scanComplete || observation.errorCode) return snapshot;
-  if (snapshot.exitCode != null) return snapshot;
 
   for (const source of observation.sources) {
     if (!task.sources.some(item => item.sourceId === source.sourceId && item.kind === 'status_json') ||
@@ -34,6 +34,7 @@ export function projectStatusRecord(
     // Adapter B: HuggingFace trainer_state.json (standard ML framework state file)
     if (typeof record.global_step === 'number' && typeof record.max_steps === 'number' &&
         record.taskId === undefined && record.hostBootId === undefined) {
+      if (snapshot.exitCode != null || (confirmedStarting && snapshot.lifecycle !== 'running')) continue;
       const globalStep = record.global_step;
       const maxSteps = record.max_steps;
       const isProcessRunning = snapshot.lifecycle === 'running';
@@ -101,16 +102,21 @@ export function projectStatusRecord(
       process.roleEvidence === 'exact_entry_and_direct_writer_fd' && process.evidenceComplete && process.writerEvidenceComplete);
     if (observation.processes.length && !live) continue;
     const lifecycle = live ? 'running' : record.status === 'failed' ? 'failed' : record.status === 'completed' ? 'completed' : record.status === 'paused' ? 'ready_not_training' : null;
-    if (!lifecycle || (managedExitPending && lifecycle === 'completed')) continue;
+    if (!lifecycle || (confirmedStarting && !live)) continue;
     const recordTime = typeof record.updated_at === 'string' && Number.isFinite(Date.parse(record.updated_at))
       ? new Date(record.updated_at).toISOString() : null;
     const updatedAt = live ? source.observedAt : recordTime ?? source.observedAt;
     const terminal = lifecycle === 'completed' || lifecycle === 'failed';
-    if (!live && previous?.currentRun && !areProcessKeysEqual(previous.currentRun.mainProcessKey, key)) {
-      const priorTerminal = previous.lifecycle === 'completed' || previous.lifecycle === 'failed';
-      if (!terminal || !priorTerminal || !recordTime || !previous.statusObservedAt ||
-          Date.parse(recordTime) <= Date.parse(previous.statusObservedAt)) continue;
+    const priorRun = previous?.currentRun ? previous : snapshot;
+    const priorKey = priorRun.currentRun?.mainProcessKey;
+    const distinct = priorKey !== undefined && !areProcessKeysEqual(priorKey, key);
+    if (!live && distinct) {
+      if (!terminal || !recordTime || !priorRun.statusObservedAt ||
+          Date.parse(recordTime) <= Date.parse(priorRun.statusObservedAt) ||
+          (key.hostBootId === priorKey.hostBootId && BigInt(key.startTicks) <= BigInt(priorKey.startTicks))) continue;
     }
+    // A supervisor exit or pending receipt is authoritative for the matching attempt.
+    if (!distinct && (snapshot.exitCode != null || (managedExitPending && lifecycle === 'completed'))) continue;
     const runId = makeRunId(task.hostId, task.taskId, key);
     const progress = !live && previous && (previous.progress.runId === runId || previous.currentRun?.runId === runId)
       ? { ...previous.progress, freshness: 'stale' as const, progressFreshness: 'stale' as const, iterationsPerSecond: null, etaSeconds: null }
@@ -147,8 +153,9 @@ export function projectStatusRecord(
       }
     }
     const reason = live ? 'Active training process and its status record confirmed' : record.status === 'failed' && typeof record.error === 'string' ? record.error : `Last run reported ${String(record.status)}`;
+    const { exitCode: _exitCode, terminalSummary: _terminalSummary, logRunSources: _logRunSources, ...newRun } = snapshot;
     return {
-      ...snapshot,
+      ...(distinct ? newRun : snapshot),
       lifecycle,
       confidence: 'medium',
       statusObservedAt: !terminal ? snapshot.statusObservedAt

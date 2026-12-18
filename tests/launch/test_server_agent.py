@@ -1151,61 +1151,251 @@ class ServerAgentTests(unittest.TestCase):
         launch.assert_not_called()
         self.assertEqual(self.read_job()["pid"], 42)
 
-    def test_guard_refresh_adopts_pid_42_and_observes_its_exact_terminal_exit(self):
+    def guarded_record(self, *, retry_count=0):
         record, _status = self.retry_record()
         record["launchRequest"]["useSupervisor"] = True
+        record["retryCount"] = retry_count
         self.write_job(record)
         state_root = str(self.job_path().parent)
         _, receipt = launcher._attempt_paths(state_root, record["taskId"], record["attemptArmId"])
         agent._write_json(receipt, state_root, {
             "version": 1, "configHash": record["configHash"], "result": {
                 "status": "started", "pid": 42, "startedAt": record["startedAt"], "processKey": record["processKey"],
+                "errorCode": None,
             },
         }, launcher)
-        request = {**self.manager_request("refresh_server_wait_guard"), "previousArmId": self.arm,
-                   "previousConfigHash": self.config_hash, "armId": str(uuid.uuid4()), "configHash": "b" * 64,
-                   "requiredIdleSeconds": 10}
+        return record
+
+    def guard_request(self, **policy):
+        next_arm = str(uuid.uuid4())
+        next_hash = "b" * 64
+        request = self.ensure_request(arm_id=next_arm, idle_seconds=60, retryOnExit=True, maxRetries=9, retryBackoffSeconds=600)
+        request["configHash"] = next_hash
+        request["launchRequest"].update(configHash=next_hash, useSupervisor=True)
+        request.update(op="refresh_server_wait_guard", previousArmId=self.arm, previousConfigHash=self.config_hash,
+                       allowIdleReplacement=True, **policy)
+        return request
+
+    def guard_resolution(self, request, commit):
+        return {**self.manager_request("resolve_server_wait_guard"), "armId": request["armId"], "configHash": request["configHash"],
+                "previousArmId": self.arm, "previousConfigHash": self.config_hash, "commit": commit}
+
+    def transferred_record(self, request):
+        return agent._read_json(agent._job_path(str(self.job_path().parent), agent._job_key(request["taskId"], request["armId"])), launcher)
+
+    def replacement_ensure(self, request):
+        return {field: value for field, value in {**request, "op": "ensure_server_wait"}.items()
+                if field not in {"previousArmId", "previousConfigHash", "allowIdleReplacement", "rearmFinished"}}
+
+    def write_exit(self, record, code):
+        state_root = str(self.job_path().parent)
+        agent._write_json(launcher._exit_receipt_path(state_root, record["taskId"], record["attemptArmId"]), state_root, {
+            "version": 1, "configHash": record["configHash"], "pid": 42,
+            "startedAt": record["startedAt"], "exitCode": code,
+        }, launcher)
+
+    def verify_transferred_exit(self, *, retry_on_exit, retry_count, exit_code, expected_retry):
+        record = self.guarded_record(retry_count=retry_count)
+        request = self.guard_request()
+        request["retryOnExit"] = retry_on_exit
+        request["launchRequest"].update(maxUtilizationPercent=60, maxMemoryMiB=2048, minFreeMemoryMiB=4096,
+                                        gpuSharing={"groupId": "campaign", "maxDevices": 4, "maxWorkersPerDevice": 2})
+        state_root = str(self.job_path().parent)
         replacement_key = agent._job_key(record["taskId"], request["armId"])
-        replacement_path = agent._job_path(state_root, replacement_key)
         self.new_session.reset_mock()
         with mock.patch.object(agent, "_probe_process_identity", return_value="alive"):
-            adopted = agent._dispatch(request, agent._lightweight_launcher())
-        self.assertTrue(adopted["guardAdopted"])
-        self.assertEqual(adopted["processKey"], record["processKey"])
-        self.assertTrue(self.read_job()["retryFinished"])
-        self.assertEqual(agent._read_json(replacement_path, launcher)["attemptArmId"], record["attemptArmId"])
+            adopted = agent.refresh_server_wait_guard(request, launcher)
+            self.assertEqual(agent.refresh_server_wait_guard(request, launcher), adopted)
+            self.assertTrue(adopted["guardAdopted"])
+            self.assertEqual(adopted["processKey"], record["processKey"])
+            self.assertTrue(self.read_job()["retryFinished"])
+            pending = self.transferred_record(request)
+            self.assertTrue(pending["guardRefreshPending"])
+            self.assertFalse(agent._worker_iteration(replacement_key, state_root, launcher, agent._new_idle_state()))
+            self.assertEqual(pending["attemptArmId"], record["attemptArmId"])
+            self.assertEqual(pending["attemptConfigHash"], record["configHash"])
+            self.assertEqual(pending["retryOnExit"], retry_on_exit)
+            self.assertEqual(pending["maxRetries"], 9)
+            self.assertEqual(pending["retryBackoffSeconds"], 600)
+            self.assertEqual(pending["retryCount"], retry_count)
+            self.assertEqual(pending["requiredIdleSeconds"], 60)
+            self.assertEqual(pending["launchRequest"]["gpuSharing"], request["launchRequest"]["gpuSharing"])
+            self.assertTrue(agent.resolve_server_wait_guard(self.guard_resolution(request, True), agent._lightweight_launcher())["guardResolved"])
+            # The actual ENSURE repair path reserves a single replacement wrapper.
+            self.session_exists.return_value = "missing"
+            ensured = agent.ensure_server_wait(self.replacement_ensure(request), launcher, worker_source=b"worker-source")
+            self.assertEqual(ensured["state"], "started")
+            self.assertEqual(self.new_session.call_count, 1 if retry_on_exit else 0)
+            active = self.transferred_record(request)
+            self.assertEqual(active["retryCount"], retry_count)
+            self.assertFalse(active["retryFinished"])
+            if retry_on_exit:
+                self.assertTrue(agent._worker_iteration(replacement_key, state_root, launcher, agent._new_idle_state()))
+        self.write_exit(record, exit_code)
+        idle = agent._new_idle_state()
+        with mock.patch.object(agent, "_probe_process_identity", return_value="missing"), \
+                mock.patch.object(launcher, "launch_task") as launch, \
+                mock.patch.object(agent.time, "time", return_value=1000):
+            self.assertFalse(agent._worker_iteration(record["jobKey"], state_root, launcher, idle))
+            self.assertEqual(agent._worker_iteration(replacement_key, state_root, launcher, idle), expected_retry)
+            launch.assert_not_called()
+        after = self.transferred_record(request)
+        if expected_retry:
+            self.assertEqual(after["retryCount"], retry_count + 1)
+            self.assertEqual(after["nextRetryAtEpoch"], 1000 + min(86400, 600 * 2 ** retry_count))
+            self.assertEqual(after["previousProcessKey"], record["processKey"])
+            self.assertNotEqual(after["attemptArmId"], record["attemptArmId"])
+            self.assertNotIn("attemptConfigHash", after)
+            # After backoff and the full new idle interval, the retry uses the new policy and attempt hash.
+            fake_probe = types.SimpleNamespace(_query_linux_gpu=lambda **kwargs: {"status": "ok", "csv": "0, GPU-free, 0, 0, 8192, 8192"},
+                                               _canonical_task_roots=lambda h, t: (h, t))
+            launch_receipt = {"status": "started", "pid": 84, "startedAt": "2026-11-11T00:02:00Z",
+                              "processKey": {"pid": 84, "hostBootId": "boot", "startTicks": "456"}}
+            with mock.patch.object(launcher, "_probe", return_value=fake_probe), \
+                    mock.patch.object(launcher, "_scan_for_registered_process", return_value=None), \
+                    mock.patch.object(launcher, "_sharing_candidate_allowed", return_value=True), \
+                    mock.patch.object(launcher, "_gpu_lock_directories", return_value=(state_root,)), \
+                    mock.patch.object(launcher, "launch_task", return_value=launch_receipt) as launch, \
+                    mock.patch.object(agent.time, "time", return_value=after["nextRetryAtEpoch"] + 1):
+                request_times = [float(t) for t in range(0, 61, 10) for _ in range(2)]
+                with mock.patch.object(agent, "_monotonic", side_effect=request_times):
+                    for _ in range(7):
+                        agent._worker_iteration(replacement_key, state_root, launcher, idle)
+            launch.assert_called_once()
+            self.assertEqual(launch.call_args.args[0]["configHash"], request["configHash"])
+            self.assertEqual(launch.call_args.args[0]["armId"], after["attemptArmId"])
+        else:
+            with mock.patch.object(launcher, "launch_task") as launch, \
+                    mock.patch.object(agent, "_probe_process_identity", return_value="missing"), \
+                    mock.patch.object(agent, "_monotonic", return_value=120.0):
+                idle["idleSince"]["GPU-free"] = 0.0
+                self.assertFalse(agent._worker_iteration(replacement_key, state_root, launcher, idle))
+                launch.assert_not_called()
+            poll = self.manager_request("get_server_wait")
+            poll.update(armId=request["armId"], configHash=request["configHash"])
+            self.assertEqual(agent.get_server_wait(poll, agent._lightweight_launcher())["exitCode"], exit_code)
+            if retry_on_exit:
+                self.assertTrue(after["retryFinished"])
+                if exit_code:
+                    self.assertEqual(after["errorCode"], "MAX_RETRIES_EXCEEDED")
 
-        for code in (0, 1):
-            with self.subTest(exit_code=code):
-                agent._write_json(launcher._exit_receipt_path(state_root, record["taskId"], record["attemptArmId"]), state_root, {
-                    "version": 1, "configHash": record["configHash"], "pid": 42,
-                    "startedAt": record["startedAt"], "exitCode": code,
-                }, launcher)
-                poll = {**request, "op": "get_server_wait"}
-                with mock.patch.object(agent, "_probe_process_identity", return_value="missing"), \
-                        mock.patch.object(launcher, "launch_task") as launch:
-                    self.assertEqual(agent._dispatch(poll, agent._lightweight_launcher())["exitCode"], code)
-                    # Neither arm may resume after more than the configured idle window.
-                    idle = agent._new_idle_state()
-                    idle["idleSince"]["GPU-idle"] = 0.0
-                    with mock.patch.object(agent, "_monotonic", return_value=120.0):
-                        for job_key in (record["jobKey"], replacement_key):
-                            self.assertFalse(agent._worker_iteration(job_key, state_root, launcher, idle))
-                    launch.assert_not_called()
-        self.new_session.assert_not_called()
+    def test_guard_refresh_preserves_retry_watcher_and_remaining_budget(self):
+        self.verify_transferred_exit(retry_on_exit=True, retry_count=1, exit_code=1, expected_retry=True)
+
+    def test_guard_refresh_does_not_retry_after_budget_is_exhausted(self):
+        self.verify_transferred_exit(retry_on_exit=True, retry_count=9, exit_code=1, expected_retry=False)
+
+    def test_guard_refresh_disabled_retry_does_not_launch_after_failure(self):
+        self.verify_transferred_exit(retry_on_exit=False, retry_count=1, exit_code=1, expected_retry=False)
+
+    def test_guard_refresh_does_not_launch_after_successful_exit(self):
+        self.verify_transferred_exit(retry_on_exit=True, retry_count=0, exit_code=0, expected_retry=False)
 
     def test_guard_refresh_with_no_verifiable_live_attempt_leaves_the_existing_guard(self):
         record, _status = self.retry_record()
         record["launchRequest"]["useSupervisor"] = True
         self.write_job(record)
-        request = {**self.manager_request("refresh_server_wait_guard"), "previousArmId": self.arm,
-                   "previousConfigHash": self.config_hash, "armId": str(uuid.uuid4()), "configHash": "b" * 64,
-                   "requiredIdleSeconds": 10}
+        request = self.guard_request()
         with mock.patch.object(agent, "_probe_process_identity", return_value="alive"):
-            reply = agent._dispatch(request, agent._lightweight_launcher())
+            reply = agent.refresh_server_wait_guard(request, launcher)
         self.assertEqual(reply["errorCode"], "GUARD_REFRESH_UNAVAILABLE")
         self.assertEqual(self.read_job(), record)
-        self.assertFalse(Path(agent._job_path(str(self.job_path().parent), agent._job_key(record["taskId"], request["armId"]))).exists())
+        self.assertIsNone(self.transferred_record(request))
+
+    def test_guard_parameter_edit_reconciles_a_start_between_preview_and_commit(self):
+        record = self.guarded_record()
+        # The UI saw waiting; the launch completed publishing its receipt under the task lock before save.
+        self.write_job({**record, "state": "starting", "pid": None, "startedAt": None, "processKey": None})
+        request = self.guard_request()
+        with mock.patch.object(agent, "_probe_process_identity", return_value="alive"):
+            adopted = agent.refresh_server_wait_guard(request, launcher)
+        self.assertTrue(adopted["guardAdopted"])
+        self.assertEqual(adopted["pid"], 42)
+        self.assertTrue(agent.resolve_server_wait_guard(self.guard_resolution(request, True), agent._lightweight_launcher())["guardResolved"])
+        self.write_exit(record, 0)
+        with mock.patch.object(agent, "_probe_process_identity", return_value="missing"), \
+                mock.patch.object(launcher, "launch_task") as launch, \
+                mock.patch.object(agent, "_monotonic", return_value=120.0):
+            idle = agent._new_idle_state()
+            idle["idleSince"]["GPU-free"] = 0.0
+            replacement = self.transferred_record(request)
+            self.assertFalse(agent._worker_iteration(replacement["jobKey"], str(self.job_path().parent), launcher, idle))
+            launch.assert_not_called()
+
+    def test_guard_abort_restores_prior_attempt_after_lost_write_reply(self):
+        record = self.guarded_record()
+        request = self.guard_request()
+        write_json = agent._write_json
+
+        def lose_reply_after_write(path, *args, **kwargs):
+            result = write_json(path, *args, **kwargs)
+            if Path(path) == self.job_path():
+                raise OSError("transport dropped the reply after retiring the old guard")
+            return result
+
+        with mock.patch.object(agent, "_probe_process_identity", return_value="alive"), \
+                mock.patch.object(agent, "_write_json", side_effect=lose_reply_after_write):
+            with self.assertRaisesRegex(OSError, "transport dropped the reply"):
+                agent.refresh_server_wait_guard(request, launcher)
+        self.assertTrue(self.read_job()["retryFinished"])
+        self.assertTrue(self.transferred_record(request)["guardRefreshPending"])
+        abort = self.guard_resolution(request, False)
+        self.assertTrue(agent.resolve_server_wait_guard(abort, agent._lightweight_launcher())["guardResolved"])
+        self.assertTrue(agent.resolve_server_wait_guard(abort, agent._lightweight_launcher())["guardResolved"])
+        self.assertFalse(self.read_job()["retryFinished"])
+        self.assertEqual(self.read_job()["processKey"], record["processKey"])
+        self.assertTrue(self.transferred_record(request)["guardRefreshAborted"])
+        with mock.patch.object(agent, "_probe_process_identity", return_value="alive"):
+            self.assertEqual(agent.refresh_server_wait_guard(request, launcher)["errorCode"], "GUARD_REFRESH_UNAVAILABLE")
+
+    def test_guard_abort_of_missing_wait_does_not_authorize_fresh_replacement(self):
+        self.job_path().parent.mkdir(mode=0o700)
+        request = self.guard_request()
+        aborted = agent.resolve_server_wait_guard(self.guard_resolution(request, False), agent._lightweight_launcher())
+        self.assertTrue(aborted["guardResolved"])
+        self.assertNotIn("restorePending", aborted)
+        self.assertFalse(self.job_path().exists())
+        self.assertTrue(self.transferred_record(request)["guardRefreshAborted"])
+
+    def test_reserved_guard_blocks_another_arm_until_registry_decision(self):
+        self.guarded_record()
+        request = self.guard_request()
+        with mock.patch.object(agent, "_probe_process_identity", return_value="alive"):
+            self.assertTrue(agent.refresh_server_wait_guard(request, launcher)["guardAdopted"])
+        unrelated = self.ensure_request(arm_id=str(uuid.uuid4()))
+        self.new_session.reset_mock()
+        result = agent.ensure_server_wait(unrelated, launcher, worker_source=b"worker-source")
+        self.assertEqual(result["errorCode"], "ACTIVE_SERVER_WAIT_EXISTS")
+        self.assertIsNone(self.transferred_record(unrelated))
+        self.new_session.assert_not_called()
+
+    def test_guard_refresh_checks_retry_range_and_launch_request_before_mutating_wait(self):
+        record = self.guarded_record()
+        request = self.guard_request()
+        request["retryBackoffSeconds"] = 86401
+        with self.assertRaisesRegex(agent._AgentError, "INVALID_REQUEST"):
+            agent.refresh_server_wait_guard(request, launcher)
+        request["retryBackoffSeconds"] = 86400
+        request["launchRequest"]["launch"]["cwd"] = "/outside-task-scope"
+        self.assertEqual(agent.refresh_server_wait_guard(request, launcher)["errorCode"], "GUARD_REFRESH_UNAVAILABLE")
+        self.assertEqual(self.read_job(), record)
+        self.assertIsNone(self.transferred_record(request))
+
+    def test_retry_backoff_accepts_the_shared_range_and_honors_the_base(self):
+        for base in (0, 300, 600, 3600, 3601, 86400):
+            with self.subTest(base=base):
+                common = agent._validate_manager_request(self.ensure_request(retryBackoffSeconds=base))
+                self.assertEqual(common["retryBackoffSeconds"], base)
+                record = agent._base_record(common, {})
+                with mock.patch.object(agent.time, "time", return_value=1000):
+                    agent._prepare_retry(record, None)
+                    self.assertEqual(record["nextRetryAtEpoch"], 1000 + base if base else 0)
+                    record["retryCount"] = 99
+                    agent._prepare_retry(record, None)
+                    self.assertEqual(record["nextRetryAtEpoch"], 1000 + 86400 if base else 0)
+        for invalid in (-1, 86401):
+            with self.assertRaisesRegex(agent._AgentError, "INVALID_REQUEST"):
+                agent._validate_manager_request(self.ensure_request(retryBackoffSeconds=invalid))
 
     def test_completed_status_stops_automatic_retry(self):
         record, status_file = self.retry_record()

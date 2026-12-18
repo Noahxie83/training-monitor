@@ -47,9 +47,9 @@ async function reconcileMonitor(registry: Registry, transports: Map<string, Part
   const directory = await mkdtemp(path.join(os.tmpdir(), 'monitor-reconcile-audit-'));
   const observedAt = '2026-11-26T00:00:00Z';
   const clock = () => Date.parse(observedAt);
-  const store = await openStore({ directory, now: clock });
   const registrySaver = vi.fn(async (next: Registry) => (registry = { ...next, revision: registry.revision + 1 }));
-  const api = createProductionApi({
+  let store = await openStore({ directory, now: clock });
+  const createApi = () => createProductionApi({
     store, clock, registrySaver, registryProvider: async () => registry,
     transportProvider: (host) => ({
       probeHost: async () => ({ hostId: host.hostId, connection: 'connected', scanComplete: true,
@@ -59,9 +59,22 @@ async function reconcileMonitor(registry: Registry, transports: Map<string, Part
       ...transports.get(host.hostId),
     } as Transport),
   });
+  let api = createApi();
   api.setCollectionPaused(true);
   await api.start();
-  return { api, store, registrySaver, async close() { await api.stop(); await rm(directory, { recursive: true, force: true }); } };
+  return {
+    get api() { return api; },
+    get store() { return store; },
+    registrySaver,
+    async reopen() {
+      await api.stop();
+      store = await openStore({ directory, now: clock });
+      api = createApi();
+      api.setCollectionPaused(true);
+      await api.start();
+    },
+    async close() { await api.stop(); await rm(directory, { recursive: true, force: true }); },
+  };
 }
 
 describe('registry cancellation recovery', () => {
@@ -76,7 +89,7 @@ describe('registry cancellation recovery', () => {
       autoStart: { ...taskA!.autoStart!, launch: { ...taskA!.autoStart!.launch, logSourceId: 'log-b' } } });
     const cancelToken = '0aea33c4-9014-4dd1-abcb-0fcb55360f66';
     let state: ServerWaitResult['state'] = 'waiting';
-    const restore = vi.fn(async () => { state = 'waiting'; return waitReply(taskA!, hash, state); });
+    const restore = vi.fn(async () => { state = 'waiting'; return { ...waitReply(taskA!, hash, state), restoreAcknowledged: true as const }; });
     const test = await reconcileMonitor(registry, new Map<string, Partial<Transport>>([
       [hostA!.hostId, {
         getServerWait: async () => waitReply(taskA!, hash, state),
@@ -96,9 +109,60 @@ describe('registry cancellation recovery', () => {
       });
       expect(test.registrySaver).not.toHaveBeenCalled();
       expect(restore).toHaveBeenCalledWith(taskA, hash, cancelToken, expect.any(AbortSignal));
+      expect(await test.store.getWaitIntents!()).toEqual([]);
       await test.api.requestRefresh({ hostId: hostA!.hostId });
       expect((await test.api.getSnapshot()).tasks.find(task => task.taskId === taskA!.taskId)?.autoStart)
         .toMatchObject({ phase: 'waiting', errorCode: null, remoteConfirmed: true, armId: taskA!.autoStart!.armId });
+    } finally { await test.close(); }
+  });
+
+  it('persists an unacknowledged compensating restore and replays the original token after restart', async () => {
+    const registry = makeRegistry();
+    const host = registry.hosts[0]!;
+    const task = registry.tasks[0]!;
+    const configHash = launchConfigHash(host, task);
+    const cancelToken = '0aea33c4-9014-4dd1-abcb-0fcb55360f66';
+    registry.hosts.push({ ...host, hostId: 'host-b', target: { kind: 'ssh', alias: 'other' } });
+    registry.tasks.push({ ...task, taskId: 'task-b', hostId: 'host-b',
+      sources: [{ ...task.sources[0]!, sourceId: 'log-b' }],
+      autoStart: { ...task.autoStart!, launch: { ...task.autoStart!.launch, logSourceId: 'log-b' } } });
+    let state: ServerWaitResult['state'] = 'waiting';
+    const restore = vi.fn<NonNullable<Transport['restoreServerWait']>>()
+      .mockResolvedValueOnce({ ...waitReply(task, configHash, 'failed'), errorCode: 'STATE_DISK_SPACE_LOW' })
+      .mockRejectedValueOnce(new Error('HOST_OFFLINE'))
+      .mockImplementation(async () => {
+        state = 'waiting';
+        return { ...waitReply(task, configHash, state), restoreAcknowledged: true };
+      });
+    const ensure = vi.fn();
+    const test = await reconcileMonitor(registry, new Map<string, Partial<Transport>>([
+      [host.hostId, {
+        getServerWait: async () => waitReply(task, configHash, state), ensureServerWait: ensure, restoreServerWait: restore,
+        cancelServerWait: async () => {
+          state = 'cancelled';
+          return { ...waitReply(task, configHash, state), cancelToken, cancelledWait: true };
+        },
+      }],
+      ['host-b', { cancelServerWait: vi.fn().mockRejectedValue(new Error('HOST_OFFLINE')) }],
+    ]));
+    try {
+      await expect(test.api.saveRegistry({ ...registry, tasks: [] })).rejects.toMatchObject({
+        code: 'HOST_UNREACHABLE_RECONCILE', errorParams: { taskCount: 1, unresolvedRestoreCount: 1 },
+        affectedTasks: [expect.objectContaining({ taskId: 'task-b' })],
+        unresolvedRestores: [expect.objectContaining({ hostId: host.hostId, taskId: task.taskId, configHash, cancelToken })],
+      });
+      expect(state).toBe('cancelled');
+      await test.reopen();
+      expect(await test.store.getWaitIntents!(host.hostId)).toMatchObject([{ kind: 'restore', item: { configHash, cancelToken } }]);
+      await test.api.requestRefresh({ hostId: host.hostId });
+      expect((await test.api.getSnapshot()).tasks[0]?.autoStart).toMatchObject({ remoteConfirmed: false, errorCode: 'SERVER_WAIT_RESTORE_UNRESOLVED' });
+      await test.api.requestRefresh({ hostId: host.hostId });
+      expect((await test.api.getSnapshot()).tasks[0]?.autoStart).toMatchObject({ phase: 'waiting', remoteConfirmed: true });
+      expect(await test.store.getWaitIntents!()).toEqual([]);
+      expect(restore).toHaveBeenCalledTimes(3);
+      for (const [restored, hash, token] of restore.mock.calls) expect([restored.taskId, hash, token]).toEqual([task.taskId, configHash, cancelToken]);
+      expect(test.registrySaver).not.toHaveBeenCalled();
+      expect(ensure).not.toHaveBeenCalled();
     } finally { await test.close(); }
   });
 
@@ -119,6 +183,7 @@ describe('registry cancellation recovery', () => {
       next.tasks[0]!.autoStart!.enabled = false;
       await expect(test.api.saveRegistry(next, { forceLocal: true })).rejects.toThrow('REGISTRY_WRITE_FAILED');
       expect(await test.store.getPendingRemoteCancels!(host!.hostId)).toEqual([]);
+      expect(await test.store.getWaitIntents!()).toEqual([]);
       expect(cancel).toHaveBeenCalledOnce();
       expect((await test.api.getRegistry()).tasks[0]!.autoStart).toEqual(task!.autoStart);
 
@@ -130,6 +195,71 @@ describe('registry cancellation recovery', () => {
       expect(cancel).toHaveBeenCalledOnce();
       expect(await test.store.getPendingRemoteCancels!(host!.hostId)).toEqual([]);
       expect((await test.api.getSnapshot()).tasks[0]!.autoStart).toMatchObject({ phase: 'waiting', errorCode: null });
+    } finally { await test.close(); }
+  });
+
+  it('aborts before committing a forced save if cancellation staging hits SQLITE_BUSY and restores earlier cancellations', async () => {
+    const registry = makeRegistry();
+    const host = registry.hosts[0]!;
+    const task = registry.tasks[0]!;
+    const configHash = launchConfigHash(host, task);
+    registry.hosts.push({ ...host, hostId: 'host-b', target: { kind: 'ssh', alias: 'other' } });
+    registry.tasks.push({ ...task, taskId: 'task-b', hostId: 'host-b',
+      sources: [{ ...task.sources[0]!, sourceId: 'log-b' }],
+      autoStart: { ...task.autoStart!, launch: { ...task.autoStart!.launch, logSourceId: 'log-b' } } });
+    const restore = vi.fn(async () => ({ ...waitReply(task, configHash, 'waiting'), restoreAcknowledged: true as const }));
+    const test = await reconcileMonitor(registry, new Map<string, Partial<Transport>>([
+      [host.hostId, { cancelServerWait: async () => ({ ...waitReply(task, configHash, 'cancelled'),
+        cancelToken: '0aea33c4-9014-4dd1-abcb-0fcb55360f66' }), restoreServerWait: restore }],
+      ['host-b', { cancelServerWait: vi.fn().mockRejectedValue(new Error('HOST_OFFLINE')) }],
+    ]));
+    try {
+      const persist = test.store.saveWaitIntents!.bind(test.store);
+      vi.spyOn(test.store, 'saveWaitIntents').mockImplementation(intents => {
+        if (intents.some(intent => intent.kind === 'staged-cancel')) return Promise.reject(new Error('SQLITE_BUSY'));
+        return persist(intents);
+      });
+      await expect(test.api.saveRegistry({ ...registry, tasks: [] }, { forceLocal: true })).rejects.toThrow('SQLITE_BUSY');
+      expect(test.registrySaver).not.toHaveBeenCalled();
+      expect(restore).toHaveBeenCalledOnce();
+      expect(await test.api.getRegistry()).toEqual(registry);
+      expect(await test.store.getPendingRemoteCancels!(host.hostId)).toEqual([]);
+      expect(await test.store.getWaitIntents!()).toEqual([]);
+    } finally { await test.close(); }
+  });
+
+  it('promotes a committed SQLite cancellation after restart between registry save and queue promotion', async () => {
+    const registry = makeRegistry();
+    const host = registry.hosts[0]!;
+    const task = registry.tasks[0]!;
+    const configHash = launchConfigHash(host, task);
+    const cancel = vi.fn<NonNullable<Transport['cancelServerWait']>>()
+      .mockRejectedValueOnce(new Error('HOST_OFFLINE'))
+      .mockResolvedValue(waitReply(task, configHash, 'cancelled'));
+    const test = await reconcileMonitor(registry, new Map([[host.hostId, { cancelServerWait: cancel }]]));
+    try {
+      const save = test.registrySaver.getMockImplementation()!;
+      test.registrySaver.mockImplementationOnce(async next => {
+        expect(await test.store.getPendingRemoteCancels!(host.hostId)).toEqual([]);
+        expect(await test.store.getWaitIntents!()).toMatchObject([{ kind: 'staged-cancel', item: { configHash, targetRevision: 2 } }]);
+        return save(next);
+      });
+      const promote = vi.spyOn(test.store, 'promoteStagedCancel').mockRejectedValue(new Error('SQLITE_BUSY'));
+      const next = structuredClone(registry);
+      next.tasks[0]!.autoStart!.enabled = false;
+      await expect(test.api.saveRegistry(next, { forceLocal: true })).resolves.toMatchObject({ revision: 2 });
+      expect(promote).toHaveBeenCalledOnce();
+      expect(await test.store.getPendingRemoteCancels!(host.hostId)).toEqual([]);
+      expect(await test.store.getWaitIntents!()).toHaveLength(1);
+
+      await test.reopen();
+      expect(await test.store.getWaitIntents!()).toEqual([]);
+      expect(await test.store.getPendingRemoteCancels!(host.hostId)).toMatchObject([{ taskId: task.taskId, configHash, targetRevision: 2 }]);
+      await test.api.requestRefresh({ hostId: host.hostId });
+      expect(cancel).toHaveBeenCalledTimes(2);
+      expect(cancel.mock.calls[1]?.[3]).toMatchObject({ stateDir: host.stateDir, hostAllowedRoots: host.allowedRoots });
+      expect(await test.store.getWaitIntents!()).toEqual([]);
+      expect(await test.store.getPendingRemoteCancels!(host.hostId)).toEqual([]);
     } finally { await test.close(); }
   });
 });

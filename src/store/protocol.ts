@@ -1,4 +1,4 @@
-import type { PendingRemoteCancel } from '../launch/reconcile';
+import type { PendingRemoteCancel, WaitReconcileIntent } from '../launch/reconcile';
 import type {
   CursorState,
   HostSnapshot,
@@ -65,6 +65,10 @@ export interface StoreClient {
   enqueueRemoteCancel?(item: PendingRemoteCancel): Promise<void>;
   getPendingRemoteCancels?(hostId: string): Promise<PendingRemoteCancel[]>;
   deleteRemoteCancel?(item: PendingRemoteCancel): Promise<void>;
+  saveWaitIntents?(intents: WaitReconcileIntent[]): Promise<void>;
+  getWaitIntents?(hostId?: string): Promise<WaitReconcileIntent[]>;
+  deleteWaitIntent?(intent: WaitReconcileIntent): Promise<void>;
+  promoteStagedCancel?(intent: Extract<WaitReconcileIntent, { kind: 'staged-cancel' }>): Promise<void>;
   getCursor(sourceId: string): Promise<CursorState | null>;
   registerSource(sourceId: string, observation: SourceObservation, taskId: string): Promise<CursorState>;
   saveObservation(observation: PersistedObservation): Promise<void>;
@@ -92,6 +96,10 @@ export type StoreOperation =
   | { method: 'enqueueRemoteCancel'; args: [PendingRemoteCancel] }
   | { method: 'getPendingRemoteCancels'; args: [string] }
   | { method: 'deleteRemoteCancel'; args: [PendingRemoteCancel] }
+  | { method: 'saveWaitIntents'; args: [WaitReconcileIntent[]] }
+  | { method: 'getWaitIntents'; args: [string?] }
+  | { method: 'deleteWaitIntent'; args: [WaitReconcileIntent] }
+  | { method: 'promoteStagedCancel'; args: [Extract<WaitReconcileIntent, { kind: 'staged-cancel' }>] }
   | { method: 'getCursor'; args: [string] }
   | { method: 'registerSource'; args: [string, SourceObservation, string] }
   | { method: 'saveObservation'; args: [PersistedObservation] }

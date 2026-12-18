@@ -19,6 +19,7 @@ import type {
   LogEvent,
   LogSourceSnapshot,
   Preferences,
+  PreferencesPatch,
   Registry,
   ResourceMetric,
   SaveRegistryOptions,
@@ -134,8 +135,11 @@ export function validateGroupId(value: unknown, code = 'INVALID_GROUP_ID'): stri
   return groupId;
 }
 
-export function validateTaskId(value: unknown, code = 'INVALID_TASK_ID'): string {
-  if (typeof value !== 'string' || value.length > 1024 || !value.trim() || CONTROL_CHARS.test(value) || /[\uD800-\uDFFF]/u.test(value)) {
+/** Opaque UTF-8 identifiers. Path-like dot components are reserved for legacy lookup. */
+export function validateTaskId(value: unknown, code = 'INVALID_TASK_ID', legacyTaskIds?: ReadonlySet<string> | true): string {
+  if (typeof value === 'string' && value && (legacyTaskIds === true ? [...value].length <= 1024 && !/[\u0000\uD800-\uDFFF]/u.test(value) : legacyTaskIds?.has(value))) return value;
+  if (typeof value !== 'string' || [...value].length > 1024 || !value || /^\p{White_Space}+$/u.test(value) ||
+      /[\p{Cc}\uD800-\uDFFF]/u.test(value) || value.split(/[/\\]/).some(part => part === '.' || part === '..')) {
     throw new TypeError(code);
   }
   return value;
@@ -146,7 +150,7 @@ export function validateAlertId(value: unknown): string {
   return value;
 }
 
-export function validateSaveRegistryOptions(value: unknown): SaveRegistryOptions {
+export function validateSaveRegistryOptions(value: unknown, legacyTaskIds?: ReadonlySet<string> | true): SaveRegistryOptions {
   const code = 'INVALID_SAVE_REGISTRY_OPTIONS';
   const options = object(value, code);
   exact(options, ['forceLocal', 'guardRefreshTaskIds'], code);
@@ -154,7 +158,7 @@ export function validateSaveRegistryOptions(value: unknown): SaveRegistryOptions
   if (forceLocal !== undefined && typeof forceLocal !== 'boolean') throw new TypeError(code);
   if (guardRefreshTaskIds === undefined) return forceLocal === undefined ? {} : { forceLocal };
   if (!Array.isArray(guardRefreshTaskIds) || guardRefreshTaskIds.length > 1024) throw new TypeError(code);
-  const taskIds = Array.from(guardRefreshTaskIds, id => validateTaskId(id, code));
+  const taskIds = Array.from(guardRefreshTaskIds, id => validateTaskId(id, code, legacyTaskIds));
   if (new Set(taskIds).size !== taskIds.length) throw new TypeError(code);
   return { ...(forceLocal === undefined ? {} : { forceLocal }), guardRefreshTaskIds: taskIds };
 }
@@ -304,7 +308,10 @@ function validateCustomPatterns(value: unknown): CustomPatternConfig {
   return result;
 }
 
-export function validateRegistry(value: unknown): Registry {
+export function validateRegistry(
+  value: unknown,
+  legacyTaskIds?: ReadonlySet<string> | true,
+): Registry {
   const root = object(value, 'INVALID_REGISTRY');
   exact(root, ['version', 'revision', 'hosts', 'tasks'], 'INVALID_REGISTRY');
   if (root.version !== 2 || !Number.isSafeInteger(root.revision) || (root.revision as number) < 0 || !Array.isArray(root.hosts) || !Array.isArray(root.tasks)) throw new TypeError('INVALID_REGISTRY');
@@ -366,6 +373,7 @@ export function validateRegistry(value: unknown): Registry {
     if (task.customPatterns !== undefined) {
       validateCustomPatterns(task.customPatterns);
     }
+    if (legacyTaskIds !== true && !legacyTaskIds?.has(task.taskId)) validateTaskId(task.taskId, 'INVALID_REGISTRY');
     if (seenTaskIds.has(task.taskId)) throw new TypeError('DUPLICATE_ID'); seenTaskIds.add(task.taskId);
     const parentHost = hostMap.get(task.hostId)!;
     const allowWin = parentHost.target.kind === 'local';
@@ -921,13 +929,17 @@ function validateWindowBounds(value: unknown): WindowBounds {
 
 export function validatePreferences(value: unknown): Preferences {
   const p = object(value, 'INVALID_PREFERENCES');
-  exact(p, ['theme', 'locale', 'minimizeToTrayOnClose', 'launchAtLogin', 'windowBounds', 'sidebarViewMode', 'groupProgressModes', 'alerts'], 'INVALID_PREFERENCES');
+  exact(p, ['revision', 'theme', 'locale', 'minimizeToTrayOnClose', 'launchAtLogin', 'windowBounds', 'sidebarViewMode', 'groupProgressModes', 'alerts'], 'INVALID_PREFERENCES');
   if (!enumIs(p.theme, ['system', 'light', 'dark'])) throw new TypeError('INVALID_PREFERENCES');
   if (p.locale !== undefined && !enumIs(p.locale, ['zh-CN', 'en-US'])) throw new TypeError('INVALID_PREFERENCES');
   if (p.minimizeToTrayOnClose !== undefined && typeof p.minimizeToTrayOnClose !== 'boolean') throw new TypeError('INVALID_PREFERENCES');
   if (p.launchAtLogin !== undefined && typeof p.launchAtLogin !== 'boolean') throw new TypeError('INVALID_PREFERENCES');
   if (p.sidebarViewMode !== undefined && p.sidebarViewMode !== 'host' && p.sidebarViewMode !== 'group') throw new TypeError('INVALID_PREFERENCES');
   const result: Preferences = { theme: p.theme as Preferences['theme'] };
+  if (p.revision !== undefined) {
+    if (!Number.isSafeInteger(p.revision) || Number(p.revision) < 0) throw new TypeError('INVALID_PREFERENCES');
+    result.revision = Number(p.revision);
+  }
   if (p.locale !== undefined) result.locale = p.locale as Preferences['locale'];
   if (p.minimizeToTrayOnClose !== undefined) result.minimizeToTrayOnClose = p.minimizeToTrayOnClose;
   if (p.launchAtLogin !== undefined) result.launchAtLogin = p.launchAtLogin;
@@ -956,6 +968,42 @@ export function validatePreferences(value: unknown): Preferences {
   }
   if (p.alerts !== undefined) result.alerts = validateAlertPreferences(p.alerts);
   return result;
+}
+
+export function validatePreferencesPatch(value: unknown): PreferencesPatch {
+  const patch = object(value, 'INVALID_PREFERENCES');
+  if (Object.hasOwn(patch, 'revision')) throw new TypeError('INVALID_PREFERENCES');
+  const { groupProgressModesPatch, ...fields } = patch;
+  const { theme, ...validated } = validatePreferences({ theme: 'system', ...fields });
+  const result: PreferencesPatch = { ...validated, ...(Object.hasOwn(fields, 'theme') ? { theme } : {}) };
+  if (groupProgressModesPatch !== undefined) {
+    const modes = object(groupProgressModesPatch, 'INVALID_PREFERENCES');
+    if (![null, Object.prototype].includes(Object.getPrototypeOf(modes))) throw new TypeError('INVALID_PREFERENCES');
+    const changes: Record<string, GroupProgressMode | null> = Object.create(null);
+    for (const [id, mode] of Object.entries(modes)) {
+      if (validateGroupId(id, 'INVALID_PREFERENCES') !== id || (mode !== null && !enumIs(mode, GROUP_PROGRESS_MODES))) {
+        throw new TypeError('INVALID_PREFERENCES');
+      }
+      changes[id] = mode as GroupProgressMode | null;
+    }
+    result.groupProgressModesPatch = changes;
+  }
+  return result;
+}
+
+/** Apply validated field updates and group-key edits against the latest preferences. */
+export function mergePreferences(current: Preferences, patch: PreferencesPatch): Preferences {
+  const { groupProgressModesPatch, ...fields } = validatePreferencesPatch(patch);
+  const merged = { ...current, ...fields };
+  if (groupProgressModesPatch !== undefined) {
+    const modes: Record<string, GroupProgressMode> = Object.assign(Object.create(null), merged.groupProgressModes);
+    for (const [id, mode] of Object.entries(groupProgressModesPatch)) {
+      if (mode === null) delete modes[id];
+      else modes[id] = mode;
+    }
+    merged.groupProgressModes = modes;
+  }
+  return validatePreferences(merged);
 }
 
 export function validateRefreshScope(value: unknown): { hostId?: string; taskId?: string } {

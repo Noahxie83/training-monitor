@@ -208,6 +208,9 @@ export interface ServerWaitResult {
   cancelToken?: string;
   restorePending?: true;
   guardAdopted?: true;
+  guardReplaced?: true;
+  guardResolved?: true;
+  restoreAcknowledged?: true;
 }
 
 export interface ServerWaitCancelScope {
@@ -228,7 +231,12 @@ export interface Transport {
   cancelServerWait?(task: TaskRegistration, configHash: string, signal: AbortSignal, originalScope?: ServerWaitCancelScope): Promise<ServerWaitResult>;
   cancelServerWaits?(items: ServerWaitCancelItem[], signal: AbortSignal): Promise<Map<string, ServerWaitResult>>;
   restoreServerWait?(task: TaskRegistration, configHash: string, cancelToken: string, signal: AbortSignal): Promise<ServerWaitResult>;
-  refreshServerWaitGuard?(previous: ServerWaitCancelItem, next: ServerWaitCancelItem, signal: AbortSignal): Promise<ServerWaitResult>;
+  refreshServerWaitGuard?(previous: ServerWaitCancelItem, next: ServerWaitCancelItem, signal: AbortSignal, options?: {
+    allowIdleReplacement?: boolean;
+    rearmFinished?: boolean;
+  }): Promise<ServerWaitResult>;
+  resolveServerWaitGuard?(previous: ServerWaitCancelItem, next: ServerWaitCancelItem, commit: boolean, signal: AbortSignal,
+    originalScope?: ServerWaitCancelScope): Promise<ServerWaitResult>;
   checkTaskStopped?(task: TaskRegistration, signal: AbortSignal): Promise<{ scanComplete: boolean; running: boolean; errorCode: string | null }>;
   launchTask?(task: TaskRegistration, armId: string, configHash: string, signal: AbortSignal, options?: { restart?: boolean }): Promise<LaunchResult>;
   discoverProcesses?(signal: AbortSignal): Promise<DiscoveredProcess[]>;

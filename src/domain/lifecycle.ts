@@ -39,6 +39,8 @@ export interface TaskEvidence {
   /** Whether log-only tracking observed active log growth or recent training records. */
   logOnlyActive?: boolean;
   logRunRestarted?: boolean;
+  /** The remote agent confirmed that a new training attempt is starting. */
+  confirmedStarting?: boolean;
 }
 
 const TERMINAL_ERROR_PATTERNS: { re: RegExp; label: string }[] = [
@@ -179,7 +181,7 @@ export function projectTask(previous: TaskSnapshot | null, input: TaskEvidence):
   const { task, taskObservation, hostObservation, observedAt } = input;
   const procs = taskObservation.scanComplete ? (taskObservation.processes || []) : [];
   const sameTask = previous?.taskId === task.taskId && previous.hostId === task.hostId;
-  const terminalPrevious = sameTask &&
+  const terminalPrevious = sameTask && !input.confirmedStarting &&
     (previous.lifecycle === "completed" || previous.lifecycle === "failed") ? previous : null;
 
   const obsTime = parseIsoMs(observedAt);
@@ -210,7 +212,7 @@ export function projectTask(previous: TaskSnapshot | null, input: TaskEvidence):
         registered.sourceId === source.sourceId && registered.kind === "log"))) &&
     taskObservation.taskId === task.taskId && taskObservation.hostId === task.hostId &&
     taskObservation.freshness === "fresh" && taskTimeValid;
-  if (!hostSuccess || (!taskProcessScanComplete && !logOnlyObserved)) {
+  if (!hostSuccess || (!taskProcessScanComplete && !logOnlyObserved && !input.confirmedStarting)) {
     const previousRun = previous?.currentRun;
     const priorContextValid = !!previous &&
       previous.taskId === task.taskId && previous.hostId === task.hostId &&
@@ -387,7 +389,7 @@ export function projectTask(previous: TaskSnapshot | null, input: TaskEvidence):
   const authoritativeExit = typeof input.managedExitCode === "number" && Number.isSafeInteger(input.managedExitCode);
   // A finished or disappeared attempt can leave recent output in the log tail.
   const previousLogRun = attributed.attributionConfidence === "log_only" && !input.logRunRestarted &&
-    (terminalPrevious || authoritativeExit || input.managedExitPending);
+    (terminalPrevious || authoritativeExit || input.managedExitPending || input.confirmedStarting);
   const attributionConfidence: AttributionConfidence = previousLogRun ? "none" : attributed.attributionConfidence;
 
   const mainInstance: ProcessInstance | null =
@@ -431,7 +433,7 @@ export function projectTask(previous: TaskSnapshot | null, input: TaskEvidence):
   let exitCode: number | null = null;
   let terminalSummary: string | null = null;
   let preservingTerminal = false;
-  const previousRunExited = sameTask && (terminalPrevious || (authoritativeExit && previous.currentRun) || previous.lifecycle === "running" ||
+  const previousRunExited = sameTask && !input.confirmedStarting && (terminalPrevious || (authoritativeExit && previous.currentRun) || previous.lifecycle === "running" ||
     previous.lifecycle === "unconfirmed" || previous.lifecycle === "stopped_unconfirmed");
 
   if (mainInstance) {
@@ -453,6 +455,10 @@ export function projectTask(previous: TaskSnapshot | null, input: TaskEvidence):
     lifecycle = "unconfirmed";
     confidence = "low";
     reason = "Previously queued process remains visible, but its linked waiting record is stale; preserving prior status time as stale";
+  } else if (input.confirmedStarting) {
+    lifecycle = "not_observed";
+    confidence = "high";
+    reason = "The server is starting a new training attempt";
   } else if (previousRunExited && authoritativeExit && (!terminalPrevious || terminalPrevious.exitCode !== input.managedExitCode)) {
     ({ lifecycle, confidence, reason, exitCode, terminalSummary } = inferTerminalStateFromExit(previous!, input.managedExitCode, input.tailLogLines));
   } else if (terminalPrevious) {

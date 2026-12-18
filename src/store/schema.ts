@@ -119,6 +119,12 @@ function ensureBaseTables(db: DatabaseSync): void {
       payload_json TEXT NOT NULL,
       PRIMARY KEY (host_id, task_id, arm_id, config_hash)
     );
+    CREATE TABLE IF NOT EXISTS wait_reconcile_intents (
+      intent_key TEXT PRIMARY KEY,
+      host_id TEXT NOT NULL,
+      payload_json TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS wait_reconcile_intents_host ON wait_reconcile_intents(host_id);
     CREATE TABLE IF NOT EXISTS observation_snapshot (
       task_id TEXT PRIMARY KEY,
       snapshot_json TEXT NOT NULL

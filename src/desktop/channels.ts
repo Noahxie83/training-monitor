@@ -11,6 +11,7 @@ export const CHANNELS = Object.freeze({
   saveRegistry: 'monitor:save-registry',
   getPrefs: 'monitor:get-preferences',
   savePrefs: 'monitor:save-preferences',
+  patchPreferences: 'desktop:patch-preferences',
   copy: 'monitor:copy-registered-path',
   metricSeries: 'monitor:get-metric-series',
   gpuSeries: 'monitor:get-gpu-series',

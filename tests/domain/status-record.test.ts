@@ -44,6 +44,38 @@ describe('last reported progress after a task exits', () => {
     const supervisor = { ...inferred, exitCode: 0 };
     expect(projectStatusRecord(supervisor, f.task, f.host, f.observation, inferred)).toBe(supervisor);
   });
+  it.each(['failed', 'completed'])('projects a newer %s status record independently of the old managed exit', status => {
+    const previous = { ...fixture({ status: 'completed', step: 25 }).project(),
+      exitCode: 0, terminalSummary: 'old attempt completed' };
+    const f = fixture({ pid: 43, startTicks: '200', status, step: 10, updated_at: '2026-11-15T11:58:00Z' });
+    const preserved = projectTask(previous, { task: f.task, hostObservation: f.host, taskObservation: f.observation,
+      observedAt: f.observation.observedAt!, managedExitCode: 0 });
+    expect(preserved).toMatchObject({ lifecycle: 'completed', exitCode: 0, currentRun: previous.currentRun });
+    const newer = projectStatusRecord(preserved, f.task, f.host, f.observation, previous);
+    expect(newer).toMatchObject({ lifecycle: status, statusObservedAt: '2026-11-15T11:58:00.000Z', currentRun: {
+      mainProcessKey: { hostBootId: 'boot', pid: 43, startTicks: '200' },
+    }, progress: { lastStepIndex: 10 } });
+    expect(newer).not.toHaveProperty('exitCode');
+    expect(newer).not.toHaveProperty('terminalSummary');
+    expect(newer.progress.runId).not.toBe(previous.progress.runId);
+    expect(() => validateTaskSnapshot(newer)).not.toThrow();
+  });
+  it('keeps the supervisor result for the matching run and ignores stale records from other runs', () => {
+    const previous = { ...fixture({ status: 'completed' }).project(), exitCode: 0 };
+    const statuses = [
+      { pid: 42, startTicks: '100', updated_at: '2026-11-15T11:59:00Z' },
+      { pid: 43, startTicks: '99', updated_at: '2026-11-15T11:59:00Z' },
+      { pid: 43, startTicks: '200', updated_at: '2026-11-15T10:59:00Z' },
+    ];
+    for (const record of statuses) {
+      const f = fixture(record);
+      expect(projectStatusRecord(previous, f.task, f.host, f.observation, previous)).toBe(previous);
+    }
+    const reusedPid = fixture({ pid: 42, startTicks: '200', updated_at: '2026-11-15T11:58:00Z' });
+    expect(projectStatusRecord(previous, reusedPid.task, reusedPid.host, reusedPid.observation)).toMatchObject({
+      lifecycle: 'failed', currentRun: { mainProcessKey: { pid: 42, startTicks: '200' } },
+    });
+  });
   it('does not let an old failure override a visible replacement process', () => {
     const f = fixture();
     f.observation.processes.push({ key: { hostBootId: 'boot', pid: 84, startTicks: '200' }, role: 'unknown', cwd: '/run', scriptEntry: '/run/start.py', observedAt: f.observation.observedAt!, roleEvidence: 'exact_script_entry', directWriterSourceIds: [], writerEvidenceComplete: true, evidenceComplete: true, interpreterFlags: [] });

@@ -1,8 +1,8 @@
 import { mkdir, open, readFile, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import type { ConfigRecoveryNotice, Preferences, WindowBounds } from '../shared/contracts';
-import { validatePreferences } from '../shared/validate';
+import type { ConfigRecoveryNotice, Preferences, PreferencesPatch, WindowBounds } from '../shared/contracts';
+import { mergePreferences, validatePreferences, validatePreferencesPatch } from '../shared/validate';
 import { backUpCorruptConfig, ConfigRecoveryDeclined, type ConfigRecoveryOptions } from './recovery';
 
 export type PreferencesStoreOptions = ConfigRecoveryOptions;
@@ -10,6 +10,7 @@ export type PreferencesStoreOptions = ConfigRecoveryOptions;
 export interface PreferencesStore {
   load(): Promise<Preferences>;
   save(value: Preferences): Promise<Preferences>;
+  patch(value: PreferencesPatch): Promise<Preferences>;
   saveWindowBounds(kind: keyof NonNullable<Preferences['windowBounds']>, bounds: WindowBounds): Promise<void>;
   flush(): Promise<void>;
   getRecoveryNotice(): ConfigRecoveryNotice | null;
@@ -51,6 +52,7 @@ export function migratePreferences(raw: unknown): Preferences {
     throw new Error('PREFERENCES_INVALID');
   }
   const migrated: Preferences = { theme };
+  if (Number.isSafeInteger(row.revision) && Number(row.revision) >= 0) migrated.revision = Number(row.revision);
   if (row.locale === 'zh-CN' || row.locale === 'en-US') {
     migrated.locale = row.locale;
   }
@@ -169,8 +171,16 @@ export function createPreferencesStore(userDataDirectory: string, options: Prefe
         throw new Error('PREFERENCES_INVALID');
       }
       return enqueue(async () => {
-        const windowBounds = preferences.windowBounds ?? (await load()).windowBounds;
-        return write(windowBounds ? { ...preferences, windowBounds } : preferences);
+        const current = await load();
+        const windowBounds = preferences.windowBounds ?? current.windowBounds;
+        return write({ ...preferences, ...(windowBounds ? { windowBounds } : {}), revision: (current.revision ?? 0) + 1 });
+      });
+    },
+    patch(value) {
+      const patch = validatePreferencesPatch(value);
+      return enqueue(async () => {
+        const current = await load();
+        return write({ ...mergePreferences(current, patch), revision: (current.revision ?? 0) + 1 });
       });
     },
     saveWindowBounds(kind, bounds) {

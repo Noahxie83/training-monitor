@@ -468,6 +468,8 @@ export type SidebarViewMode = 'host' | 'group';
 export type GroupProgressMode = 'auto' | 'sum' | 'max' | 'tasks';
 
 export interface Preferences {
+  /** Monotonic revision of user preference writes, absent in older files. */
+  revision?: number;
   theme: 'system' | 'light' | 'dark';
   locale?: 'zh-CN' | 'en-US';
   minimizeToTrayOnClose?: boolean;
@@ -477,6 +479,11 @@ export interface Preferences {
   groupProgressModes?: Record<string, GroupProgressMode>;
   alerts?: AlertPreferences;
 }
+
+export type PreferencesPatch = Partial<Omit<Preferences, 'revision'>> & {
+  /** Set a group's mode or delete its key, atomically with other fields. */
+  groupProgressModesPatch?: Record<string, GroupProgressMode | null>;
+};
 
 export interface DiscoveredSshHost {
   alias: string;
@@ -569,6 +576,7 @@ export interface HostSeriesPoint {
 
 export interface SaveRegistryOptions {
   forceLocal?: boolean;
+  /** Require live-attempt adoption for these tasks. The saved arm stays unchanged on a confirmed skip. */
   guardRefreshTaskIds?: string[];
 }
 

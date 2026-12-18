@@ -1,7 +1,7 @@
 import { RECENT_ALERT_LIMIT, type DesktopApi, type MonitorApi, type MonitorSnapshot, type MonitorUpdate } from '../shared/api';
 import type { AlertEvent, Registry, Preferences, LogEvent } from '../shared/contracts';
 import { demoSnapshot } from './fixtures';
-import { validateAlertId, validateRegistry, validateSaveRegistryOptions, validateTaskId } from '../shared/validate';
+import { mergePreferences, validateAlertId, validatePreferences, validateRegistry, validateSaveRegistryOptions, validateTaskId } from '../shared/validate';
 import { PAGE_EVENT_LIMIT, PAGE_TEXT_BUDGET_BYTES } from '../shared/budgets';
 import { projectRegistrySnapshot } from '../shared/registry-snapshot';
 
@@ -114,9 +114,9 @@ export function createMockApi(options: { demo?: boolean; recentAlerts?: AlertEve
     async cancelRequest(requestId) { if (activeSearches.has(requestId)) cancelledSearches.add(requestId); },
     async getRegistry() { return structuredClone(registry); },
     async saveRegistry(value, saveOptions) {
-      const validated = validateRegistry(value);
+      const validated = validateRegistry(value, new Set(registry.tasks.map(task => task.taskId)));
       if (validated.revision !== registry.revision) throw new Error('REVISION_CONFLICT');
-      const guardIds = new Set(saveOptions ? validateSaveRegistryOptions(saveOptions).guardRefreshTaskIds : undefined);
+      const guardIds = new Set(saveOptions ? validateSaveRegistryOptions(saveOptions, new Set(registry.tasks.map(task => task.taskId))).guardRefreshTaskIds : undefined);
       const oldTasks = new Map(registry.tasks.map(task => [task.taskId, task]));
       const tasks = validated.tasks.map(task => {
         if (!guardIds.has(task.taskId)) return task;
@@ -130,7 +130,11 @@ export function createMockApi(options: { demo?: boolean; recentAlerts?: AlertEve
       return structuredClone(registry);
     },
     async getPreferences() { return { ...preferences }; },
-    async savePreferences(value) { preferences = { ...value }; return { ...preferences }; },
+    async savePreferences(value) { preferences = { ...validatePreferences(value), revision: (preferences.revision ?? 0) + 1 }; return structuredClone(preferences); },
+    async patchPreferences(patch) {
+      preferences = { ...mergePreferences(preferences, patch), revision: (preferences.revision ?? 0) + 1 };
+      return structuredClone(preferences);
+    },
     async copyRegisteredPath() {},
     async getMetricSeries(query) { return { taskId: query.taskId, series: {} }; },
     async getGpuSeries(query) { return { hostId: query.hostId, gpu: [], host: [] }; },
@@ -160,6 +164,7 @@ export function createMockApi(options: { demo?: boolean; recentAlerts?: AlertEve
 
 export function createMockDesktopApi(monitor = createMockApi()): DesktopApi {
   const focusListeners = new Set<(taskId: string, hostId?: string) => void>();
+  const preferencesListeners = new Set<(value: Preferences) => void>();
   const alertListeners = new Set<(alerts: AlertEvent[]) => void>();
   const publishAlerts = async () => {
     const alerts = await monitor.getRecentAlerts?.() ?? [];
@@ -168,8 +173,9 @@ export function createMockDesktopApi(monitor = createMockApi()): DesktopApi {
   return {
     async openGpuWindow() {},
     async focusTaskInMain(taskId) {
-      const id = validateTaskId(taskId);
-      const task = (await monitor.getRegistry()).tasks.find(item => item.taskId === id);
+      const registry = await monitor.getRegistry();
+      const id = validateTaskId(taskId, 'INVALID_TASK_ID', new Set(registry.tasks.map(task => task.taskId)));
+      const task = registry.tasks.find(item => item.taskId === id);
       if (!task) throw new Error('TASK_NOT_REGISTERED');
       for (const listener of focusListeners) listener(id, task.hostId);
     },
@@ -179,7 +185,13 @@ export function createMockDesktopApi(monitor = createMockApi()): DesktopApi {
     async markAlertsRead() {},
     onAlertsChanged(listener) { alertListeners.add(listener); return () => { alertListeners.delete(listener); }; },
     onGpuHostSelected() { return () => {}; },
-    onPreferencesChanged() { return () => {}; },
+    async patchPreferences(patch) {
+      if (!monitor.patchPreferences) throw new Error('PREFERENCES_PATCH_UNAVAILABLE');
+      const preferences = await monitor.patchPreferences(patch);
+      for (const listener of preferencesListeners) listener(structuredClone(preferences));
+      return preferences;
+    },
+    onPreferencesChanged(listener) { preferencesListeners.add(listener); return () => { preferencesListeners.delete(listener); }; },
     onRegistryChanged() { return () => {}; },
     async discoverSshHosts() { return []; },
     async discoverWslDistros() { return []; },

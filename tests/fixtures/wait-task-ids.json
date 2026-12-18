@@ -1,0 +1,6 @@
+{
+  "canonical": ["task-42", "alias/worker", "alias\\worker", "/opaque//.worker", "  job  ", "训练/😀", "\ufeff"],
+  "legacy": ["alias/./worker", "alias\\..\\worker", "\u00a0", "old\u001fworker", "old\u0085worker"],
+  "invalid": ["", "old\u0000worker", "\ud800", "\udc00"],
+  "lengthCases": [{ "unit": "😀", "count": 1024, "valid": true }, { "unit": "😀", "count": 1025, "valid": false }]
+}

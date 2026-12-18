@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import type { HostRegistration, Registry, TaskRegistration } from '../shared/contracts';
 import { SERVER_WAIT_CANCEL_BATCH_LIMIT, type ServerWaitCancelItem, type ServerWaitResult, type Transport } from '../transport/types';
 import { launchConfigHash } from './controller';
@@ -16,36 +18,97 @@ export interface PendingRemoteCancel {
   hostAllowedRoots?: string[];
 }
 
-export interface HostUnreachableReconcileError extends Error {
+export interface ServerWaitRestore extends PendingRemoteCancel {
+  cancelToken: string;
+}
+
+export interface PendingGuardTransfer {
+  hostId: string;
+  taskId: string;
+  previous: ServerWaitCancelItem;
+  next: ServerWaitCancelItem;
+  stateDir?: string;
+  hostAllowedRoots: string[];
+  allowIdleReplacement: boolean;
+  rearmFinished: boolean;
+}
+
+export type WaitReconcileIntent =
+  | { kind: 'restore'; item: ServerWaitRestore }
+  | { kind: 'transfer'; item: PendingGuardTransfer }
+  | { kind: 'staged-cancel'; item: PendingRemoteCancel; registryHash: string };
+
+export function waitIntentKey(intent: WaitReconcileIntent): string {
+  const { kind, item } = intent;
+  if (kind === 'transfer') {
+    return JSON.stringify([kind, intent.item.hostId, intent.item.taskId, intent.item.previous.configHash, intent.item.next.configHash]);
+  }
+  const cancel = item as PendingRemoteCancel;
+  return JSON.stringify([kind, cancel.hostId, cancel.taskId, cancel.armId, cancel.configHash,
+    ...(kind === 'restore' ? [(intent.item as ServerWaitRestore).cancelToken] : [])]);
+}
+
+export interface ReconcileFailures {
+  unresolvedRestores: ServerWaitRestore[];
+  unresolvedTransfers: PendingGuardTransfer[];
+}
+
+export interface HostUnreachableReconcileError extends Error, ReconcileFailures {
   code: 'HOST_UNREACHABLE_RECONCILE';
   errorCode: 'HOST_UNREACHABLE_RECONCILE';
-  errorParams: { taskCount: number };
+  errorParams: { taskCount: number; unresolvedRestoreCount?: number; unresolvedTransferCount?: number };
   affectedTasks: PendingRemoteCancel[];
 }
 
-export interface ServerWaitRestore extends ServerWaitCancelItem {
-  cancelToken: string;
+export interface GuardTransferReconcileError extends Error, ReconcileFailures {
+  code: 'GUARD_TRANSFER_UNRESOLVED' | 'GUARD_TRANSFER_ABORTED';
+  errorCode: GuardTransferReconcileError['code'];
+  errorParams: { taskCount: number; unresolvedRestoreCount: number; unresolvedTransferCount: number; committed: boolean };
 }
 
 export interface CancelChangedServerWaitsOptions {
   forceLocal?: boolean;
   now?: () => number;
   onPendingCancel?: (pending: PendingRemoteCancel) => void | Promise<void>;
-  onRestoreNeeded?: (restore: ServerWaitRestore) => void;
+  persistIntents?: (intents: WaitReconcileIntent[]) => Promise<void>;
+  deleteIntent?: (intent: WaitReconcileIntent) => Promise<void>;
 }
 
 function isServerWaitTask(task: TaskRegistration | undefined): boolean {
   return task?.autoStart?.enabled === true && task.autoStart.execution === 'server_tmux';
 }
 
-function unreachableReconcileError(affectedTasks: PendingRemoteCancel[]): HostUnreachableReconcileError {
+function unreachableReconcileError(affectedTasks: PendingRemoteCancel[], unresolvedRestores: ServerWaitRestore[]): HostUnreachableReconcileError {
   const err = new Error(
     'HOST_UNREACHABLE_RECONCILE: 无法确认服务器取消等待，原规则仍可能运行，请重新连接后再修改。',
   ) as HostUnreachableReconcileError;
   err.code = 'HOST_UNREACHABLE_RECONCILE';
   err.errorCode = err.code;
-  err.errorParams = { taskCount: affectedTasks.length };
+  err.errorParams = { taskCount: affectedTasks.length,
+    ...(unresolvedRestores.length ? { unresolvedRestoreCount: unresolvedRestores.length } : {}) };
   err.affectedTasks = affectedTasks;
+  err.unresolvedRestores = unresolvedRestores;
+  err.unresolvedTransfers = [];
+  return err;
+}
+
+export function guardTransferError(failures: ReconcileFailures, taskCount: number, committed = false): GuardTransferReconcileError {
+  const code = failures.unresolvedTransfers.length ? 'GUARD_TRANSFER_UNRESOLVED' : 'GUARD_TRANSFER_ABORTED';
+  const err = new Error(`${code}:${taskCount}:${committed ? 'committed' : 'aborted'}`) as GuardTransferReconcileError;
+  err.code = code;
+  err.errorCode = code;
+  err.errorParams = { taskCount, unresolvedRestoreCount: failures.unresolvedRestores.length,
+    unresolvedTransferCount: failures.unresolvedTransfers.length, committed };
+  Object.assign(err, failures);
+  return err;
+}
+
+export function withReconcileFailures(error: unknown, failures: ReconcileFailures): Error {
+  const err = error instanceof Error ? error : new Error(String(error));
+  Object.assign(err, failures);
+  if (failures.unresolvedTransfers.length || failures.unresolvedRestores.length) {
+    err.message += ` (unresolved restores: ${failures.unresolvedRestores.length}, unresolved guard transfers: ${failures.unresolvedTransfers.length})`;
+  }
   return err;
 }
 
@@ -61,11 +124,21 @@ export function targetsEnabledServerWait(registry: Registry, hostId: string, tas
     launchConfigHash(host, task) === configHash;
 }
 
-export async function restoreServerWait(transport: Transport, item: ServerWaitRestore, signal: AbortSignal): Promise<boolean> {
+export async function restoreServerWait(transport: Transport, item: Pick<ServerWaitRestore, 'task' | 'configHash' | 'cancelToken'>, signal: AbortSignal): Promise<boolean> {
   try {
     const result = await transport.restoreServerWait?.(item.task, item.configHash, item.cancelToken, signal);
-    return !!result && result.armId === item.task.autoStart?.armId && result.configHash === item.configHash &&
-      result.state !== 'cancelled' && result.errorCode !== 'CONFIG_CHANGED' && (!result.unconfirmed || result.restorePending === true);
+    return !!result?.restoreAcknowledged && !result.unconfirmed && result.armId === item.task.autoStart?.armId &&
+      result.configHash === item.configHash && result.state !== 'cancelled' && result.state !== 'failed' && !result.errorCode;
+  } catch {
+    return false;
+  }
+}
+
+export async function resolveGuardTransfer(transport: Transport, item: PendingGuardTransfer, commit: boolean, signal: AbortSignal): Promise<boolean> {
+  try {
+    const result = await transport.resolveServerWaitGuard?.(item.previous, item.next, commit, signal, item);
+    return !!result?.guardResolved && !result.unconfirmed && result.armId === item.next.task.autoStart?.armId &&
+      result.configHash === item.next.configHash;
   } catch {
     return false;
   }
@@ -115,7 +188,11 @@ export async function cancelChangedServerWaits(
   signal: AbortSignal,
   options: CancelChangedServerWaitsOptions = {},
   guardRefreshIds: ReadonlySet<string> = new Set(),
-): Promise<{ pendingCancels: PendingRemoteCancel[]; restoreCancelledWaits: () => Promise<void> }> {
+): Promise<{
+  pendingCancels: PendingRemoteCancel[];
+  restores: ServerWaitRestore[];
+  restoreCancelledWaits: () => Promise<ServerWaitRestore[]>;
+}> {
   const oldHosts = new Map(current.hosts.map(host => [host.hostId, host]));
   const nextHosts = new Map(next.hosts.map(host => [host.hostId, host]));
   const nextTasks = new Map(next.tasks.map(task => [task.taskId, task]));
@@ -153,42 +230,64 @@ export async function cancelChangedServerWaits(
         // Failure to open the host leaves all of its changed tasks unconfirmed.
       }
     }
-    const cancelled: ServerWaitRestore[] = [];
-    const fences: ServerWaitRestore[] = [];
+    const restores: ServerWaitRestore[] = [];
     const pending = items.flatMap(({ task, configHash }): PendingRemoteCancel[] => {
       const armId = task.autoStart!.armId;
-      const result = results?.get(task.taskId);
-      if (isConfirmed(result, armId, configHash)) {
-        if (result?.state === 'cancelled' && result.cancelToken) {
-          (result.cancelledWait ? cancelled : fences).push({ task, configHash, cancelToken: result.cancelToken });
-        }
-        return [];
-      }
-      return [{
+      const item = {
         hostId: host.hostId, taskId: task.taskId, armId, configHash, task: structuredClone(task), queuedAt: nowIso,
         targetRevision: next.revision + 1,
         ...(host.stateDir ? { stateDir: host.stateDir } : {}), hostAllowedRoots: [...host.allowedRoots],
-      }];
-    });
-    return { transport, pending, cancelled, fences };
-  }));
-  const restoreCancelledWaits = async () => {
-    await Promise.all(byHost.map(async ({ transport, cancelled, fences }) => {
-      if (!transport) return;
-      for (const item of [...cancelled, ...fences]) {
-        if (!await restoreServerWait(transport, item, AbortSignal.timeout(45_000))) options.onRestoreNeeded?.(item);
+      };
+      const result = results?.get(task.taskId);
+      if (isConfirmed(result, armId, configHash)) {
+        if (result?.state === 'cancelled' && result.cancelToken) {
+          restores.push({ ...item, cancelToken: result.cancelToken });
+        }
+        return [];
       }
+      return [item];
+    });
+    let storageError: unknown;
+    try {
+      if (restores.length) await options.persistIntents?.(restores.map(item => ({ kind: 'restore', item })));
+    } catch (error) {
+      storageError = error;
+    }
+    return { transport, pending, restores, storageError };
+  }));
+  const restoreCancelledWaits = async (): Promise<ServerWaitRestore[]> => {
+    const unresolved = await Promise.all(byHost.map(async ({ transport, restores }) => {
+      const failures: ServerWaitRestore[] = [];
+      if (!transport) return failures;
+      for (const item of restores) {
+        const intent: WaitReconcileIntent = { kind: 'restore', item };
+        if (await restoreServerWait(transport, item, AbortSignal.timeout(45_000))) {
+          await options.deleteIntent?.(intent).catch(() => undefined);
+        } else {
+          failures.push(item);
+          // Normally persisted before registry commit; retry persistence if that first write failed.
+          await options.persistIntents?.([intent]).catch(() => undefined);
+        }
+      }
+      return failures;
     }));
+    return unresolved.flat();
   };
   const pendingCancels = byHost.flatMap(({ pending }) => pending);
+  const restores = byHost.flatMap(result => result.restores);
+  const storageFailure = byHost.find(result => result.storageError !== undefined);
+  if (storageFailure) {
+    throw withReconcileFailures(storageFailure.storageError, { unresolvedRestores: await restoreCancelledWaits(), unresolvedTransfers: [] });
+  }
   if (pendingCancels.length && !options.forceLocal) {
-    await restoreCancelledWaits();
-    throw unreachableReconcileError(pendingCancels);
+    throw unreachableReconcileError(pendingCancels, await restoreCancelledWaits());
   }
-  for (const item of pendingCancels) {
-    await options.onPendingCancel?.(item);
+  try {
+    for (const item of pendingCancels) await options.onPendingCancel?.(item);
+  } catch (error) {
+    throw withReconcileFailures(error, { unresolvedRestores: await restoreCancelledWaits(), unresolvedTransfers: [] });
   }
-  return { pendingCancels, restoreCancelledWaits };
+  return { pendingCancels, restores, restoreCancelledWaits };
 }
 
 export async function reconcileServerWaitsForRegistryChange(
@@ -197,58 +296,103 @@ export async function reconcileServerWaitsForRegistryChange(
   transportProvider: RegistryTransportProvider,
   signal: AbortSignal,
   options: CancelChangedServerWaitsOptions & { guardRefreshTaskIds?: string[] },
-): Promise<{ registry: Registry; pendingCancels: PendingRemoteCancel[]; restoreCancelledWaits: () => Promise<void> }> {
+): Promise<{
+  registry: Registry;
+  pendingCancels: PendingRemoteCancel[];
+  restores: ServerWaitRestore[];
+  transfers: PendingGuardTransfer[];
+  restoreCancelledWaits: () => Promise<ReconcileFailures>;
+}> {
   const requestedGuards = new Set(options.guardRefreshTaskIds);
   const guardIds = new Set<string>();
-  const renewals = new Map<HostRegistration, { previous: ServerWaitCancelItem; next: ServerWaitCancelItem; index: number }[]>();
+  const renewals: { host: HostRegistration; item: PendingGuardTransfer; index: number }[] = [];
   const tasks = [...next.tasks];
   const oldTasks = new Map(current.tasks.map(task => [task.taskId, task]));
   const oldHosts = new Map(current.hosts.map(host => [host.hostId, host]));
   const nextHosts = new Map(next.hosts.map(host => [host.hostId, host]));
-  for (const [index, proposed] of tasks.entries()) {
-    const nextHost = nextHosts.get(proposed.hostId);
-    if (!requestedGuards.has(proposed.taskId) || !proposed.enabled || !nextHost?.enabled || !isServerWaitTask(proposed)) continue;
-    guardIds.add(proposed.taskId);
-    const old = oldTasks.get(proposed.taskId);
+  for (const [index, original] of tasks.entries()) {
+    const nextHost = nextHosts.get(original.hostId);
+    const old = oldTasks.get(original.taskId);
     const host = old && oldHosts.get(old.hostId);
-    const { autoStart: _discard, ...task } = proposed;
+    const explicitRefresh = requestedGuards.has(original.taskId);
+    const replacingPolicy = !!old?.enabled && !!host?.enabled && isServerWaitTask(old) &&
+      JSON.stringify(old.autoStart) !== JSON.stringify(original.autoStart);
+    if ((!explicitRefresh && !replacingPolicy) || !original.enabled || !nextHost?.enabled ||
+        nextHost.target.kind !== 'ssh' || !isServerWaitTask(original)) continue;
+    guardIds.add(original.taskId);
+    const { autoStart: _discard, ...task } = original;
     const skipped = old?.autoStart ? { ...task, autoStart: old.autoStart } : task;
     tasks[index] = skipped;
     if (!old?.autoStart || !host) continue;
     const configHash = launchConfigHash(host, old);
-    // Retaining the old arm also requires retaining the launch scope used to address it.
     if (launchConfigHash(nextHost, skipped) !== configHash) throw new Error('INVALID_GUARD_REFRESH_SCOPE');
-    if (!old.enabled || !host.enabled || host.target.kind !== 'ssh' || old.autoStart.execution !== 'server_tmux' ||
-        proposed.autoStart?.armId === old.autoStart.armId) continue;
-    const items = renewals.get(host) ?? [];
-    items.push({ previous: { task: old, configHash }, next: { task: proposed, configHash: launchConfigHash(nextHost, proposed) }, index });
-    renewals.set(host, items);
+    if (!old.enabled || !host.enabled || host.target.kind !== 'ssh' || !isServerWaitTask(old)) continue;
+    const proposed = original.autoStart!.armId === old.autoStart.armId
+      ? { ...original, autoStart: { ...original.autoStart!, armId: randomUUID() } }
+      : original;
+    const { armId: _oldArm, ...oldPolicy } = old.autoStart;
+    const { armId: _newArm, ...newPolicy } = proposed.autoStart!;
+    renewals.push({ host, index, item: {
+      hostId: host.hostId, taskId: old.taskId,
+      previous: { task: old, configHash }, next: { task: proposed, configHash: launchConfigHash(nextHost, proposed) },
+      stateDir: host.stateDir, hostAllowedRoots: [...host.allowedRoots],
+      allowIdleReplacement: !explicitRefresh,
+      rearmFinished: !explicitRefresh && original.autoStart!.armId !== old.autoStart.armId && isDeepStrictEqual(oldPolicy, newPolicy),
+    } });
   }
-  const { pendingCancels, restoreCancelledWaits } = await cancelChangedServerWaits(current, next, transportProvider, signal, options, guardIds);
-  const adopted = await Promise.all([...renewals].map(async ([host, items]) => {
-    const restores: { transport: Transport; item: ServerWaitRestore }[] = [];
-    let transport: Transport;
-    try { transport = await transportProvider(host, current); } catch { return restores; }
-    for (const { previous, next: proposed, index } of items) {
-      if (!transport.refreshServerWaitGuard || signal.aborted) break;
-      try {
-        const result = await transport.refreshServerWaitGuard(previous, proposed, signal);
-        if (result.guardAdopted && !result.unconfirmed && result.state === 'started' && result.pid !== null && result.startedAt !== null &&
-            result.armId === proposed.task.autoStart?.armId && result.configHash === proposed.configHash && result.cancelToken) {
-          tasks[index] = proposed.task;
-          restores.push({ transport, item: { ...previous, cancelToken: result.cancelToken } });
-        }
-      } catch {
-        // Unsupported or unavailable guard transfers retain their existing arm.
+  const cancellations = await cancelChangedServerWaits(current, next, transportProvider, signal, options, guardIds);
+  const attempted: { transport: Transport; item: PendingGuardTransfer }[] = [];
+  const restoreCancelledWaits = async (): Promise<ReconcileFailures> => {
+    const [unresolvedRestores, transfers] = await Promise.all([
+      cancellations.restoreCancelledWaits(),
+      Promise.all(attempted.map(async ({ transport, item }) => {
+        if (!await resolveGuardTransfer(transport, item, false, AbortSignal.timeout(45_000))) return item;
+        await options.deleteIntent?.({ kind: 'transfer', item }).catch(() => undefined);
+        return null;
+      })),
+    ]);
+    return { unresolvedRestores, unresolvedTransfers: transfers.filter((item): item is PendingGuardTransfer => item !== null) };
+  };
+
+  let knownUnknownOutcome = false;
+  try {
+    for (const { host, item, index } of renewals) {
+      let transport: Transport;
+      try { transport = await transportProvider(host, current); } catch { continue; }
+      // Without a resolution operation, there is no safe way to compensate a lost acknowledgment.
+      if (!transport.refreshServerWaitGuard || !transport.resolveServerWaitGuard || signal.aborted) continue;
+      if (!options.persistIntents) throw new Error('RECONCILE_STORE_UNAVAILABLE');
+      const intent: WaitReconcileIntent = { kind: 'transfer', item };
+      await options.persistIntents([intent]);
+      attempted.push({ transport, item });
+      const result = await transport.refreshServerWaitGuard(item.previous, item.next, signal, {
+        allowIdleReplacement: item.allowIdleReplacement, rearmFinished: item.rearmFinished,
+      }).catch(() => undefined);
+      const matching = result && !result.unconfirmed && result.armId === item.next.task.autoStart?.armId &&
+        result.configHash === item.next.configHash;
+      if (matching && result.errorCode === 'GUARD_REFRESH_UNAVAILABLE' && result.state === 'blocked') {
+        attempted.pop();
+        await options.deleteIntent?.(intent);
+        continue;
       }
+      if (matching && !result.errorCode && result.cancelToken &&
+          ((result.guardAdopted && result.state === 'started' && result.pid !== null && result.startedAt !== null) ||
+            (item.allowIdleReplacement && result.guardReplaced && result.state === 'waiting'))) {
+        tasks[index] = item.next.task;
+        continue;
+      }
+      knownUnknownOutcome = true;
+      throw new Error('GUARD_TRANSFER_UNCONFIRMED');
     }
-    return restores;
-  }));
-  return { registry: { ...next, tasks }, pendingCancels, restoreCancelledWaits: async () => {
-    await Promise.all([restoreCancelledWaits(), ...adopted.flat().map(async ({ transport, item }) => {
-      if (!await restoreServerWait(transport, item, AbortSignal.timeout(45_000))) options.onRestoreNeeded?.(item);
-    })]);
-  } };
+  } catch (error) {
+    const failures = await restoreCancelledWaits();
+    if (knownUnknownOutcome) throw guardTransferError(failures, attempted.length);
+    throw withReconcileFailures(error, failures);
+  }
+  return {
+    registry: { ...next, tasks }, pendingCancels: cancellations.pendingCancels, restores: cancellations.restores,
+    transfers: attempted.map(({ item }) => item), restoreCancelledWaits,
+  };
 }
 
 /**

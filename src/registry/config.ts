@@ -65,7 +65,7 @@ export function migrateRegistry(raw: unknown): RegistryMigrationResult {
   const root = raw as Record<string, unknown>;
   if (root.version === 2) {
     try {
-      return { registry: validateRegistry(root), migrated: false, fromVersion: 2 };
+      return { registry: validateRegistry(root, true), migrated: false, fromVersion: 2 };
     } catch {
       throw new Error('REGISTRY_INVALID');
     }
@@ -97,7 +97,7 @@ export function migrateRegistry(raw: unknown): RegistryMigrationResult {
       tasks: structuredClone(root.tasks),
     };
     try {
-      return { registry: validateRegistry(candidate), migrated: true, fromVersion: 1 };
+      return { registry: validateRegistry(candidate, true), migrated: true, fromVersion: 1 };
     } catch {
       throw new Error('REGISTRY_INVALID');
     }
@@ -127,8 +127,8 @@ async function atomicWriteFile(filename: string, contents: string): Promise<void
   }
 }
 
-function validateSavedRegistry(value: unknown): Registry {
-  try { return validateRegistry(value); }
+function validateSavedRegistry(value: unknown, current?: Registry): Registry {
+  try { return validateRegistry(value, current && new Set(current.tasks.map(task => task.taskId))); }
   catch { throw new Error('REGISTRY_INVALID'); }
 }
 
@@ -203,7 +203,7 @@ export function createRegistryStore(
     saveRegistry(value) {
       return queued(filename, async () => {
         const current = await readCurrent();
-        const validated = validateSavedRegistry(value);
+        const validated = validateSavedRegistry(value, current);
         if (validated.revision !== current.revision) throw new Error('REVISION_CONFLICT');
         const saved: Registry = { ...validated, revision: current.revision + 1 };
         await atomicWriteFile(filename, `${JSON.stringify(saved, null, 2)}\n`);

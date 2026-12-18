@@ -5,6 +5,7 @@ import { inflateSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import { createTransport } from '../../src/transport/transport';
 import { encodeFrame } from '../../src/transport/protocol';
+import { restoreServerWait } from '../../src/launch/reconcile';
 import type { Registry } from '../../src/shared/contracts';
 
 class Child extends EventEmitter {
@@ -58,6 +59,8 @@ async function setup(wsl = false, requireWorkerUploadOnFirstEnsure = false) {
   const stdinSizes: number[] = [];
   let invalid = false;
   let statusPatch: Record<string, unknown> = {};
+  let exitCode = 0;
+  let droppedReplies = 0;
   let workerPresent = !requireWorkerUploadOnFirstEnsure;
   const probeSource = await readFile('src/probe/readonly_probe.py', 'utf8');
   const launcherSource = await readFile('src/launch/launcher.py', 'utf8');
@@ -75,6 +78,13 @@ async function setup(wsl = false, requireWorkerUploadOnFirstEnsure = false) {
       const request = JSON.parse(Buffer.from(encoded, 'base64').toString());
       requests.push(request);
       expect(source).not.toContain('--name "hello; not-a-shell"');
+      if (droppedReplies > 0) {
+        droppedReplies -= 1;
+        child.stdout.end();
+        child.stderr.end('Connection closed');
+        child.emit('close', 255);
+        return;
+      }
 
       const packed = source.match(/AGENT_ZLIB_B64 = "([^"\n]+)"/)![1]!;
       const unpacked = inflateSync(Buffer.from(packed, 'base64')).toString('utf8');
@@ -94,7 +104,7 @@ async function setup(wsl = false, requireWorkerUploadOnFirstEnsure = false) {
             armId: request.armId,
             configHash: request.configHash,
             idleElapsedSeconds: 0,
-            requiredIdleSeconds: 60,
+            requiredIdleSeconds: request.idleSeconds ?? 60,
             lastCheckedAt: null,
             startedAt: null,
             pid: null,
@@ -108,7 +118,7 @@ async function setup(wsl = false, requireWorkerUploadOnFirstEnsure = false) {
             armId: request.armId,
             configHash: request.configHash,
             idleElapsedSeconds: 0,
-            requiredIdleSeconds: 60,
+            requiredIdleSeconds: request.idleSeconds ?? 60,
             lastCheckedAt: null,
             startedAt: null,
             pid: null,
@@ -127,7 +137,7 @@ async function setup(wsl = false, requireWorkerUploadOnFirstEnsure = false) {
       })));
       child.stdout.end(body);
       child.stderr.end();
-      child.emit('close', 0);
+      child.emit('close', exitCode);
     });
     return child;
   };
@@ -137,7 +147,8 @@ async function setup(wsl = false, requireWorkerUploadOnFirstEnsure = false) {
     calls,
     stdinSizes,
     invalid: () => { invalid = true; },
-    patchStatus: (patch: Record<string, unknown>) => { statusPatch = patch; },
+    patchStatus: (patch: Record<string, unknown>, code = 0) => { statusPatch = patch; exitCode = code; },
+    dropReplies: (count: number) => { droppedReplies = count; },
     transport: createTransport(
       { hostId: 'h', host: registry.hosts[0]!, registry },
       { probeSource, launcherSource, serverAgentSource, spawn: spawn as never, registryProvider: async () => registry },
@@ -151,18 +162,69 @@ describe('SSH-only tmux wait transport', () => {
   it('uses a dedicated guard transfer request and never falls back to an ordinary ensure', async () => {
     const { registry, requests, transport, patchStatus } = await setup();
     const task = registry.tasks[0]!;
-    const next = { ...task, autoStart: { ...task.autoStart!, armId: 'e27ea4ca-bea1-4d99-9bc2-46f3fb5df3df', idleSeconds: 90 } };
-    patchStatus({ state: 'failed', errorCode: 'REQUEST_OP_UNSUPPORTED' });
+    const next = { ...task, autoStart: { ...task.autoStart!, armId: 'e27ea4ca-bea1-4d99-9bc2-46f3fb5df3df', idleSeconds: 90,
+      retryOnExit: true, maxRetries: 9, retryBackoffSeconds: 600 } };
+    patchStatus({ state: 'blocked', errorCode: 'GUARD_REFRESH_UNAVAILABLE' });
     const previous = { task, configHash: 'a'.repeat(64) };
     const proposed = { task: next, configHash: 'b'.repeat(64) };
     await expect(transport.refreshServerWaitGuard!(previous, proposed, signal)).resolves.toMatchObject({
-      state: 'failed', errorCode: 'REQUEST_OP_UNSUPPORTED', armId: next.autoStart.armId,
+      state: 'blocked', errorCode: 'GUARD_REFRESH_UNAVAILABLE', armId: next.autoStart.armId,
     });
     expect(requests).toHaveLength(1);
     expect(requests[0]).toMatchObject({ op: 'refresh_server_wait_guard', previousArmId: task.autoStart!.armId,
-      previousConfigHash: previous.configHash, armId: next.autoStart.armId, configHash: proposed.configHash, requiredIdleSeconds: 90 });
-    expect(requests[0]).not.toHaveProperty('launchRequest');
+      previousConfigHash: previous.configHash, armId: next.autoStart.armId, configHash: proposed.configHash, idleSeconds: 90,
+      retryOnExit: true, maxRetries: 9, retryBackoffSeconds: 600,
+      launchRequest: { useSupervisor: true, configHash: proposed.configHash, armId: next.autoStart.armId },
+    });
     expect(requests[0]).not.toHaveProperty('workerSha256');
+  });
+
+  it('retries a lost transfer reply with the identical arm pair and surfaces an unavailable retry', async () => {
+    const { registry, requests, transport, dropReplies } = await setup();
+    const task = registry.tasks[0]!;
+    const previous = { task, configHash: 'a'.repeat(64) };
+    const next = { task: { ...task, autoStart: { ...task.autoStart!, armId: 'e27ea4ca-bea1-4d99-9bc2-46f3fb5df3df' } }, configHash: 'b'.repeat(64) };
+    dropReplies(2);
+    await expect(transport.refreshServerWaitGuard!(previous, next, signal)).rejects.toThrow();
+    expect(requests).toHaveLength(2);
+    for (const request of requests) expect(request).toMatchObject({ op: 'refresh_server_wait_guard', armId: next.task.autoStart.armId,
+      configHash: next.configHash, previousArmId: task.autoStart!.armId, previousConfigHash: previous.configHash });
+  });
+
+  it.each([
+    { exitCode: 2, state: 'failed', errorCode: 'STATE_DISK_SPACE_LOW' },
+    { exitCode: 0, state: 'failed', errorCode: 'STATE_DISK_SPACE_LOW' },
+    { exitCode: 0, state: 'waiting', errorCode: null },
+    { exitCode: 2, state: 'waiting', errorCode: null, restoreAcknowledged: true },
+  ])('requires a zero-exit, explicitly acknowledged restore (%j)', async ({ exitCode, ...status }) => {
+    const { registry, requests, transport, patchStatus } = await setup();
+    const task = registry.tasks[0]!;
+    const item = { task, configHash: 'a'.repeat(64), cancelToken: 'e27ea4ca-bea1-4d99-9bc2-46f3fb5df3df' };
+    patchStatus(status, exitCode);
+    await expect(restoreServerWait(transport, item, signal)).resolves.toBe(false);
+    expect(requests.map(request => request.op)).toEqual(['restore_server_wait']);
+    patchStatus({ state: 'waiting', restoreAcknowledged: true });
+    await expect(restoreServerWait(transport, item, signal)).resolves.toBe(true);
+  });
+
+  it.each([0, 300, 600, 3600, 3601, 86400])('passes retry delay %i through ensure and guard transfer', async retryBackoffSeconds => {
+    const { registry, requests, transport } = await setup();
+    const task = registry.tasks[0]!;
+    task.autoStart!.retryBackoffSeconds = retryBackoffSeconds;
+    const previous = { task, configHash: 'a'.repeat(64) };
+    const next = { task: { ...task, autoStart: { ...task.autoStart!, armId: 'e27ea4ca-bea1-4d99-9bc2-46f3fb5df3df' } }, configHash: 'b'.repeat(64) };
+    await transport.ensureServerWait!(task, previous.configHash, signal);
+    await transport.refreshServerWaitGuard!(previous, next, signal);
+    expect(requests).toMatchObject([{ op: 'ensure_server_wait', retryBackoffSeconds }, { op: 'refresh_server_wait_guard', retryBackoffSeconds }]);
+  });
+
+  it.each([-1, 86401])('preflights unsupported retry delay %i before issuing a mutating request', async retryBackoffSeconds => {
+    const { registry, requests, transport } = await setup();
+    const task = registry.tasks[0]!;
+    const previous = { task, configHash: 'a'.repeat(64) };
+    const next = { task: { ...task, autoStart: { ...task.autoStart!, armId: 'e27ea4ca-bea1-4d99-9bc2-46f3fb5df3df', retryBackoffSeconds } }, configHash: 'b'.repeat(64) };
+    await expect(transport.refreshServerWaitGuard!(previous, next, signal)).rejects.toThrow('INVALID_AUTO_START');
+    expect(requests).toEqual([]);
   });
 
   it('cancels multiple registered waits over one SSH call and isolates invalid results', async () => {
