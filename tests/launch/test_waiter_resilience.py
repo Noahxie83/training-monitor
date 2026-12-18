@@ -83,10 +83,12 @@ class WaiterResilienceTests(unittest.TestCase):
     def record(self):
         return agent._read_json(str(self.job), launcher)
 
-    def worker_bundle(self, poll_seconds=0.1, idle_gpu=False):
+    def worker_bundle(self, poll_seconds=0.1, gpu_utilization_percent=None):
         worker = AGENT_PATH.read_text().replace("POLL_SECONDS = 5", f"POLL_SECONDS = {poll_seconds}", 1)
         worker = worker.replace('return f"/tmp/training-monitor-{uid}"', f"return {str(self.runtime)!r}", 1)
-        query = {"status": "ok", "csv": "0, GPU-isolated, 0, 0, 8192"} if idle_gpu else {"status": "unavailable"}
+        query = {"status": "unavailable"}
+        if gpu_utilization_percent is not None:
+            query = {"status": "ok", "csv": f"0, GPU-isolated, {gpu_utilization_percent}, 0, 8192"}
         probe = PROBE_PATH.read_bytes() + f"\ndef _query_linux_gpu(*args, **kwargs):\n    return {query!r}\n".encode()
         launcher_source = LAUNCHER_PATH.read_text().replace(
             "__READONLY_PROBE_SOURCE_B64__", base64.b64encode(probe).decode("ascii"), 1)
@@ -358,7 +360,8 @@ class WaiterResilienceTests(unittest.TestCase):
 
     def cancelled_pending_wait(self, *, delay_wrapper_exit=False):
         ensure = self.request(retryOnExit=False)
-        bundle = self.worker_bundle()
+        # A busy GPU keeps both wrappers waiting without adding a probe error to the saved state.
+        bundle = self.worker_bundle(gpu_utilization_percent=100)
         exit_gate = self.root / "wrapper-may-exit"
         if delay_wrapper_exit:
             marker = b"        _release_file_lock(lifetime_fd)\n\n\ndef _storage_exhausted"
@@ -476,8 +479,9 @@ class WaiterResilienceTests(unittest.TestCase):
         self.train.write_text("import time\nprint('child started', flush=True)\ntime.sleep(2)\nprint('child exited', flush=True)\n")
         cancel = self.request("cancel_server_wait")
         self.addCleanup(agent.cancel_server_wait, cancel, agent._lightweight_launcher())
+        bundle = self.worker_bundle(gpu_utilization_percent=0)
         with mock.patch.object(agent, "_select_backend", return_value=("systemd_run", executable)):
-            server = agent.ensure_server_wait(self.request(), launcher, worker_source=self.worker_bundle(idle_gpu=True))
+            server = agent.ensure_server_wait(self.request(), launcher, worker_source=bundle)
         self.assertEqual(server["backend"], "systemd_run")
         self.assertNotEqual(server["errorCode"], "SERVER_WAITER_START_FAILED")
         self.wait_for(lambda: self.record().get("pid"), seconds=8)
