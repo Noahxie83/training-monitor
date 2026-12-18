@@ -6,7 +6,7 @@ import type {
   TaskSourcePathMode,
 } from '../../shared/contracts';
 import { normalizeLogFormat, taskAlgorithmName, taskLogFormat } from '../../shared/task-profile';
-import { isSafeRegexPattern, isValidAbsolutePath } from '../../shared/validate';
+import { isSafeRegexPattern, isValidAbsolutePath, validateGroupId } from '../../shared/validate';
 import { translate, type Locale } from '../i18n';
 
 export interface TaskFormInputs {
@@ -26,6 +26,28 @@ export interface TaskFormInputs {
   logPath: string;
   statusPath?: string;
   lockPath?: string;
+  /**
+   * Training group. Leaving both group inputs undefined keeps the registered value untouched;
+   * `groupStandalone` writes an explicit `group: null`; empty text omits the field (inherits gpuSharing).
+   */
+  groupText?: string;
+  groupStandalone?: boolean;
+}
+
+/** Resolves the tri-state task group: undefined (inherit), null (explicit standalone) or a name. */
+export function resolveTaskFormGroup(
+  fields: Pick<TaskFormInputs, 'groupText' | 'groupStandalone'>,
+  existing: TaskRegistration | null | undefined,
+): { ok: true; group: string | null | undefined } | { ok: false } {
+  if (fields.groupText === undefined && fields.groupStandalone === undefined) return { ok: true, group: existing?.group };
+  if (fields.groupStandalone) return { ok: true, group: null };
+  const raw = (fields.groupText ?? '').trim();
+  if (!raw) return { ok: true, group: undefined };
+  try {
+    return { ok: true, group: validateGroupId(raw) };
+  } catch {
+    return { ok: false };
+  }
 }
 
 export function isWithinAllowedRoots(dir: string, allowedRoots: string[], allowWinPath: boolean): boolean {
@@ -210,6 +232,11 @@ export function parseAndValidateTaskForm(
     return { task: null, error: tr('sourceRequired') };
   }
 
+  const groupResult = resolveTaskFormGroup(fields, existingTask);
+  if (!groupResult.ok) {
+    return { task: null, error: tr('groupInvalid') };
+  }
+
   const task: TaskRegistration = {
     taskId: id,
     hostId: fields.hostId,
@@ -224,6 +251,7 @@ export function parseAndValidateTaskForm(
     entryPaths: entries,
     sources,
     checkpointDirectories: ckpts,
+    ...(groupResult.group !== undefined ? { group: groupResult.group } : {}),
   };
 
   return { task, error: null, warning };

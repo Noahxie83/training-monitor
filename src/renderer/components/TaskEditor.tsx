@@ -44,6 +44,8 @@ interface TaskEditorProps {
   onReload: () => Promise<Registry>;
   onOpenSettings: () => void;
   onRequestDiscoverProcesses?: (hostId: string) => void;
+  /** Existing training-group names offered as suggestions for the optional group field. */
+  existingGroups?: readonly string[];
 }
 
 export function TaskEditor({
@@ -59,6 +61,7 @@ export function TaskEditor({
   onReload,
   onOpenSettings,
   onRequestDiscoverProcesses,
+  existingGroups = [],
 }: TaskEditorProps) {
   const { locale, t } = useI18n();
   const [taskIdTouched, setTaskIdTouched] = useState(Boolean(task));
@@ -83,6 +86,8 @@ export function TaskEditor({
         logPath: initialProcess.openLogPaths[0] ?? '',
         statusPath: '',
         lockPath: '',
+        groupText: '',
+        groupStandalone: false,
       };
     }
     return {
@@ -102,6 +107,8 @@ export function TaskEditor({
       logPath: primaryLog?.path ?? '',
       statusPath: task?.sources.find((s) => s.kind === 'status_json')?.path ?? '',
       lockPath: task?.sources.find((s) => s.kind === 'queue_lock')?.path ?? '',
+      groupText: typeof task?.group === 'string' ? task.group : '',
+      groupStandalone: task?.group === null,
     };
   });
 
@@ -472,6 +479,40 @@ export function TaskEditor({
                       onChange={(e) => change('algorithm', e.target.value)}
                     />
                   </label>
+                </div>
+
+                <div className="form-label task-group-field">
+                  <label htmlFor="task-editor-group">{t('taskEditor.fieldGroup')}</label>
+                  <div className="task-group-inputs">
+                    <input
+                      id="task-editor-group"
+                      className="form-input"
+                      list="task-editor-group-options"
+                      maxLength={128}
+                      placeholder={t('taskEditor.placeholderGroup')}
+                      value={fields.groupText ?? ''}
+                      disabled={Boolean(fields.groupStandalone)}
+                      onChange={(e) => change('groupText', e.target.value)}
+                    />
+                    <datalist id="task-editor-group-options">
+                      {existingGroups.map((name) => (
+                        <option key={name} value={name} />
+                      ))}
+                    </datalist>
+                    <label className="setting-check-row task-group-standalone">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(fields.groupStandalone)}
+                        onChange={(e) => setFields((previous) => ({ ...previous, groupStandalone: e.target.checked }))}
+                      />
+                      <span>{t('taskEditor.groupStandalone')}</span>
+                    </label>
+                  </div>
+                  <span className="form-hint">
+                    {!fields.groupStandalone && !(fields.groupText ?? '').trim() && autoStartDraft.sharingGroup?.trim()
+                      ? t('taskEditor.groupInheritHint', { group: autoStartDraft.sharingGroup.trim() })
+                      : t('taskEditor.groupHint')}
+                  </span>
                 </div>
 
                 {/* Full-width monospace path fields — ZERO narrow column truncation */}

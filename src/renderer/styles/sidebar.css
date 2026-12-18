@@ -356,3 +356,315 @@
   color: var(--text-secondary);
   font-weight: 500;
 }
+
+/* Toolbar: multi-select toggle + view switch */
+.fleet-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.fleet-select-toggle.is-active,
+.fleet-select-toggle[aria-pressed="true"] {
+  background-color: var(--accent-subtle);
+  color: var(--accent-primary);
+}
+
+.fleet-view-switch {
+  padding: 0 10px 8px;
+  flex-shrink: 0;
+}
+
+.fleet-view-switch .segmented-control {
+  display: flex;
+  width: 100%;
+}
+
+.fleet-view-switch .segmented-btn {
+  flex: 1 1 0;
+  justify-content: center;
+  min-width: 0;
+}
+
+/* Multi-select top bar with quick-select presets */
+.fleet-select-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0 8px 8px;
+  padding: 8px;
+  border: 1px solid var(--accent-border);
+  border-radius: var(--radius-md);
+  background-color: var(--accent-subtle);
+  flex-shrink: 0;
+}
+
+.fleet-select-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: var(--text-meta);
+  color: var(--accent-primary);
+}
+
+.fleet-select-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.fleet-preset-chip {
+  height: 22px;
+  padding: 0 7px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-pill);
+  background-color: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 11px;
+  white-space: nowrap;
+  transition: background-color var(--transition-fast), color var(--transition-fast);
+}
+
+.fleet-preset-chip:hover:not(:disabled) {
+  background-color: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
+.fleet-preset-chip:disabled {
+  opacity: 0.45;
+}
+
+.fleet-select-hint {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  line-height: 1.4;
+}
+
+/* Selectable rows: checkbox column + row */
+.fleet-task-row.is-selectable {
+  display: flex;
+  align-items: flex-start;
+  gap: 2px;
+}
+
+.fleet-task-check {
+  flex-shrink: 0;
+  width: 14px;
+  height: 14px;
+  margin: 10px 2px 0 4px;
+  accent-color: var(--accent-primary);
+}
+
+.fleet-task-row.is-checked .fleet-task-item {
+  background-color: var(--accent-subtle);
+  border-color: var(--accent-border);
+}
+
+/* Orange waiting / countdown / starting sub-badge */
+.task-waiting-badge {
+  color: var(--status-warning);
+  background-color: var(--status-warning-bg);
+  border-color: var(--status-warning-border);
+  gap: 3px;
+}
+
+.task-host-tag {
+  max-width: 96px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+/* Collapsible group sections (group view) and same-group clusters (host view) */
+.fleet-group-header,
+.fleet-cluster-header {
+  display: flex;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 2px 2px 2px 0;
+  border-radius: var(--radius-sm);
+}
+
+.fleet-group-header.is-active,
+.fleet-cluster-header.is-active {
+  background-color: var(--bg-surface-active);
+}
+
+.fleet-collapse-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 20px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-muted);
+}
+
+.fleet-collapse-btn:hover {
+  background-color: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
+.fleet-group-select,
+.fleet-cluster-select {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  text-align: left;
+  transition: background-color var(--transition-fast), color var(--transition-fast);
+}
+
+.fleet-group-select:hover:not(:disabled),
+.fleet-cluster-select:hover:not(:disabled) {
+  background-color: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
+.fleet-group-select[aria-pressed="true"],
+.fleet-cluster-select[aria-pressed="true"] {
+  color: var(--text-primary);
+}
+
+.fleet-group-select {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+  padding: 4px 6px;
+}
+
+.fleet-group-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--accent-primary);
+}
+
+.fleet-group-title .host-name {
+  color: var(--text-primary);
+}
+
+.fleet-group-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+}
+
+.fleet-group-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 5px;
+  height: 17px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-surface);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.fleet-group-chip.is-running {
+  color: var(--status-running);
+  border-color: var(--status-running-border);
+  background-color: var(--status-running-bg);
+}
+
+.fleet-group-chip.is-progress {
+  color: var(--accent-primary);
+  border-color: var(--accent-border);
+}
+
+.fleet-group-chip.is-attention {
+  color: var(--status-danger);
+  border-color: var(--status-danger-border);
+  background-color: var(--status-danger-bg);
+}
+
+.fleet-cluster {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.fleet-cluster-select {
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.fleet-cluster-select .ui-icon {
+  color: var(--accent-primary);
+  flex-shrink: 0;
+}
+
+.fleet-cluster-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fleet-cluster-count {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.fleet-cluster-tasks {
+  padding-left: 10px;
+  border-left: 1px solid var(--border-subtle);
+  margin-left: 9px;
+}
+
+.fleet-standalone-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  font-size: var(--text-meta);
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.fleet-standalone-header .tabular-num {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.fleet-group-empty {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 14px 10px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-md);
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.fleet-group-empty strong {
+  color: var(--text-secondary);
+  font-size: var(--text-meta);
+}

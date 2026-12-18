@@ -22,6 +22,9 @@ interface HeaderProps {
   onToggleLocale?: () => void;
   activeHostId?: string | null;
   activeTaskLabel?: string | null;
+  /** Label of the training group shown in the Campaign Cockpit (renders a group breadcrumb). */
+  activeGroupLabel?: string | null;
+  onSelectActiveGroup?: () => void;
   onSelectHost?: (hostId: string) => void;
   onConnectHost?: (hostId: string) => void;
   connectingHostIds?: string[];
@@ -31,6 +34,7 @@ interface HeaderProps {
   onMarkAlertsRead?: () => void;
   onClearAlerts?: () => void;
   onSelectAlertTask?: (taskId: string, hostId: string) => void;
+  onSelectAlertGroup?: (groupId: string) => void;
 }
 
 export function Header({
@@ -51,6 +55,8 @@ export function Header({
   onToggleLocale,
   activeHostId,
   activeTaskLabel,
+  activeGroupLabel,
+  onSelectActiveGroup,
   onSelectHost,
   onConnectHost,
   connectingHostIds = [],
@@ -60,6 +66,7 @@ export function Header({
   onMarkAlertsRead,
   onClearAlerts,
   onSelectAlertTask,
+  onSelectAlertGroup,
 }: HeaderProps) {
   const { locale, t } = useI18n();
   const [diagOpen, setDiagOpen] = useState(false);
@@ -151,13 +158,29 @@ export function Header({
                 <span className="platform-badge">{activeHost.kind.toUpperCase()}</span>
                 <span className="breadcrumb-host-label">{activeHostLabel}</span>
               </button>
-              {activeTaskLabel && (
+              {activeGroupLabel ? (
                 <>
                   <Icon name="chevronRight" size={13} className="breadcrumb-sep" />
-                  <span className="breadcrumb-task" title={activeTaskLabel}>
-                    {activeTaskLabel}
-                  </span>
+                  <button
+                    type="button"
+                    className="breadcrumb-group"
+                    title={activeGroupLabel}
+                    aria-label={t('header.groupBreadcrumbAria', { label: activeGroupLabel })}
+                    onClick={onSelectActiveGroup}
+                  >
+                    <Icon name="layers" size={12} />
+                    <span className="breadcrumb-group-label">{activeGroupLabel}</span>
+                  </button>
                 </>
+              ) : (
+                activeTaskLabel && (
+                  <>
+                    <Icon name="chevronRight" size={13} className="breadcrumb-sep" />
+                    <span className="breadcrumb-task" title={activeTaskLabel}>
+                      {activeTaskLabel}
+                    </span>
+                  </>
+                )
               )}
             </nav>
 
@@ -365,12 +388,15 @@ export function Header({
                       className="alert-popover-item"
                       onClick={() => {
                         setAlertsOpen(false);
-                        if (alert.taskId) onSelectAlertTask?.(alert.taskId, alert.hostId);
+                        if (alert.groupId && (alert.kind === 'group_completed' || !alert.taskId) && onSelectAlertGroup) {
+                          onSelectAlertGroup(alert.groupId);
+                        } else if (alert.taskId) onSelectAlertTask?.(alert.taskId, alert.hostId);
                         else onSelectHost?.(alert.hostId);
                       }}
                     >
                       <div className="alert-popover-item-head">
                         <span className={alert.severity === 'critical' ? 'text-danger' : alert.severity === 'warning' ? 'text-warning' : 'text-info'}>
+                          {alert.kind === 'group_completed' && <Icon name="layers" size={12} className="alert-group-icon" />}
                           {alert.title}
                         </span>
                         <span className="tabular-num text-muted">{formatTimeOnly(alert.observedAt)}</span>

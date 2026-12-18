@@ -1,8 +1,12 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { parseHostUnreachableReconcileError, useMonitor } from './hooks/useMonitor';
 import { I18nProvider, translate } from './i18n';
 import { Header } from './components/Header';
-import { TaskFleetTree } from './components/TaskFleetTree';
+import { TaskFleetTree, fleetTaskOrder } from './components/TaskFleetTree';
+import { CampaignCockpit } from './components/CampaignCockpit';
+import { BatchActionBar, BatchModalHost } from './components/BatchActionBar';
+import { useCampaignWorkspace } from './hooks/useCampaignWorkspace';
+import { existingGroupNames } from './utils/batch-registry';
 import { TaskCockpit } from './components/TaskCockpit';
 import { EvidenceDrawer } from './components/EvidenceDrawer';
 import { SettingsModal, type SettingsTab } from './components/SettingsModal';
@@ -23,6 +27,17 @@ interface PendingForceLocalAction {
 }
 
 export function App() {
+  const [settingsModal, setSettingsModal] = useState<{ open: boolean; tab: SettingsTab }>({
+    open: false,
+    tab: 'appearance',
+  });
+  const [taskEditor, setTaskEditor] = useState<{
+    task: TaskRegistration | null;
+    hostId?: string;
+    focusAutoStart?: boolean;
+    initialProcess?: DiscoveredProcess | null;
+  } | null>(null);
+  const [batchModalOpen, setBatchModalOpen] = useState(false);
   const {
     snapshot,
     activeTask,
@@ -57,10 +72,13 @@ export function App() {
     announcement,
     lastSyncTime,
     alerts,
+    recentAlerts,
+    dismissedAlertIds,
+    dismissAlerts,
     unreadAlertCount,
     markAlertsRead,
     clearAlerts,
-  } = useMonitor();
+  } = useMonitor({ pauseRegistrySync: Boolean(taskEditor) || settingsModal.open || batchModalOpen });
 
   useEffect(() => {
     void window.desktop?.setActiveTask?.(activeTaskId).catch((error: unknown) => {
@@ -78,16 +96,6 @@ export function App() {
   }, []);
 
   const [isEvidenceOpen, setIsEvidenceOpen] = useState(false);
-  const [settingsModal, setSettingsModal] = useState<{ open: boolean; tab: SettingsTab }>({
-    open: false,
-    tab: 'appearance',
-  });
-  const [taskEditor, setTaskEditor] = useState<{
-    task: TaskRegistration | null;
-    hostId?: string;
-    focusAutoStart?: boolean;
-    initialProcess?: DiscoveredProcess | null;
-  } | null>(null);
   const [discoveryHostId, setDiscoveryHostId] = useState<string | null>(null);
   const [removingTask, setRemovingTask] = useState(false);
   const [taskActionError, setTaskActionError] = useState<string | null>(null);
@@ -100,6 +108,57 @@ export function App() {
 
   const t = (key: string, params?: Record<string, string | number | null | undefined>) =>
     translate(locale, key, params);
+
+  const [activeGroupId, setActiveGroupId] = useState<string | null>(null);
+  const workspace = useCampaignWorkspace({
+    snapshot,
+    registry,
+    preferences,
+    updatePreferences,
+    updateRegistry,
+    recentAlerts,
+    dismissedAlertIds,
+    dismissAlerts,
+  });
+  const { groups, selection, mutation, batchRequest } = workspace;
+  const activeGroup = activeGroupId ? groups.find((group) => group.groupId === activeGroupId) ?? null : null;
+  const sidebarViewMode = preferences.sidebarViewMode === 'group' ? 'group' : 'host';
+  useEffect(() => {
+    setBatchModalOpen(Boolean(batchRequest));
+  }, [batchRequest]);
+
+  const selectTask = useCallback(
+    (taskId: string, hostId?: string) => {
+      setActiveGroupId(null);
+      setActiveTaskId(taskId, hostId);
+    },
+    [setActiveTaskId],
+  );
+  const selectHostView = useCallback(
+    (hostId: string) => {
+      setActiveGroupId(null);
+      selectHost(hostId);
+    },
+    [selectHost],
+  );
+  const focusGroup = useCallback((groupId: string) => {
+    setIsEvidenceOpen(false);
+    setActiveGroupId(groupId);
+  }, []);
+
+  useEffect(() => window.desktop?.onFocusGroup?.(focusGroup), [focusGroup]);
+
+  const activeTaskGroupId = activeTaskId
+    ? groups.find((group) => group.members.some((member) => member.task.taskId === activeTaskId))?.groupId ?? null
+    : null;
+  const scopeGroupId = activeGroupId ?? activeTaskGroupId;
+  const groupNames = useMemo(() => existingGroupNames(registry), [registry]);
+
+  const [groupWindowError, setGroupWindowError] = useState<string | null>(null);
+  const openGroupWindow = (groupId: string) => {
+    setGroupWindowError(null);
+    void window.desktop?.openGroupWindow?.(groupId).catch(() => setGroupWindowError(groupId));
+  };
 
   const openGpu = () => {
     setGpuWindowError(null);
@@ -230,41 +289,27 @@ export function App() {
     }
   };
 
-  // Flatten tasks in fleet display order for Ctrl+1~9
-  const orderedTasks: TaskSnapshot[] = [];
-  if (snapshot) {
-    const hostMap = new Map<string, TaskSnapshot[]>();
-    for (const h of snapshot.hosts) hostMap.set(h.hostId, []);
-    for (const taskItem of snapshot.tasks) {
-      const list = hostMap.get(taskItem.hostId);
-      if (list) list.push(taskItem);
-      else hostMap.set(taskItem.hostId, [taskItem]);
-    }
-    for (const list of hostMap.values()) orderedTasks.push(...list);
-  }
+  // Flatten tasks in the exact sidebar display order for Ctrl+1~9
+  const orderedTasks: TaskSnapshot[] = snapshot
+    ? fleetTaskOrder(sidebarViewMode, snapshot.hosts, snapshot.tasks, groups)
+    : [];
 
-  const shortcutStateRef = useRef({
+  const shortcutState = {
     orderedTasks,
     refresh,
-    setActiveTaskId,
+    setActiveTaskId: selectTask,
     isSettingsOpen: settingsModal.open,
     isEvidenceOpen,
     taskEditor,
     discoveryHostId,
     pendingForceLocal,
     forceLocalBusy,
-  });
-  shortcutStateRef.current = {
-    orderedTasks,
-    refresh,
-    setActiveTaskId,
-    isSettingsOpen: settingsModal.open,
-    isEvidenceOpen,
-    taskEditor,
-    discoveryHostId,
-    pendingForceLocal,
-    forceLocalBusy,
+    selectionActive: selection.selectionMode || selection.selectedTaskIds.size > 0,
+    exitSelection: selection.exitSelection,
+    batchBlocking: Boolean(batchRequest) || Boolean(mutation.pendingForceLocal),
   };
+  const shortcutStateRef = useRef(shortcutState);
+  shortcutStateRef.current = shortcutState;
 
   useLayoutEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -304,10 +349,15 @@ export function App() {
           setSettingsModal((prev) => ({ ...prev, open: false }));
           return;
         }
+        if (state.selectionActive && !state.batchBlocking && !state.taskEditor && !isInput) {
+          state.exitSelection();
+          return;
+        }
       }
 
       if (
         state.pendingForceLocal ||
+        state.batchBlocking ||
         state.isSettingsOpen ||
         state.isEvidenceOpen ||
         state.taskEditor ||
@@ -368,8 +418,10 @@ export function App() {
           hosts={snapshot?.hosts ?? []}
           hostRegistrations={registry?.hosts ?? []}
           activeHostId={activeHostId}
-          activeTaskLabel={activeTask ? activeTaskRegistration?.label || activeTask.taskId : null}
-          onSelectHost={selectHost}
+          activeTaskLabel={activeGroup ? null : activeTask ? activeTaskRegistration?.label || activeTask.taskId : null}
+          activeGroupLabel={activeGroup?.label ?? null}
+          onSelectActiveGroup={activeGroup ? () => focusGroup(activeGroup.groupId) : undefined}
+          onSelectHost={selectHostView}
           onConnectHost={registry ? connectHost : undefined}
           connectingHostIds={connectingHostIds}
           hostConnectionErrors={hostConnectionErrors}
@@ -386,7 +438,8 @@ export function App() {
           unreadAlertCount={unreadAlertCount}
           onMarkAlertsRead={markAlertsRead}
           onClearAlerts={clearAlerts}
-          onSelectAlertTask={(taskId, hostId) => setActiveTaskId(taskId, hostId)}
+          onSelectAlertTask={(taskId, hostId) => selectTask(taskId, hostId)}
+          onSelectAlertGroup={focusGroup}
         />
 
         {(isLoadingSnapshot || isLoadingPreferences || isSavingPreferences) && (
@@ -435,6 +488,15 @@ export function App() {
           </div>
         )}
 
+        {groupWindowError && (
+          <div className="global-error-banner alert alert-danger" role="alert">
+            <span>{t('campaign.popoutFailed')}</span>
+            <button type="button" className="btn btn-secondary btn-xs" onClick={() => openGroupWindow(groupWindowError)}>
+              {t('campaign.popout')}
+            </button>
+          </div>
+        )}
+
         {gpuWindowError && (
           <div className="global-error-banner alert alert-danger" role="alert">
             <span>{gpuWindowError}</span>
@@ -451,11 +513,11 @@ export function App() {
             tasks={snapshot?.tasks ?? []}
             activeTaskId={activeTaskId}
             activeHostId={activeHostId}
-            onSelectHost={selectHost}
+            onSelectHost={selectHostView}
             onConnectHost={registry ? connectHost : undefined}
             connectingHostIds={connectingHostIds}
             disabledHostIds={registry?.hosts.filter((host) => !host.enabled).map((host) => host.hostId)}
-            onSelectTask={setActiveTaskId}
+            onSelectTask={(taskId) => selectTask(taskId)}
             registrations={registry?.tasks}
             onAddTask={registry ? addTask : undefined}
             onEditTask={(taskId) => {
@@ -467,11 +529,27 @@ export function App() {
             }}
             onRemoveTask={(taskId) => void removeTask(taskId)}
             onOpenHostSettings={() => setSettingsModal({ open: true, tab: 'hosts' })}
-            isSaving={removingTask}
+            isSaving={removingTask || mutation.busy}
+            groups={groups}
+            ungroupedTaskIds={workspace.ungroupedTaskIds}
+            viewMode={sidebarViewMode}
+            onChangeViewMode={registry ? workspace.changeSidebarViewMode : undefined}
+            activeGroupId={activeGroup?.groupId ?? null}
+            onSelectGroup={focusGroup}
+            selectionMode={selection.selectionMode}
+            selectedTaskIds={selection.selectedTaskIds}
+            onToggleSelectionMode={registry ? selection.toggleSelectionMode : undefined}
+            onToggleTaskSelection={registry ? selection.toggleTask : undefined}
+            onQuickSelect={(preset, scopeId) =>
+              workspace.quickSelect(preset, {
+                groupId: preset === 'group' ? scopeId ?? scopeGroupId : null,
+                hostId: preset === 'host' ? scopeId ?? activeHostId : null,
+              })
+            }
           />
 
           <div className="host-workspace">
-            {activeHost && (
+            {activeHost && !activeGroup && (
               <HostConnectionPanel
                 host={activeHost}
                 registration={activeHostRegistration ?? undefined}
@@ -484,7 +562,32 @@ export function App() {
               />
             )}
 
-            {activeTask ? (
+            {activeGroup ? (
+              <CampaignCockpit
+                group={activeGroup}
+                hostRegistrations={registry?.hosts ?? []}
+                sources={snapshot?.sources ?? []}
+                progressMode={workspace.progressModeFor(activeGroup.groupId)}
+                onChangeProgressMode={(mode) => workspace.changeProgressMode(activeGroup.groupId, mode)}
+                selectedTaskIds={selection.selectedTaskIds}
+                onToggleTaskSelection={selection.toggleTask}
+                onSetTasksSelected={selection.setMany}
+                onSelectGroupMembers={(taskIds) => selection.setSelection(taskIds)}
+                onSelectTask={(taskId, hostId) => selectTask(taskId, hostId)}
+                onSelectHost={selectHostView}
+                onRenameGroup={(label) => workspace.renameGroup(activeGroup, label, (next) => setActiveGroupId(next))}
+                onUngroupTasks={(taskIds) => workspace.ungroupTasks(taskIds, () => setActiveGroupId(null))}
+                onOpenBatchAutoStart={(taskIds) => workspace.openBatch({ kind: 'autostart', taskIds })}
+                onOpenPopout={window.desktop?.openGroupWindow ? () => openGroupWindow(activeGroup.groupId) : undefined}
+                onRearmTasks={workspace.rearmTasks}
+                onCleanupCompleted={(taskIds) => workspace.openBatch({ kind: 'delete', taskIds })}
+                dismissedAttentionIds={dismissedAlertIds}
+                onDismissAttention={workspace.dismissAttention}
+                onRefresh={() => void refresh()}
+                busy={mutation.busy}
+                actionError={batchRequest ? null : mutation.error}
+              />
+            ) : activeTask ? (
               <TaskCockpit
                 task={activeTask}
                 host={activeHost}
@@ -526,7 +629,7 @@ export function App() {
                 taskCount={activeHostTasks.length}
                 hostTasks={activeHostTasks}
                 taskRegistrations={registry?.tasks ?? []}
-                onSelectTask={(taskId) => setActiveTaskId(taskId, activeHostId ?? undefined)}
+                onSelectTask={(taskId) => selectTask(taskId, activeHostId ?? undefined)}
                 onAddTask={registry?.hosts.length ? () => addTask() : undefined}
                 onDiscoverProcesses={
                   activeHostId && window.monitor?.discoverProcesses
@@ -534,6 +637,18 @@ export function App() {
                     : undefined
                 }
                 onOpenSettings={() => setSettingsModal({ open: true, tab: 'hosts' })}
+              />
+            )}
+
+            {registry && (selection.selectionMode || selection.selectedTaskIds.size > 0) && (
+              <BatchActionBar
+                count={selection.selectedTaskIds.size}
+                busy={mutation.busy}
+                onAction={(kind) => workspace.openBatch({ kind, taskIds: [...selection.selectedTaskIds] })}
+                onQuickSelect={(preset) => workspace.quickSelect(preset, { groupId: scopeGroupId, hostId: activeHostId })}
+                canSelectGroup={Boolean(scopeGroupId)}
+                canSelectHost={Boolean(activeHostId)}
+                onExit={selection.exitSelection}
               />
             )}
           </div>
@@ -559,9 +674,21 @@ export function App() {
           registryError={registryError}
         />
 
+        <BatchModalHost
+          request={batchRequest}
+          registry={registry}
+          snapshotTasks={snapshot?.tasks ?? []}
+          mutation={mutation}
+          onClose={workspace.closeBatch}
+          onCompleted={(request) => {
+            if (request.kind === 'delete' || request.kind === 'group') selection.exitSelection();
+          }}
+        />
+
         {taskEditor && registry && (
           <TaskEditor
             registry={registry}
+            existingGroups={groupNames}
             task={taskEditor.task}
             hostId={taskEditor.hostId}
             initialProcess={taskEditor.initialProcess}
@@ -571,7 +698,7 @@ export function App() {
             onSave={updateRegistry}
             onReload={reloadRegistry}
             onSaved={(taskId, savedHostId) => {
-              setActiveTaskId(taskId, savedHostId);
+              selectTask(taskId, savedHostId);
               setTaskEditor(null);
             }}
             onOpenSettings={() => {

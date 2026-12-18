@@ -380,6 +380,7 @@ export function SettingsModal({
     hostDisconnectThresholdSeconds: preferences.alerts?.hostDisconnectThresholdSeconds ?? 30,
     cooldownSeconds: preferences.alerts?.cooldownSeconds ?? 300,
     enabledKinds: preferences.alerts?.enabledKinds ?? [...ALL_ALERT_KINDS],
+    groupCompletedNotification: preferences.alerts?.groupCompletedNotification,
     webhooks: preferences.alerts?.webhooks ? structuredClone(preferences.alerts.webhooks) : [],
   }));
   const [stallThresholdStr, setStallThresholdStr] = useState(() =>
@@ -407,6 +408,7 @@ export function SettingsModal({
         hostDisconnectThresholdSeconds: discSec,
         cooldownSeconds: coolSec,
         enabledKinds: preferences.alerts?.enabledKinds ?? [...ALL_ALERT_KINDS],
+        groupCompletedNotification: preferences.alerts?.groupCompletedNotification,
         webhooks: preferences.alerts?.webhooks ? structuredClone(preferences.alerts.webhooks) : [],
       });
       setStallThresholdStr(String(stallMin));
@@ -976,6 +978,10 @@ export function SettingsModal({
         hostDisconnectThresholdSeconds: discVal,
         cooldownSeconds: coolVal,
         enabledKinds: alertDraft.enabledKinds ?? [...ALL_ALERT_KINDS],
+        // Only persisted once explicitly chosen; otherwise the collector follows the training_completed rule.
+        ...(alertDraft.groupCompletedNotification !== undefined
+          ? { groupCompletedNotification: alertDraft.groupCompletedNotification }
+          : {}),
         webhooks: cleanedWebhooks.map((w) => ({
           enabled: w.enabled,
           kind: w.kind,
@@ -1882,6 +1888,20 @@ export function SettingsModal({
                     );
                   })}
                 </div>
+                <label className="setting-check-row alert-group-completed-row">
+                  <input
+                    type="checkbox"
+                    checked={
+                      alertDraft.groupCompletedNotification ??
+                      (alertDraft.enabledKinds ?? ALL_ALERT_KINDS).includes('training_completed')
+                    }
+                    onChange={(e) => setAlertDraft((prev) => ({ ...prev, groupCompletedNotification: e.target.checked }))}
+                  />
+                  <span>
+                    {t('settings.alertGroupCompleted')}
+                    <span className="form-hint">{t('settings.alertGroupCompletedHint')}</span>
+                  </span>
+                </label>
               </section>
 
               <section className="modal-section">

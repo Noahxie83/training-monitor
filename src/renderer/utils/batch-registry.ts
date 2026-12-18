@@ -1,0 +1,390 @@
+import type {
+  AutoStartConfig,
+  HostRegistration,
+  Lifecycle,
+  Registry,
+  TaskRegistration,
+  TaskSnapshot,
+} from '../../shared/contracts';
+import { validateAutoStartConfig } from '../../shared/auto-start';
+import { validateGroupId } from '../../shared/validate';
+import { newAutoStartArmId } from '../components/AutoStartFields';
+
+/**
+ * Pure registry patchers for multi-task batch operations.
+ *
+ * Every builder returns a complete next registry so the caller can persist it with a single
+ * atomic `saveRegistry` call. None of them touches `gpuSharing.groupId`, so grouping never
+ * changes a task's launch configuration hash.
+ */
+
+export type BatchSkipReason =
+  | 'missing'
+  | 'no_autostart'
+  | 'not_ssh'
+  | 'running'
+  | 'already_disabled'
+  | 'no_sharing'
+  | 'invalid';
+
+export interface BatchSkippedTask {
+  taskId: string;
+  reason: BatchSkipReason;
+}
+
+export type TaskSnapshotLookup = ReadonlyMap<string, Pick<TaskSnapshot, 'lifecycle' | 'autoStart'>>;
+
+export function snapshotLookup(tasks: readonly TaskSnapshot[] | undefined | null): TaskSnapshotLookup {
+  return new Map((tasks ?? []).map((task) => [task.taskId, task]));
+}
+
+function hostById(registry: Registry): Map<string, HostRegistration> {
+  return new Map(registry.hosts.map((host) => [host.hostId, host]));
+}
+
+function idSet(taskIds: Iterable<string>): Set<string> {
+  return new Set(taskIds);
+}
+
+/** Removes every selected task from the registry in one pass (never kills remote processes). */
+export function buildBatchRemoveRegistry(registry: Registry, taskIds: Iterable<string>): Registry {
+  const ids = idSet(taskIds);
+  return { ...registry, tasks: registry.tasks.filter((task) => !ids.has(task.taskId)) };
+}
+
+/**
+ * Assigns `nextGroup` to every selected task. `null` explicitly ungroups the task (and does not
+ * fall back to `gpuSharing.groupId`). An empty string is rejected; callers must pass `null`.
+ */
+export function buildBatchGroupRegistry(registry: Registry, taskIds: Iterable<string>, nextGroup: string | null): Registry {
+  const ids = idSet(taskIds);
+  const group = nextGroup === null ? null : validateGroupId(nextGroup);
+  return {
+    ...registry,
+    tasks: registry.tasks.map((task) => (ids.has(task.taskId) ? { ...task, group } : task)),
+  };
+}
+
+export interface BatchRearmPlan {
+  registry: Registry;
+  updatedIds: string[];
+  /** Tasks whose auto-start was disabled and is re-enabled by this re-arm. */
+  reenabledIds: string[];
+  skippedRunningIds: string[];
+  skippedIneligibleIds: string[];
+  skipped: BatchSkippedTask[];
+}
+
+function rearmEligibility(task: TaskRegistration, hosts: Map<string, HostRegistration>): BatchSkipReason | null {
+  if (!task.autoStart) return 'no_autostart';
+  if (hosts.get(task.hostId)?.target.kind !== 'ssh') return 'not_ssh';
+  return null;
+}
+
+/**
+ * Re-arms server-hosted auto-start for the selected tasks with a fresh `armId`.
+ * Running tasks are skipped unless `includeRunning` is set (which only refreshes the remote
+ * guard and never interrupts the running process).
+ */
+export function buildBatchRearmRegistry(
+  registry: Registry,
+  taskIds: Iterable<string>,
+  snapshots: TaskSnapshotLookup,
+  opts: { includeRunning: boolean },
+): BatchRearmPlan {
+  const ids = idSet(taskIds);
+  const hosts = hostById(registry);
+  const present = new Set(registry.tasks.map((task) => task.taskId));
+  const updatedIds: string[] = [];
+  const reenabledIds: string[] = [];
+  const skippedRunningIds: string[] = [];
+  const skipped: BatchSkippedTask[] = [...ids].filter((id) => !present.has(id)).map((taskId) => ({ taskId, reason: 'missing' as const }));
+  const tasks = registry.tasks.map((task) => {
+    if (!ids.has(task.taskId)) return task;
+    const ineligible = rearmEligibility(task, hosts);
+    if (ineligible) {
+      skipped.push({ taskId: task.taskId, reason: ineligible });
+      return task;
+    }
+    if (snapshots.get(task.taskId)?.lifecycle === 'running' && !opts.includeRunning) {
+      skippedRunningIds.push(task.taskId);
+      skipped.push({ taskId: task.taskId, reason: 'running' });
+      return task;
+    }
+    const candidate: AutoStartConfig = {
+      ...task.autoStart!,
+      execution: 'server_tmux',
+      enabled: true,
+      armId: newAutoStartArmId(),
+    };
+    try {
+      const autoStart = validateAutoStartConfig(candidate, task);
+      if (!task.autoStart!.enabled) reenabledIds.push(task.taskId);
+      updatedIds.push(task.taskId);
+      return { ...task, autoStart };
+    } catch {
+      skipped.push({ taskId: task.taskId, reason: 'invalid' });
+      return task;
+    }
+  });
+  return {
+    registry: { ...registry, tasks },
+    updatedIds,
+    reenabledIds,
+    skippedRunningIds,
+    skippedIneligibleIds: skipped.filter((item) => item.reason !== 'running').map((item) => item.taskId),
+    skipped,
+  };
+}
+
+export interface BatchDisablePlan {
+  registry: Registry;
+  updatedIds: string[];
+  skipped: BatchSkippedTask[];
+}
+
+/** Disables auto-start (`enabled: false`) on every selected task that currently has it enabled. */
+export function buildBatchDisableAutoStartRegistry(registry: Registry, taskIds: Iterable<string>): BatchDisablePlan {
+  const ids = idSet(taskIds);
+  const present = new Set(registry.tasks.map((task) => task.taskId));
+  const updatedIds: string[] = [];
+  const skipped: BatchSkippedTask[] = [...ids].filter((id) => !present.has(id)).map((taskId) => ({ taskId, reason: 'missing' as const }));
+  const tasks = registry.tasks.map((task) => {
+    if (!ids.has(task.taskId)) return task;
+    if (!task.autoStart) {
+      skipped.push({ taskId: task.taskId, reason: 'no_autostart' });
+      return task;
+    }
+    if (!task.autoStart.enabled) {
+      skipped.push({ taskId: task.taskId, reason: 'already_disabled' });
+      return task;
+    }
+    updatedIds.push(task.taskId);
+    return { ...task, autoStart: { ...task.autoStart, enabled: false } };
+  });
+  return { registry: { ...registry, tasks }, updatedIds, skipped };
+}
+
+/** Tri-state patch: every omitted field keeps each task's current value. */
+export interface BatchAutoStartPatch {
+  minFreeMemoryMiB?: number;
+  minFreeDiskMiB?: number;
+  idleSeconds?: number;
+  maxDevices?: number;
+  maxWorkersPerDevice?: number;
+  retryOnExit?: boolean;
+  maxRetries?: number;
+  retryBackoffSeconds?: number;
+}
+
+export type BatchAutoStartField = keyof BatchAutoStartPatch;
+
+export const BATCH_AUTOSTART_LIMITS: Record<Exclude<BatchAutoStartField, 'retryOnExit'>, { min: number; max: number }> = {
+  minFreeMemoryMiB: { min: 1, max: 1_048_576 },
+  minFreeDiskMiB: { min: 0, max: 1_073_741_824 },
+  idleSeconds: { min: 1, max: 86_400 },
+  maxDevices: { min: 1, max: 64 },
+  maxWorkersPerDevice: { min: 1, max: 16 },
+  maxRetries: { min: 0, max: 100 },
+  retryBackoffSeconds: { min: 0, max: 86_400 },
+};
+
+export type BatchAutoStartWarning = 'utilization_raised' | 'sharing_fields_skipped';
+
+export interface BatchAutoStartPlan {
+  registry: Registry;
+  /** Tasks whose auto-start payload actually changed (these receive a fresh `armId`). */
+  updatedIds: string[];
+  /** Eligible tasks whose payload already matched the patch. */
+  unchangedIds: string[];
+  skippedIneligibleIds: string[];
+  skipped: BatchSkippedTask[];
+  /** Tasks where `maxUtilizationPercent` was raised to 100 because `minFreeMemoryMiB` was set. */
+  utilizationRaisedIds: string[];
+  /** Tasks that received the non-sharing fields but had no `gpuSharing` for the sharing fields. */
+  sharingSkippedIds: string[];
+  warnings: BatchAutoStartWarning[];
+}
+
+const SHARING_FIELDS: readonly BatchAutoStartField[] = ['maxDevices', 'maxWorkersPerDevice'];
+
+export function patchHasChanges(patch: BatchAutoStartPatch): boolean {
+  return Object.values(patch).some((value) => value !== undefined);
+}
+
+function stableKey(config: AutoStartConfig): string {
+  const { armId: _armId, ...rest } = config;
+  const sort = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(sort);
+    if (value && typeof value === 'object') {
+      return Object.fromEntries(
+        Object.keys(value as Record<string, unknown>)
+          .sort()
+          .filter((key) => (value as Record<string, unknown>)[key] !== undefined)
+          .map((key) => [key, sort((value as Record<string, unknown>)[key])]),
+      );
+    }
+    return value;
+  };
+  return JSON.stringify(sort(rest));
+}
+
+/**
+ * Applies a tri-state auto-start patch to every eligible selected task.
+ *
+ * Invariants (Review Focus #4):
+ * - Setting `minFreeMemoryMiB` raises `maxUtilizationPercent` to 100 on tasks below 100 so an old
+ *   idle-cap threshold cannot deadlock the free-memory gate on shared GPUs.
+ * - Non-SSH hosts and tasks without auto-start are skipped; sharing-only patches skip tasks
+ *   without `gpuSharing` instead of failing the whole batch.
+ * - `enabled` is preserved; `armId` is refreshed only for tasks whose payload actually changed.
+ * - Every modified task is validated with `validateAutoStartConfig`; failures are skipped as `invalid`.
+ */
+export function buildBatchPatchAutoStartRegistry(
+  registry: Registry,
+  taskIds: Iterable<string>,
+  patch: BatchAutoStartPatch,
+): BatchAutoStartPlan {
+  const ids = idSet(taskIds);
+  const hosts = hostById(registry);
+  const present = new Set(registry.tasks.map((task) => task.taskId));
+  const touchesSharing = SHARING_FIELDS.some((field) => patch[field] !== undefined);
+  const touchesOther = (Object.keys(patch) as BatchAutoStartField[]).some(
+    (field) => !SHARING_FIELDS.includes(field) && patch[field] !== undefined,
+  );
+  const updatedIds: string[] = [];
+  const unchangedIds: string[] = [];
+  const utilizationRaisedIds: string[] = [];
+  const sharingSkippedIds: string[] = [];
+  const skipped: BatchSkippedTask[] = [...ids].filter((id) => !present.has(id)).map((taskId) => ({ taskId, reason: 'missing' as const }));
+
+  const tasks = registry.tasks.map((task) => {
+    if (!ids.has(task.taskId)) return task;
+    const prior = task.autoStart;
+    if (!prior) {
+      skipped.push({ taskId: task.taskId, reason: 'no_autostart' });
+      return task;
+    }
+    if (hosts.get(task.hostId)?.target.kind !== 'ssh') {
+      skipped.push({ taskId: task.taskId, reason: 'not_ssh' });
+      return task;
+    }
+    const hasSharing = prior.gpuSharing !== undefined;
+    if (touchesSharing && !touchesOther && !hasSharing) {
+      skipped.push({ taskId: task.taskId, reason: 'no_sharing' });
+      return task;
+    }
+    const next: AutoStartConfig = { ...prior };
+    if (patch.minFreeMemoryMiB !== undefined) {
+      next.minFreeMemoryMiB = patch.minFreeMemoryMiB;
+      if (next.maxUtilizationPercent < 100) {
+        next.maxUtilizationPercent = 100;
+        if (prior.maxUtilizationPercent < 100) utilizationRaisedIds.push(task.taskId);
+      }
+    }
+    if (patch.minFreeDiskMiB !== undefined) next.minFreeDiskMiB = patch.minFreeDiskMiB;
+    if (patch.idleSeconds !== undefined) next.idleSeconds = patch.idleSeconds;
+    if (patch.retryOnExit !== undefined) next.retryOnExit = patch.retryOnExit;
+    if (patch.maxRetries !== undefined) next.maxRetries = patch.maxRetries;
+    if (patch.retryBackoffSeconds !== undefined) next.retryBackoffSeconds = patch.retryBackoffSeconds;
+    if (touchesSharing) {
+      if (hasSharing) {
+        next.gpuSharing = {
+          ...prior.gpuSharing!,
+          ...(patch.maxDevices !== undefined ? { maxDevices: patch.maxDevices } : {}),
+          ...(patch.maxWorkersPerDevice !== undefined ? { maxWorkersPerDevice: patch.maxWorkersPerDevice } : {}),
+        };
+      } else {
+        sharingSkippedIds.push(task.taskId);
+      }
+    }
+    if (stableKey(next) === stableKey(prior)) {
+      unchangedIds.push(task.taskId);
+      return task;
+    }
+    try {
+      const autoStart = validateAutoStartConfig({ ...next, armId: newAutoStartArmId() }, task);
+      updatedIds.push(task.taskId);
+      return { ...task, autoStart };
+    } catch {
+      const raised = utilizationRaisedIds.indexOf(task.taskId);
+      if (raised >= 0) utilizationRaisedIds.splice(raised, 1);
+      const sharing = sharingSkippedIds.indexOf(task.taskId);
+      if (sharing >= 0) sharingSkippedIds.splice(sharing, 1);
+      skipped.push({ taskId: task.taskId, reason: 'invalid' });
+      return task;
+    }
+  });
+
+  const warnings: BatchAutoStartWarning[] = [];
+  if (utilizationRaisedIds.length > 0) warnings.push('utilization_raised');
+  if (sharingSkippedIds.length > 0) warnings.push('sharing_fields_skipped');
+  return {
+    registry: { ...registry, tasks },
+    updatedIds,
+    unchangedIds,
+    skippedIneligibleIds: skipped.map((item) => item.taskId),
+    skipped,
+    utilizationRaisedIds,
+    sharingSkippedIds,
+    warnings,
+  };
+}
+
+export type CommonValue<T> = { kind: 'none' } | { kind: 'same'; value: T } | { kind: 'mixed' };
+
+/** Summarizes the current value of an auto-start field across the eligible tasks. */
+export function commonAutoStartValue<T>(
+  tasks: readonly TaskRegistration[],
+  read: (config: AutoStartConfig) => T | undefined,
+): CommonValue<T> {
+  let seen = false;
+  let value: T | undefined;
+  for (const task of tasks) {
+    if (!task.autoStart) continue;
+    const next = read(task.autoStart);
+    if (!seen) {
+      seen = true;
+      value = next;
+    } else if (next !== value) {
+      return { kind: 'mixed' };
+    }
+  }
+  if (!seen || value === undefined) return { kind: 'none' };
+  return { kind: 'same', value };
+}
+
+export type LifecycleBucket = 'completed' | 'failed' | 'running' | 'waiting' | 'other';
+
+/** Coarse status bucket used by batch previews and quick-select presets. */
+export function lifecycleBucket(task: Pick<TaskSnapshot, 'lifecycle' | 'autoStart'> | undefined): LifecycleBucket {
+  if (!task) return 'other';
+  const lifecycle: Lifecycle = task.lifecycle;
+  if (lifecycle === 'running') return 'running';
+  if (lifecycle === 'completed') return 'completed';
+  if (lifecycle === 'failed') return 'failed';
+  const phase = task.autoStart?.phase;
+  if (phase === 'waiting' || phase === 'countdown' || phase === 'starting') return 'waiting';
+  return 'other';
+}
+
+export function countLifecycleBuckets(
+  taskIds: Iterable<string>,
+  snapshots: TaskSnapshotLookup,
+): Record<LifecycleBucket, number> {
+  const counts: Record<LifecycleBucket, number> = { completed: 0, failed: 0, running: 0, waiting: 0, other: 0 };
+  for (const id of taskIds) counts[lifecycleBucket(snapshots.get(id))] += 1;
+  return counts;
+}
+
+/** Ordered list of distinct explicit/inherited group names, for group pickers and datalists. */
+export function existingGroupNames(registry: Registry | null | undefined): string[] {
+  const names = new Set<string>();
+  for (const task of registry?.tasks ?? []) {
+    if (task.group === null) continue;
+    const explicit = task.group?.trim();
+    if (explicit) names.add(explicit);
+    else if (task.autoStart?.gpuSharing?.groupId) names.add(task.autoStart.gpuSharing.groupId);
+  }
+  return [...names].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+}

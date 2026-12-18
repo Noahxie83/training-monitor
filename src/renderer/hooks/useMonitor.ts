@@ -1,10 +1,36 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { projectRegistrySnapshot } from '../../shared/registry-snapshot';
-import type { MonitorSnapshot, MonitorUpdate } from '../../shared/api';
+import { RECENT_ALERT_LIMIT, type MonitorSnapshot, type MonitorUpdate } from '../../shared/api';
 import type { AlertEvent, Preferences, Registry, SaveRegistryOptions } from '../../shared/contracts';
 import { translate, type Locale } from '../i18n';
 
 const MAX_RECENT_ALERTS = 50;
+
+function alertTime(alert: AlertEvent): number {
+  const value = Date.parse(alert.observedAt);
+  return Number.isFinite(value) ? value : 0;
+}
+
+/** Merges alert lists newest-first, deduplicated by `alertId` (first occurrence wins). */
+export function mergeAlerts(primary: readonly AlertEvent[], secondary: readonly AlertEvent[], limit: number): AlertEvent[] {
+  const seen = new Set<string>();
+  const merged: AlertEvent[] = [];
+  for (const alert of [...primary, ...secondary]) {
+    if (seen.has(alert.alertId)) continue;
+    seen.add(alert.alertId);
+    merged.push(alert);
+  }
+  merged.sort((a, b) => alertTime(b) - alertTime(a));
+  return merged.slice(0, limit);
+}
+
+export interface UseMonitorOptions {
+  /**
+   * While true (an editing modal is open), external `registryChanged` events are buffered instead
+   * of replacing the registry under the editor; the newest buffered revision is applied on resume.
+   */
+  pauseRegistrySync?: boolean;
+}
 
 export class HostUnreachableReconcileClientError extends Error {
   readonly code = 'HOST_UNREACHABLE_RECONCILE' as const;
@@ -61,7 +87,8 @@ function applyDocumentTheme(nextTheme: 'light' | 'dark'): void {
   }
 }
 
-export function useMonitor() {
+export function useMonitor(options: UseMonitorOptions = {}) {
+  const pauseRegistrySync = options.pauseRegistrySync === true;
   const [cachedSnapshot, setSnapshot] = useState<MonitorSnapshot | null>(null);
   const [selection, setSelection] = useState<{ hostId: string | null; taskId: string | null; view: 'host' | 'task' }>({
     hostId: null,
@@ -77,7 +104,14 @@ export function useMonitor() {
   const [resolvedTheme, setResolvedTheme] = useState<'light' | 'dark'>('dark');
   const [registry, setRegistry] = useState<Registry | null>(null);
   const [alerts, setAlerts] = useState<AlertEvent[]>([]);
+  // Alert history feeding campaign attention items. Unlike the bell list it is never wiped by
+  // "mark read" / "clear"; only explicit dismissals (dismissedAlertIds) hide an item.
+  const [recentAlerts, setRecentAlerts] = useState<AlertEvent[]>([]);
+  const [dismissedAlertIds, setDismissedAlertIds] = useState<ReadonlySet<string>>(() => new Set());
   const [unreadAlertCount, setUnreadAlertCount] = useState<number>(0);
+  const pauseRegistrySyncRef = useRef(pauseRegistrySync);
+  pauseRegistrySyncRef.current = pauseRegistrySync;
+  const pendingExternalRegistryRef = useRef<Registry | null>(null);
 
   const snapshot = useMemo(
     () =>
@@ -210,6 +244,26 @@ export function useMonitor() {
     }
   }, [applyTheme]);
 
+  const registryRef = useRef<Registry | null>(registry);
+  registryRef.current = registry;
+  const applyExternalRegistry = useCallback((value: Registry) => {
+    const current = registryRef.current;
+    if (current && current.revision > value.revision) return;
+    registryRef.current = value;
+    setRegistry((previous) => (previous && previous.revision > value.revision ? previous : value));
+    // A newer registry from another window resolves a stale REVISION_CONFLICT banner.
+    setRegistryError(null);
+  }, []);
+
+  // Apply the newest registry buffered while an editing modal was open.
+  useEffect(() => {
+    if (pauseRegistrySync) return;
+    const pending = pendingExternalRegistryRef.current;
+    if (!pending) return;
+    pendingExternalRegistryRef.current = null;
+    applyExternalRegistry(pending);
+  }, [pauseRegistrySync, applyExternalRegistry]);
+
   // Load initial data and subscribe
   useEffect(() => {
     let mounted = true;
@@ -230,7 +284,13 @@ export function useMonitor() {
       setPreferencesSaveError(null);
     });
     const stopRegistryUpdates = window.desktop?.onRegistryChanged((value) => {
-      if (mounted) setRegistry((previous) => (previous && previous.revision > value.revision ? previous : value));
+      if (!mounted) return;
+      if (pauseRegistrySyncRef.current) {
+        const pending = pendingExternalRegistryRef.current;
+        if (!pending || pending.revision <= value.revision) pendingExternalRegistryRef.current = value;
+        return;
+      }
+      applyExternalRegistry(value);
     });
     const stopFocusTask = window.desktop?.onFocusTask?.((taskId, explicitHostId) => {
       if (!mounted) return;
@@ -263,6 +323,19 @@ export function useMonitor() {
         }
       });
 
+    const hydrate = window.monitor.getRecentAlerts?.();
+    if (hydrate) {
+      void hydrate
+        .then((history) => {
+          if (!mounted || !Array.isArray(history)) return;
+          setAlerts((prev) => mergeAlerts(prev, history, MAX_RECENT_ALERTS));
+          setRecentAlerts((prev) => mergeAlerts(prev, history, RECENT_ALERT_LIMIT));
+        })
+        .catch((err: unknown) => {
+          console.warn('MONITOR_RECENT_ALERTS_UNAVAILABLE', err);
+        });
+    }
+
     const unsubscribe = window.monitor.subscribe((update: MonitorUpdate) => {
       if (update.kind === 'snapshot') {
         setSnapshot(update.snapshot);
@@ -294,6 +367,7 @@ export function useMonitor() {
         }
       } else if (update.kind === 'alert') {
         setAlerts((prev) => [update.alert, ...prev.filter((a) => a.alertId !== update.alert.alertId)].slice(0, MAX_RECENT_ALERTS));
+        setRecentAlerts((prev) => mergeAlerts([update.alert], prev, RECENT_ALERT_LIMIT));
         setUnreadAlertCount((c) => c + 1);
       }
     });
@@ -309,7 +383,7 @@ export function useMonitor() {
       stopRegistryUpdates?.();
       stopFocusTask?.();
     };
-  }, [applyTheme, retryPreferencesLoad, retrySnapshotLoad]);
+  }, [applyTheme, retryPreferencesLoad, retrySnapshotLoad, applyExternalRegistry]);
 
   const activeHost = snapshot?.hosts.find((host) => host.hostId === selection.hostId) ?? snapshot?.hosts[0] ?? null;
   const hostTasks = snapshot?.tasks.filter((task) => task.hostId === activeHost?.hostId) ?? [];
@@ -499,6 +573,15 @@ export function useMonitor() {
     setAlerts([]);
     markAlertsRead();
   }, [markAlertsRead]);
+  const dismissAlerts = useCallback((alertIds: readonly string[]) => {
+    if (alertIds.length === 0) return;
+    setDismissedAlertIds((previous) => {
+      const next = new Set(previous);
+      for (const id of alertIds) next.add(id);
+      return next;
+    });
+  }, []);
+  const dismissAlert = useCallback((alertId: string) => dismissAlerts([alertId]), [dismissAlerts]);
 
   return {
     snapshot,
@@ -535,6 +618,10 @@ export function useMonitor() {
     announcement,
     lastSyncTime,
     alerts,
+    recentAlerts,
+    dismissedAlertIds,
+    dismissAlert,
+    dismissAlerts,
     unreadAlertCount,
     markAlertsRead,
     clearAlerts,

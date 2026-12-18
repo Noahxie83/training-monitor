@@ -2,7 +2,7 @@ import React, { Component, useEffect, useState, type ErrorInfo, type ReactNode }
 import { translate, type Locale } from '../i18n';
 import { Icon } from './Icon';
 
-type Surface = 'main' | 'gpu';
+type Surface = 'main' | 'gpu' | 'group';
 type Theme = 'light' | 'dark';
 
 interface BoundaryState {
@@ -49,7 +49,7 @@ function ErrorScreen({ error, componentStack, surface }: { error: Error; compone
 
   const { locale, theme } = presentation;
   const t = (key: string) => translate(locale, key);
-  const title = t(surface === 'gpu' ? 'app.gpuMonitorTitle' : 'app.title');
+  const title = t(surface === 'gpu' ? 'app.gpuMonitorTitle' : surface === 'group' ? 'groupWindow.title' : 'app.title');
   const message = error.message || t('recovery.unknownError');
   const details = [title, error.stack || message, componentStack].filter(Boolean).join('\n\n');
   const diagnostic = details.length <= MAX_DIAGNOSTIC_LENGTH
