@@ -58,6 +58,7 @@ _ACTIVE_STATES = {"waiting", "countdown", "blocked", "starting"}
 _TERMINAL_STATES = {"started", "failed", "cancelled"}
 _ALL_STATES = _ACTIVE_STATES | _TERMINAL_STATES | {"missing"}
 _WATCHER_REPAIR_CODES = {"SERVER_WAITER_LOST", "SERVER_WAITER_START_FAILED", "SERVER_WAITER_REPAIR_PENDING"}
+_WATCHER_FAILURE_CODES = _WATCHER_REPAIR_CODES | {"SERVER_WAITER_REPAIR_EXHAUSTED", "RUNTIME_DIRECTORY_INVALID", "TMUX_UNAVAILABLE"}
 _UNFENCED = object()
 
 
@@ -442,7 +443,14 @@ def _validate_manager_request(request):
                     raise _AgentError("INVALID_REQUEST")
                 common[field] = value
 
-    if operation in {"ensure_server_wait", "refresh_server_wait_guard"}:
+    if operation == "cancel_server_wait":
+        if request.get("cancelToken") is not None:
+            common["cancelToken"] = _arm_id(request["cancelToken"])
+        require_idle = request.get("requireIdle", False)
+        if type(require_idle) is not bool:
+            raise _AgentError("INVALID_REQUEST")
+        common["requireIdle"] = require_idle
+    if operation in {"ensure_server_wait", "refresh_server_wait_guard"} or common.get("requireIdle"):
         idle_seconds = request.get("idleSeconds")
         if type(idle_seconds) is not int or not 1 <= idle_seconds <= 86400:
             raise _AgentError("INVALID_REQUEST")
@@ -555,7 +563,7 @@ def _canonical_roots(launcher, host_roots, task_directories):
     return hosts, tasks
 
 
-def _validate_launch_request(launcher, common):
+def _validate_launch_request(launcher, common, *, require_launchable=True):
     launch_request = common["launchRequest"]
     if launch_request.get("version") != VERSION or launch_request.get("sourceId") is not None:
         raise _AgentError("INVALID_REQUEST")
@@ -581,7 +589,8 @@ def _validate_launch_request(launcher, common):
     candidate["gpuDevices"] = [{"deviceId": "GPU 0", "uuid": "GPU-server-waiter"}]
     try:
         normalized = launcher._validate_request(candidate)
-        launcher._canonical_scope(normalized, launcher._probe())
+        if require_launchable:
+            launcher._canonical_scope(normalized, launcher._probe())
     except launcher._LaunchError as exc:
         raise _AgentError(exc.error_code) from exc
     except _AgentError:
@@ -1485,6 +1494,25 @@ def _watcher_repairable(record):
             and record.get("errorCode") in _WATCHER_REPAIR_CODES)
 
 
+def _guard_needs_watcher(record):
+    return (_needs_waiter(record) or _watcher_repairable(record) or bool(record.get("watcherPendingUntilEpoch"))
+            or (not record.get("retryFinished")
+                and record.get("state") != "cancelled" and record.get("errorCode") in _WATCHER_FAILURE_CODES))
+
+
+def _ensure_watcher_acknowledgment(record, status, *, observed_alive=False):
+    # A successful state write is not evidence that a replacement worker started.
+    # The manager has either observed its owner or proved a terminal outcome.
+    if status.get("unconfirmed"):
+        return status
+    if _guard_needs_watcher(record):
+        if observed_alive and not status.get("errorCode") and status["state"] in _ACTIVE_STATES | {"started"}:
+            return {**status, "watcherAcknowledged": True}
+    elif status["state"] in {"started", "failed"} and status.get("errorCode") in {None, "MAX_RETRIES_EXCEEDED"}:
+        return {**status, "watcherNotNeeded": True}
+    return status
+
+
 def _other_active_arm(common, excluded_keys, state_root, launcher, deadline):
     return any(record["taskId"] == common["taskId"] and record["jobKey"] not in excluded_keys and
                (record.get("guardRefreshPending") or _needs_waiter(record) or _watcher_repairable(record)
@@ -1495,7 +1523,7 @@ def _other_active_arm(common, excluded_keys, state_root, launcher, deadline):
 def _same_waiter_revision(left, right):
     fields = ("armId", "configHash", "state", "attemptArmId", "watcherGeneration",
               "watcherPendingUntilEpoch", "watcherOwner", "backend", "tmuxSocketPath",
-              "errorCode", "retryFinished")
+              "errorCode", "retryFinished", "cancelToken", "restoredToken")
     return left is not None and right is not None and all(left.get(key) == right.get(key) for key in fields)
 
 
@@ -1569,8 +1597,6 @@ def _observe_waiter(record, state_root, launcher, deadline, tmux_executable=None
         return "unknown", None, None
     backend_state, error = _backend_state(record, state_root, launcher, deadline, tmux_executable)
     if lifetime == "alive" and not record.get("watcherGeneration"):
-        if backend_state == "alive" and not _watcher_repairable(record):
-            return "alive", None, None
         if backend_state == "alive" or record.get("backend") == "setsid":
             try:
                 legacy_owner = _backend_worker_identity(record, state_root, launcher, deadline, tmux_executable)
@@ -1578,6 +1604,8 @@ def _observe_waiter(record, state_root, launcher, deadline, tmux_executable=None
                 legacy_owner = None
             if legacy_owner is not None:
                 return "alive", legacy_owner, None
+        if backend_state == "alive" and not _watcher_repairable(record):
+            return "alive", None, None
     if lifetime == "missing" and backend_state == "missing":
         return "missing", None, None
     if lifetime == "missing" and backend_state == "alive" and not record.get("watcherGeneration") and not _watcher_repairable(record):
@@ -1608,6 +1636,10 @@ def _watcher_start_failed(record, failure_code, *, permanent=False):
     else:
         record["nextWatcherRepairAtEpoch"] = time.time() + min(60, 3 * 2 ** count) * random.uniform(0.8, 1.2)
         _watcher_problem(record, "SERVER_WAITER_START_FAILED", "The dedicated server waiter could not be started.")
+    if record.get("restorePending") and (record.get("watcherRepairDisabled") or count >= MAX_WATCHER_REPAIRS):
+        # A durable guard decision permits further repair after a backend outage,
+        # while keeping the usual repair budget for ordinary waiters.
+        record["nextWatcherRepairAtEpoch"] = time.time() + 60
     record["lastCheckedAt"] = _iso_now()
 
 
@@ -1636,8 +1668,7 @@ def _refresh_lost_session(record, path, state_root, launcher, observation):
         if pending_until:
             _watcher_start_failed(record, "SERVER_WAITER_START_FAILED")
             _write_json(path, state_root, record, launcher)
-        elif _needs_waiter(record) and record.get("errorCode") not in (
-                _WATCHER_REPAIR_CODES | {"SERVER_WAITER_REPAIR_EXHAUSTED", "RUNTIME_DIRECTORY_INVALID", "TMUX_UNAVAILABLE"}):
+        elif _needs_waiter(record) and record.get("errorCode") not in _WATCHER_FAILURE_CODES:
             _watcher_problem(record, "SERVER_WAITER_LOST", "The dedicated server waiter is missing.")
             _write_json(path, state_root, record, launcher)
     return _waiter_status(record)
@@ -1820,7 +1851,7 @@ def _ensure_waiter_backend(record, state_root, launcher, deadline, executable):
         if unknown:
             raise _AgentError("RUNTIME_DIRECTORY_INVALID")
     elif backend == "systemd_run":
-        executable = shutil.which("systemd-run")
+        executable = executable or shutil.which("systemd-run")
         if not executable:
             raise _AgentError("SERVER_WAITER_START_FAILED", permanent=True)
     return executable, socket_path
@@ -1849,7 +1880,12 @@ def _publish_spawn_result(record, state_root, launcher, deadline, failure, tmux_
                 return _record_status(record, unconfirmed=True)
             if (current.get("watcherGeneration") != generation or current["configHash"] != record["configHash"]
                     or current["state"] == "cancelled" or not current.get("watcherPendingUntilEpoch")):
-                return _waiter_status(current)
+                claimed = (current.get("watcherGeneration") == generation and current["configHash"] == record["configHash"]
+                           and not current.get("watcherPendingUntilEpoch")
+                           and _valid_process_identity(current.get("watcherOwner"))
+                           and _probe_lifetime_lock(state_root, current["jobKey"], launcher) == "alive"
+                           and _probe_process_identity(current.get("watcherOwner")) == "alive")
+                return _ensure_watcher_acknowledgment(current, _waiter_status(current), observed_alive=claimed)
             if observed and observed[0] == "missing":
                 _watcher_start_failed(current, failure.error_code, permanent=failure.permanent)
                 _write_json(path, state_root, current, launcher)
@@ -1873,7 +1909,8 @@ def ensure_server_wait(request, launcher, *, tmux_executable=None, worker_source
         repair = (status and not status.get("unconfirmed") and prior and _watcher_repairable(prior)
                   and status.get("errorCode") in {"SERVER_WAITER_LOST", "SERVER_WAITER_REPAIR_PENDING"})
         if status is not None and not repair:
-            return status
+            owned = observation and observation[0] == "alive" and _valid_process_identity(observation[1])
+            return _ensure_watcher_acknowledgment(prior, status, observed_alive=bool(owned))
 
     if prior is None and common.get("legacyTaskId"):
         raise _AgentError("INVALID_REQUEST")
@@ -1927,7 +1964,7 @@ def ensure_server_wait(request, launcher, *, tmux_executable=None, worker_source
             should_watch = _recover_attempt(record, state_root, launcher)
             if not should_watch:
                 _write_json(path, state_root, record, launcher)
-                return _record_status(record)
+                return _ensure_watcher_acknowledgment(record, _record_status(record))
             if observation[0] == "alive":
                 if observation[1] is None:
                     return _record_status(prior, unconfirmed=True)
@@ -1935,7 +1972,7 @@ def ensure_server_wait(request, launcher, *, tmux_executable=None, worker_source
                 record["watcherHost"] = _host_identity()
                 record["watcherPendingUntilEpoch"] = None
                 _write_json(path, state_root, record, launcher)
-                return _record_status(record)
+                return _ensure_watcher_acknowledgment(record, _record_status(record), observed_alive=True)
             if backend_failure and backend_failure.unconfirmed:
                 return _record_status(prior, unconfirmed=True)
             if count >= MAX_WATCHER_REPAIRS:
@@ -2068,12 +2105,15 @@ def _reconcile_saved_attempt(record, state_root, launcher):
     return "started"
 
 
-def _mark_cancelled(record, *, missing=False):
-    record.pop("restoredToken", None)
-    record["cancelToken"] = str(uuid.uuid4())
+def _mark_cancelled(record, *, missing=False, cancel_token=None):
     fields = ("state", "errorCode", "errorParams", "message", "idleElapsedSeconds", "selectedDeviceId",
               "selectedDeviceIds", "watcherPendingUntilEpoch")
-    record["cancelRestore"] = {field: record.get(field) for field in fields} if not missing else None
+    if record["state"] == "cancelled":
+        # A guard abort must preserve any earlier cancellation's recovery data.
+        fields += ("cancelToken", "cancelRestore")
+    previous = {field: record.get(field) for field in fields} if not missing else None
+    record.pop("restoredToken", None)
+    record.update(cancelToken=cancel_token or str(uuid.uuid4()), cancelRestore=previous)
     _set_terminal(record, "cancelled", error_code=None,
                   message="Automatic server waiting was cancelled.")
     record["watcherPendingUntilEpoch"] = None
@@ -2154,19 +2194,9 @@ def refresh_server_wait_guard(request, launcher):
     hosts, tasks = _canonical_roots(launcher, common["hostAllowedRoots"], common["taskAllowedDirectories"])
     unavailable = _status(state="blocked", arm_id=common["armId"], config_hash=common["configHash"],
                           required_idle=common["idleSeconds"], error_code="GUARD_REFRESH_UNAVAILABLE")
-    # Validate the complete replacement policy and launch scope before changing either record.
-    if getattr(launcher, "_lightweight", False):
-        return unavailable
-    try:
-        launch_request = _validate_launch_request(launcher, common)
-    except _AgentError:
-        return unavailable
-    if launch_request.get("useSupervisor") is not True:
-        return unavailable
     state_root = _state_directory(hosts[0], launcher, create=common["allowIdleReplacement"], state_dir=common.get("stateDir"))
     if state_root is None:
         return unavailable
-    launch_request["stateDir"] = state_root
 
     control = _acquire_file_lock(_control_lock_path(state_root, common["taskId"]), launcher, deadline=deadline)
     try:
@@ -2176,8 +2206,10 @@ def refresh_server_wait_guard(request, launcher):
                 raise _AgentError("GUARD_TRANSFER_CONFLICT", unconfirmed=True)
             return unavailable
         if old and old.get("guardRefreshTo") == common["armId"]:
-            if not new or new.get("guardRefreshToken") != old.get("cancelToken"):
+            if not new or not new.get("guardRefreshToken") or new["guardRefreshToken"] != old.get("cancelToken"):
                 raise _AgentError("GUARD_TRANSFER_CONFLICT", unconfirmed=True)
+            # A replay is authenticated by the persisted pair. The entry script and
+            # other launch prerequisites may have changed since the first prepare.
             return _guard_prepare_status(new)
         if new and not new.get("guardRefreshPending"):
             raise _AgentError("GUARD_TRANSFER_CONFLICT", unconfirmed=True)
@@ -2187,6 +2219,17 @@ def refresh_server_wait_guard(request, launcher):
             if new is not None:
                 _guard_abort_record(common, new, state_root, new_path, launcher)
             return unavailable
+
+        # Only a new reservation requires volatile launch validation.
+        if getattr(launcher, "_lightweight", False):
+            return refuse()
+        try:
+            launch_request = _validate_launch_request(launcher, common)
+        except _AgentError:
+            return refuse()
+        if launch_request.get("useSupervisor") is not True:
+            return refuse()
+        launch_request["stateDir"] = state_root
 
         excluded_keys = {_job_key(common["taskId"], arm) for arm in (common["previousArmId"], common["armId"])}
         if _other_active_arm(common, excluded_keys, state_root, launcher, deadline):
@@ -2222,7 +2265,23 @@ def refresh_server_wait_guard(request, launcher):
             # A queued retry has already consumed part of the budget under the previous policy.
             return refuse()
 
-        replacement = _base_record(common, launch_request, old.get("backend") or "tmux")
+        # An existing owner keeps its backend. A never-reserved arm has no owner
+        # and must negotiate the backend just like the first ENSURE.
+        backend, executable = (_select_backend(deadline=deadline, state_root=state_root) if missing
+                               else (old.get("backend") or "tmux", None))
+        replacement = _base_record(common, launch_request, backend)
+        if not adopt or (common["retryOnExit"] and (attempt[0] == "live" or
+                (attempt[1] != 0 and count < common["maxRetries"]))):
+            # Do not retire an existing guard when we already know its replacement
+            # cannot start. Spawn can still fail later, so resolution also needs an ACK.
+            try:
+                if backend == "systemd_run" and not executable:
+                    executable = _check_systemd_run(deadline=deadline, state_root=state_root)
+                    if not executable:
+                        return refuse()
+                _ensure_waiter_backend(replacement, state_root, launcher, deadline, executable)
+            except _AgentError:
+                return refuse()
         replacement.update(guardRefreshFrom=old["armId"], guardRefreshPreviousConfigHash=old["configHash"],
                            guardRefreshPending=True, guardRefreshToken=str(uuid.uuid4()),
                            lastCheckedAt=_iso_now(), queueOrder=old.get("queueOrder", time.time_ns()))
@@ -2282,6 +2341,57 @@ def _restore_acknowledgment(common, record):
     return {**status, "restoreAcknowledged": True}
 
 
+def _cancel_fence(common, state_root, launcher, *, create=False):
+    """An aborted cancellation token can never cancel this arm again, even if
+    its request arrives after restoration or before the arm has been reserved."""
+    token = common.get("cancelToken")
+    if token is None:
+        return False
+    key = hashlib.sha256((_job_key(common["taskId"], common["armId"]) + "\0" + token).encode("ascii")).hexdigest()
+    path = os.path.join(state_root, ".server-cancel-aborted-" + key + ".json")
+    identity = {field: common[field] for field in ("taskId", "armId", "configHash", "cancelToken",
+                                                    "hostAllowedRoots", "taskAllowedDirectories")}
+    saved = _read_json(path, launcher)
+    if saved is not None:
+        if saved != identity:
+            raise _AgentError("STATE_FILE_INVALID", unconfirmed=True)
+        return True
+    if create:
+        _write_json(path, state_root, identity, launcher)
+        return True
+    return False
+
+
+def _guard_resolution_watcher(record, path, state_root, launcher):
+    if record is not None and _watching_process(record):
+        # A terminal supervisor receipt settles the guard even if the backend
+        # has disappeared since prepare. No retry worker is needed for this exit.
+        try:
+            exit_code = _read_exit_code(record, state_root, launcher)
+        except _AgentError:
+            exit_code = None
+        if (type(exit_code) is int and (exit_code == 0 or not _can_retry_again(record))
+                and _probe_process_identity(record.get("processKey")) == "missing"):
+            if not _settle_started(record, state_root, launcher):
+                record["watcherPendingUntilEpoch"] = None
+                _write_json(path, state_root, record, launcher)
+    if record is None or not _guard_needs_watcher(record):
+        if record is not None and record.get("errorCode") in {"LAUNCH_OUTCOME_AMBIGUOUS", "WAITER_RECONCILIATION_REQUIRED"}:
+            return {"unconfirmed": True}
+        return {"watcherNotNeeded": True}
+    changed = not record.get("restorePending")
+    record["restorePending"] = True
+    if (record.get("errorCode") in _WATCHER_FAILURE_CODES
+            and (record.get("watcherRepairDisabled") or record.get("watcherRepairCount", 0) >= MAX_WATCHER_REPAIRS)
+            and time.time() >= record.get("nextWatcherRepairAtEpoch", 0)):
+        record.update(watcherRepairDisabled=False, watcherRepairCount=0, nextWatcherRepairAtEpoch=0)
+        _watcher_problem(record, "SERVER_WAITER_LOST", "The guard's server waiter requires repair.")
+        changed = True
+    if changed:
+        _write_json(path, state_root, record, launcher)
+    return {"restorePending": True}
+
+
 def resolve_server_wait_guard(request, launcher):
     """Idempotently finalize or abort a reserved transfer using the committed registry decision."""
     deadline = _monotonic() + MANAGER_BUDGET_SECONDS
@@ -2298,14 +2408,17 @@ def resolve_server_wait_guard(request, launcher):
                     or old.get("guardRefreshTo") != new["armId"] or old.get("cancelToken") != new.get("guardRefreshToken")):
                 raise _AgentError("GUARD_TRANSFER_CONFLICT", unconfirmed=True)
             if new.pop("guardRefreshPending", None):
-                new["state"] = new.pop("guardRefreshPhase")
+                new["state"] = new["guardRefreshPhase"]
                 new["retryFinished"] = False
                 if _needs_waiter(new):
                     # ENSURE repairs this reserved arm using the updated worker bundle.
                     new["restorePending"] = True
                     _watcher_problem(new, "SERVER_WAITER_LOST", "The replacement server waiter is ready to start.")
                 _write_json(new_path, state_root, new, launcher)
-            return {**_record_status(new), "guardResolved": True}
+            watcher = _guard_resolution_watcher(new, new_path, state_root, launcher)
+            status = _record_status(new)
+            status.pop("restorePending", None)
+            return {**status, "guardResolved": True, **watcher}
         if new is not None and not (new.get("guardRefreshPending") or new.get("guardRefreshAborted")):
             raise _AgentError("GUARD_TRANSFER_CONFLICT", unconfirmed=True)
         # Install a tombstone before reviving the original. A delayed transfer cannot win after abort.
@@ -2315,7 +2428,7 @@ def resolve_server_wait_guard(request, launcher):
                 raise _AgentError("GUARD_TRANSFER_CONFLICT", unconfirmed=True)
             old = _restore_record(old, old_path, state_root, launcher)
         return {**_record_status(new), "guardResolved": True,
-                **({"restorePending": True} if old and old.get("restorePending") else {})}
+                **_guard_resolution_watcher(old, old_path, state_root, launcher)}
     finally:
         _release_file_lock(control)
 
@@ -2324,35 +2437,68 @@ def restore_server_wait(request, launcher):
     deadline = _monotonic() + MANAGER_BUDGET_SECONDS
     common = _validate_manager_request(request)
     hosts, _tasks = _canonical_roots(launcher, common["hostAllowedRoots"], common["taskAllowedDirectories"])
-    state_root = _state_directory(hosts[0], launcher, create=False, state_dir=common.get("stateDir"))
-    if state_root is None:
-        return _missing_status(common["armId"], common["configHash"])
+    state_root = _state_directory(hosts[0], launcher, create=True, state_dir=common.get("stateDir"))
     control = _acquire_file_lock(_control_lock_path(state_root, common["taskId"]), launcher, deadline=deadline)
     try:
         job_key = _job_key(common["taskId"], common["armId"])
         path = _job_path(state_root, job_key)
         record = _read_wait_record(path, job_key, launcher)
-        if record is None:
-            # A prior restoration may have removed a fence for a never-reserved waiter.
-            return _restore_acknowledgment(common, None)
-        if record["configHash"] != common["configHash"] or (common.get("legacyTaskId") and not _wait_scope_matches(record, common)):
+        if record is not None and (record["configHash"] != common["configHash"] or not _wait_scope_matches(record, common)):
             return _configured_status(common, record)
+        # Fence the caller's operation before acknowledging either a restoration
+        # or a request that has not reached this host yet. A delayed CANCEL must
+        # not undo an aborted registry save.
+        _cancel_fence(common, state_root, launcher, create=True)
+        if record is None:
+            return _restore_acknowledgment(common, None)
         if record.get("restoredToken") == common["cancelToken"] and record["state"] != "cancelled":
             return _restore_acknowledgment(common, record)
-        if record["state"] != "cancelled" or record.get("guardRefreshTo") or record.get("cancelToken") != common["cancelToken"]:
+        if record.get("guardRefreshPending") or record.get("guardRefreshTo"):
+            return _record_status(record)
+        if record["state"] != "cancelled":
+            # This cancellation had no effect on the existing wait. Its token is
+            # now fenced, so the original wait can safely continue.
+            return _restore_acknowledgment(common, record)
+        if record.get("cancelToken") != common["cancelToken"]:
             return _record_status(record)
         record = _restore_record(record, path, state_root, launcher)
         return _restore_acknowledgment(common, record)
     finally:
         _release_file_lock(control)
 
+
+def _idle_scope_migration_allowed(common, record, missing, state_root, launcher, hosts, tasks, deadline):
+    if getattr(launcher, "_lightweight", False):
+        return False
+    try:
+        # The old registration supplies the process identities to scan. Its
+        # entry script can already be missing when the user edits that scope.
+        launch_request = _validate_launch_request(launcher, common, require_launchable=False)
+        if _other_active_arm(common, {record["jobKey"]}, state_root, launcher, deadline):
+            return False
+        if not missing and record["state"] != "cancelled" and record["launchRequest"]:
+            outcome = _reconcile_saved_attempt(record, state_root, launcher)
+            if outcome in {"ambiguous", "config_mismatch"} or (record["state"] == "starting" and outcome == "absent"):
+                return False
+        if _has_started(record):
+            attempt = _guard_attempt(record, state_root, launcher)
+            if attempt is None or attempt[0] != "exited":
+                return False
+        return _guard_idle(launcher, launch_request, hosts, tasks)
+    except _AgentError:
+        return False
+
+
 def _cancel_server_wait(common, launcher, deadline):
     _remaining(deadline, 1)
-    hosts, _tasks = _canonical_roots(
+    hosts, tasks = _canonical_roots(
         launcher, common["hostAllowedRoots"], common["taskAllowedDirectories"])
     legacy_task_id = common.get("legacyTaskId")
     state_root = _state_directory(hosts[0], launcher, create=not legacy_task_id, state_dir=common.get("stateDir"))
     if state_root is None:
+        if common.get("requireIdle"):
+            return _status(state="blocked", arm_id=common["armId"], config_hash=common["configHash"],
+                           error_code="GUARD_REFRESH_UNAVAILABLE")
         return _missing_status(common["armId"], common["configHash"])
     control_fd = _acquire_file_lock(_control_lock_path(state_root, common["taskId"]), launcher, deadline=deadline)
     try:
@@ -2363,15 +2509,30 @@ def _cancel_server_wait(common, launcher, deadline):
         if missing:
             if legacy_task_id:
                 # Legacy IDs can address existing records, but cannot reserve a new waiter.
+                if common.get("requireIdle"):
+                    return _status(state="blocked", arm_id=common["armId"], config_hash=common["configHash"],
+                                   error_code="GUARD_REFRESH_UNAVAILABLE")
                 return _missing_status(common["armId"], common["configHash"])
             # Fence an ensure that has resolved this directory but has yet to reserve its worker.
             record = _base_record({**common, "idleSeconds": 1}, {})
-        if record["configHash"] != common["configHash"] or (legacy_task_id and not _wait_scope_matches(record, common)):
+        if record["configHash"] != common["configHash"] or ((legacy_task_id or common.get("cancelToken")) and not _wait_scope_matches(record, common)):
             return _configured_status(common, record)
+        if _cancel_fence(common, state_root, launcher):
+            return _record_status(record, unconfirmed=True, error_code="SERVER_WAIT_CANCEL_ABORTED")
         if record.get("guardRefreshPending") or record.get("guardRefreshTo"):
             return _record_status(record, unconfirmed=True, error_code="GUARD_TRANSFER_PENDING")
         if record["state"] == "cancelled":
+            if common.get("cancelToken") and record.get("cancelToken") == common["cancelToken"]:
+                return {**_record_status(record), "cancelToken": common["cancelToken"]}
+            if common.get("requireIdle"):
+                # Another cancellation may be awaiting compensation. It cannot
+                # establish ownership of an idle scope migration for this token.
+                return _record_status(record, unconfirmed=True, error_code="SERVER_WAIT_CANCEL_CONFLICT")
             return _record_status(record)
+        if common.get("requireIdle") and not _idle_scope_migration_allowed(common, record, missing, state_root,
+                                                                           launcher, hosts, tasks, deadline):
+            return _status(state="blocked", arm_id=common["armId"], config_hash=common["configHash"],
+                           error_code="GUARD_REFRESH_UNAVAILABLE")
         starting = record["state"] == "starting"
         if starting:
             _reconcile_starting(record, state_root, launcher)
@@ -2381,7 +2542,7 @@ def _cancel_server_wait(common, launcher, deadline):
             return _record_status(record)
         active = not missing and (_needs_waiter(record) or _watcher_repairable(record)
                                   or bool(record.get("watcherPendingUntilEpoch")))
-        _mark_cancelled(record, missing=missing)
+        _mark_cancelled(record, missing=missing, cancel_token=common.get("cancelToken"))
         _write_json(path, state_root, record, launcher)
         return {**_record_status(record), "cancelToken": record["cancelToken"],
                 **({"cancelledWait": True} if active else {})}

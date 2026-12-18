@@ -94,6 +94,44 @@ class ServerAgentBatchCancelTests(unittest.TestCase):
         self.assertEqual(restored["state"], "missing")
         self.assertTrue(restored["restoreAcknowledged"])
 
+    def test_caller_token_replays_a_lost_cancel_reply_and_fences_delayed_requests_after_restore(self):
+        item = {**self.item("pending"), "cancelToken": str(uuid.uuid4())}
+        path = self.seed(item, "waiting")
+        self.assertEqual(self.dispatch([item])["results"][0]["cancelToken"], item["cancelToken"])
+        self.assertEqual(json.loads(path.read_text())["cancelToken"], item["cancelToken"])
+        repeated = self.dispatch([item])["results"][0]
+        self.assertEqual(repeated["state"], "cancelled")
+        self.assertEqual(repeated["cancelToken"], item["cancelToken"])
+
+        wrong = {**item, "op": "restore_server_wait", "cancelToken": str(uuid.uuid4())}
+        self.assertNotIn("restoreAcknowledged", agent._dispatch(wrong, self.launcher))
+        restore = {**item, "op": "restore_server_wait"}
+        self.assertTrue(agent._dispatch(restore, self.launcher)["restoreAcknowledged"])
+        self.assertTrue(agent._dispatch(restore, self.launcher)["restoreAcknowledged"])
+        delayed = agent._dispatch(item, self.launcher)
+        self.assertEqual(delayed["errorCode"], "SERVER_WAIT_CANCEL_ABORTED")
+        self.assertEqual(json.loads(path.read_text())["state"], "waiting")
+
+        later = {**item, "cancelToken": str(uuid.uuid4())}
+        self.assertEqual(agent._dispatch(later, self.launcher)["cancelToken"], later["cancelToken"])
+        self.assertNotIn("restoreAcknowledged", agent._dispatch(restore, self.launcher))
+        self.assertEqual(json.loads(path.read_text())["cancelToken"], later["cancelToken"])
+
+    def test_restore_fences_an_operation_even_if_cancel_has_not_arrived_or_reserved_an_arm(self):
+        for cancelled in (False, True):
+            with self.subTest(cancelled=cancelled):
+                item = {**self.item("unowned"), "cancelToken": str(uuid.uuid4())}
+                path = Path(agent._job_path(self.state, agent._job_key(item["taskId"], item["armId"])))
+                if cancelled:
+                    self.assertEqual(agent._dispatch(item, self.launcher)["cancelToken"], item["cancelToken"])
+                    self.assertTrue(path.exists())
+                restore = agent._dispatch({**item, "op": "restore_server_wait"}, self.launcher)
+                self.assertTrue(restore["restoreAcknowledged"])
+                self.assertEqual(restore["state"], "missing")
+                self.assertFalse(path.exists())
+                self.assertEqual(self.dispatch([item])["results"][0]["errorCode"], "SERVER_WAIT_CANCEL_ABORTED")
+                self.assertFalse(path.exists())
+
     def test_restore_write_enospc_returns_exit_two_without_acknowledgment(self):
         item = self.item("pending")
         path = self.seed(item, "waiting")

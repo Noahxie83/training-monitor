@@ -1,11 +1,26 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { launchConfigHash } from '../../src/launch/controller';
-import { cancelChangedServerWaits } from '../../src/launch/reconcile';
+import { cancelChangedServerWaits as cancelWithIntents, reconcileServerWaitsForRegistryChange, waitIntentKey,
+  type CancelChangedServerWaitsOptions, type WaitReconcileIntent } from '../../src/launch/reconcile';
 import { autoRegistry } from './auto-start.test';
 import type { Registry, TaskRegistration } from '../../src/shared/contracts';
 import type { ServerWaitCancelItem, ServerWaitResult, Transport } from '../../src/transport/types';
 
 const controllerSignal = new AbortController().signal;
+
+function intentStore() {
+  const intents = new Map<string, WaitReconcileIntent>();
+  return {
+    intents,
+    persistIntents: async (rows: WaitReconcileIntent[]) => { for (const row of rows) intents.set(waitIntentKey(row), row); },
+    deleteIntent: async (row: WaitReconcileIntent) => { intents.delete(waitIntentKey(row)); },
+  };
+}
+
+function cancelChangedServerWaits(current: Registry, next: Registry, provider: Parameters<typeof cancelWithIntents>[2],
+  signal: AbortSignal, options?: CancelChangedServerWaitsOptions) {
+  return cancelWithIntents(current, next, provider, signal, { ...intentStore(), ...options });
+}
 
 function serverRegistry(): Registry {
   const registry = autoRegistry();
@@ -109,7 +124,8 @@ describe('changed server wait reconciliation', () => {
     expect(provider).toHaveBeenCalledTimes(1);
     expect(provider).toHaveBeenCalledWith(current.hosts[0]!, current);
     expect(transport.cancelServerWait).toHaveBeenCalledTimes(1);
-    expect(transport.cancelServerWait).toHaveBeenCalledWith(current.tasks[0]!, expect.any(String), controllerSignal);
+    expect(transport.cancelServerWait).toHaveBeenCalledWith(current.tasks[0]!, expect.any(String), controllerSignal,
+      expect.objectContaining({ cancelToken: expect.any(String), targetRevision: current.revision + 1 }));
   });
 
   it.each(['delete', 'disable', 'host-disable', 'scope-change'] as const)('cancels a %s change', async (kind) => {
@@ -121,7 +137,7 @@ describe('changed server wait reconciliation', () => {
     if (kind === 'scope-change') next.tasks[0]!.allowedDirectories = ['/changed'];
     const { transport } = await reconcile(current, next);
     expect(transport.cancelServerWait).toHaveBeenCalledTimes(1);
-    expect(transport.cancelServerWait.mock.calls[0]![0]).toBe(current.tasks[0]!);
+    expect(transport.cancelServerWait.mock.calls[0]![0]).toEqual(current.tasks[0]!);
     expect(transport.cancelServerWait.mock.calls[0]![1]).toBeTypeOf('string');
     expect(transport.cancelServerWait.mock.calls[0]![2]).toBe(controllerSignal);
   });
@@ -220,5 +236,40 @@ describe('changed server wait reconciliation', () => {
     const controller = new AbortController();
     controller.abort();
     await expect(cancelChangedServerWaits(current, next, async () => mockTransport(), controller.signal)).rejects.toThrow('无法确认服务器取消等待，原规则仍可能运行，请重新连接后再修改');
+  });
+
+  it.each([false, true])('reconciles a log-path scope migration under the original identity (running %s)', async running => {
+    const current = serverRegistry();
+    const previous = current.tasks[0]!;
+    const next = structuredClone(current);
+    const proposed = next.tasks[0]!;
+    proposed.sources[0]!.path = '/allowed/new.log';
+    const oldHash = launchConfigHash(current.hosts[0]!, previous);
+    const storage = intentStore();
+    const transport = {
+      refreshServerWaitGuard: vi.fn(),
+      resolveServerWaitGuard: vi.fn(),
+      cancelServerWaits: vi.fn<NonNullable<Transport['cancelServerWaits']>>(async items => {
+        expect(items).toMatchObject([{ task: previous, configHash: oldHash, requireIdle: true, cancelToken: expect.any(String) }]);
+        expect([...storage.intents.values()]).toMatchObject([{ kind: 'restore', item: { cancelToken: items[0]!.cancelToken, configHash: oldHash } }]);
+        const reply = cancelled(previous.taskId, previous.autoStart!.armId, oldHash);
+        return new Map([[previous.taskId, running
+          ? { ...reply, state: 'blocked', errorCode: 'GUARD_REFRESH_UNAVAILABLE' }
+          : { ...reply, cancelToken: items[0]!.cancelToken }]]);
+      }),
+    } as unknown as Transport;
+    const result = await reconcileServerWaitsForRegistryChange(current, next, () => transport, controllerSignal, storage);
+    expect(transport.refreshServerWaitGuard).not.toHaveBeenCalled();
+    expect(transport.cancelServerWaits).toHaveBeenCalledOnce();
+    expect(result.pendingCancels).toEqual([]);
+    const saved = result.registry.tasks[0]!;
+    if (running) {
+      expect(saved).toEqual(previous);
+      expect(storage.intents.size).toBe(0);
+    } else {
+      expect(saved.sources).toEqual(proposed.sources);
+      expect(saved.autoStart!.armId).not.toBe(previous.autoStart!.armId);
+      expect(result.restores).toHaveLength(1);
+    }
   });
 });

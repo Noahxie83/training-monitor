@@ -17,7 +17,7 @@ export function projectStatusRecord(
   observation: TaskObservation,
   previous: TaskSnapshot | null = null,
   managedExitPending = false,
-  confirmedStarting = false,
+  confirmedNewAttempt = false,
 ): TaskSnapshot {
   if (host.connection !== 'connected' || host.freshness !== 'fresh' || !host.scanComplete || host.errorCode ||
       observation.freshness !== 'fresh' || !observation.scanComplete || observation.errorCode) return snapshot;
@@ -34,7 +34,7 @@ export function projectStatusRecord(
     // Adapter B: HuggingFace trainer_state.json (standard ML framework state file)
     if (typeof record.global_step === 'number' && typeof record.max_steps === 'number' &&
         record.taskId === undefined && record.hostBootId === undefined) {
-      if (snapshot.exitCode != null || (confirmedStarting && snapshot.lifecycle !== 'running')) continue;
+      if (snapshot.exitCode != null || (confirmedNewAttempt && !snapshot.processes.main)) continue;
       const globalStep = record.global_step;
       const maxSteps = record.max_steps;
       const isProcessRunning = snapshot.lifecycle === 'running';
@@ -102,7 +102,7 @@ export function projectStatusRecord(
       process.roleEvidence === 'exact_entry_and_direct_writer_fd' && process.evidenceComplete && process.writerEvidenceComplete);
     if (observation.processes.length && !live) continue;
     const lifecycle = live ? 'running' : record.status === 'failed' ? 'failed' : record.status === 'completed' ? 'completed' : record.status === 'paused' ? 'ready_not_training' : null;
-    if (!lifecycle || (confirmedStarting && !live)) continue;
+    if (!lifecycle || (confirmedNewAttempt && !live)) continue;
     const recordTime = typeof record.updated_at === 'string' && Number.isFinite(Date.parse(record.updated_at))
       ? new Date(record.updated_at).toISOString() : null;
     const updatedAt = live ? source.observedAt : recordTime ?? source.observedAt;

@@ -45,7 +45,7 @@ import type {
 } from '../shared/contracts';
 import type { GpuSampleRow, HostSampleRow, MetricSampleRow, StoreClient } from '../store/protocol';
 import type { PersistedObservation } from '../store/engine';
-import type { HostGpuObservation, HostObservation, TaskObservation, TaskProcessObservation, Transport } from '../transport/types';
+import type { HostGpuObservation, HostObservation, ServerWaitResult, TaskObservation, TaskProcessObservation, Transport } from '../transport/types';
 import type { CandidateScan, SourceObservation } from '../logs/types';
 import type { BindingState, TrainerOutputObservation } from '../domain/bindings';
 import { projectStatusRecord } from '../domain/status-record';
@@ -66,6 +66,7 @@ import { projectResources } from '../domain/resources';
 import { areProcessKeysEqual, isRegisteredProcessEntry, isStrongProcessKey, makeRunId, processEntry } from '../domain/identity';
 import { ingestStructuredBaselineRead } from '../domain/evidence';
 import { mergePreferences, validatePreferences, validatePreferencesPatch, validateRegistry, validateSaveRegistryOptions } from '../shared/validate';
+import { canonicalJson } from '../shared/canonical-json';
 import { nextBackoffMs } from './backoff';
 import { CollectorScheduler } from './scheduler';
 import { isRegisteredGpuProcess } from '../transport/gpu';
@@ -113,12 +114,32 @@ function taskMonitoringPolicy({ group: _group, autoStart: _autoStart, ...task }:
 }
 
 function registryCommitHash(registry: Registry): string {
-  return createHash('sha256').update(JSON.stringify(registry)).digest('hex');
+  return createHash('sha256').update(canonicalJson(validateRegistry(registry, true))).digest('hex');
 }
 
 function guardTargetMatches(registry: Registry, item: PendingGuardTransfer, replacement: boolean): boolean {
   const target = replacement ? item.next : item.previous;
   return targetsEnabledServerWait(registry, item.hostId, item.taskId, target.task.autoStart!.armId, target.configHash);
+}
+
+function distinctStartedAttempt(task: TaskRegistration, host: HostRegistration | undefined, prior: TaskSnapshot | null,
+  receipt: ServerWaitResult | undefined, observedAt: string) {
+  if (!task.enabled || !task.autoStart?.enabled || !host?.enabled || !prior ||
+      (prior.lifecycle !== 'completed' && prior.lifecycle !== 'failed') || !receipt ||
+      receipt.armId !== task.autoStart.armId || receipt.configHash !== launchConfigHash(host, task) ||
+      receipt.pid === null || !receipt.startedAt) return undefined;
+  const startedAt = Date.parse(receipt.startedAt);
+  const terminalAt = Math.max(...[prior.statusObservedAt, ...prior.evidence.map(evidence => evidence.observedAt)]
+    .map(value => value ? Date.parse(value) : NaN).filter(Number.isFinite));
+  if (!Number.isFinite(startedAt) || !Number.isFinite(terminalAt) || startedAt <= terminalAt || startedAt > Date.parse(observedAt)) return undefined;
+  const key = isStrongProcessKey(receipt.processKey) && receipt.processKey.pid === receipt.pid ? receipt.processKey : undefined;
+  const priorKey = prior.currentRun?.mainProcessKey;
+  if (priorKey && (!key || areProcessKeysEqual(key, priorKey) ||
+      (key.hostBootId === priorKey.hostBootId && BigInt(key.startTicks) <= BigInt(priorKey.startTicks)))) return undefined;
+  // The arm, PID and newer supervisor exit can also identify a completed attempt
+  // whose process identity could no longer be sampled. A live attempt needs its key.
+  if (!key && receipt.exitCode == null) return undefined;
+  return { processKey: key, exitCode: receipt.exitCode ?? null };
 }
 
 const HOST_PROBE_INTERVAL_MS = 5_000;
@@ -736,12 +757,13 @@ class ProductionMonitor implements ProductionMonitorApi {
         persistIntents: intents => this.persistWaitIntents(intents),
         deleteIntent: intent => this.deleteWaitIntent(intent),
       });
-      const expected = { ...reconciliation.registry, revision: current.revision + 1 };
-      const expectedHash = registryCommitHash(expected);
-      const staged = reconciliation.pendingCancels.map((item): Extract<WaitReconcileIntent, { kind: 'staged-cancel' }> => ({
-        kind: 'staged-cancel', item, registryHash: expectedHash,
-      }));
+      let saveCandidate: Registry;
+      let expectedHash: string;
+      let staged: Extract<WaitReconcileIntent, { kind: 'staged-cancel' }>[];
       try {
+        saveCandidate = validateRegistry(reconciliation.registry, existingIds);
+        expectedHash = registryCommitHash({ ...saveCandidate, revision: current.revision + 1 });
+        staged = reconciliation.pendingCancels.map(item => ({ kind: 'staged-cancel', item, registryHash: expectedHash }));
         // Publish cancellation intent before the registry can commit, so a failed write can never authorize it.
         if (staged.length) await this.persistWaitIntents(staged);
       } catch (error) {
@@ -749,7 +771,7 @@ class ProductionMonitor implements ProductionMonitorApi {
       }
       let saved: Registry;
       try {
-        saved = await this.options.registrySaver!(reconciliation.registry);
+        saved = await this.options.registrySaver!(saveCandidate);
       } catch (error) {
         const actual = await this.options.registryProvider().catch(() => undefined);
         if (actual && registryCommitHash(actual) === expectedHash) {
@@ -766,7 +788,8 @@ class ProductionMonitor implements ProductionMonitorApi {
       }
       // A crash or SQLite failure here leaves the staged intent tied to the exact committed revision.
       await this.recoverStagedCancels(saved).catch(() => undefined);
-      await Promise.all(reconciliation.restores.map(item => this.deleteWaitIntent({ kind: 'restore', item }).catch(() => undefined)));
+      await Promise.all(reconciliation.restores.filter(item => !targetsEnabledServerWait(saved, item.hostId, item.taskId, item.armId, item.configHash))
+        .map(item => this.deleteWaitIntent({ kind: 'restore', item }).catch(() => undefined)));
       const unresolvedTransfers = (await Promise.all(reconciliation.transfers.map(async item => {
         try {
           const host = saved.hosts.find(host => host.hostId === item.hostId);
@@ -819,16 +842,20 @@ class ProductionMonitor implements ProductionMonitorApi {
   private async recoverStagedCancels(registry: Registry, hostId?: string): Promise<void> {
     const intents = await this.options.store.getWaitIntents?.(hostId) ?? [];
     const registryHash = registryCommitHash(registry);
+    // Rows written by older collectors used the validated registry's insertion order.
+    const legacyHash = createHash('sha256').update(JSON.stringify(validateRegistry(registry, true))).digest('hex');
     for (const intent of intents) {
       if (intent.kind !== 'staged-cancel') continue;
       const item = intent.item;
-      if (item.targetRevision === registry.revision && intent.registryHash === registryHash &&
-          !targetsEnabledServerWait(registry, item.hostId, item.taskId, item.armId, item.configHash)) {
+      const stillEnabled = targetsEnabledServerWait(registry, item.hostId, item.taskId, item.armId, item.configHash);
+      if (item.targetRevision === registry.revision && (intent.registryHash === registryHash || intent.registryHash === legacyHash) && !stillEnabled) {
         if (!this.options.store.promoteStagedCancel) throw new Error('RECONCILE_STORE_UNAVAILABLE');
         await this.options.store.promoteStagedCancel(intent);
-      } else {
+      } else if (stillEnabled || (item.targetRevision !== undefined && item.targetRevision > registry.revision)) {
         await this.deleteWaitIntent(intent);
       }
+      // If the revision exists but the hash differs, neither commit nor abort is
+      // proven. Keep this row available for reconciliation without publishing it.
     }
   }
 
@@ -1445,20 +1472,29 @@ class ProductionMonitor implements ProductionMonitorApi {
           const commit = guardTargetMatches(current, transfer, true);
           const abort = guardTargetMatches(current, transfer, false);
           if ((commit || abort) && await resolveGuardTransfer(transport, transfer, commit, this.abort.signal)) {
-            await this.deleteWaitIntent(intent).catch(() => undefined);
-          } else {
-            pending.set(transfer.taskId, 'GUARD_TRANSFER_UNRESOLVED');
+            try {
+              await this.deleteWaitIntent(intent);
+              continue;
+            } catch {
+              // Retry the acknowledged decision if its durable record could not be cleared.
+            }
           }
+          pending.set(transfer.taskId, 'GUARD_TRANSFER_UNRESOLVED');
           continue;
         }
         const restore = intent.item;
         const stillEnabled = targetsEnabledServerWait(current, restore.hostId, restore.taskId, restore.armId, restore.configHash);
         const registered = current.tasks.find(task => task.taskId === restore.taskId && task.hostId === hostId);
-        if (!stillEnabled || (registered && await restoreServerWait(transport, { ...restore, task: registered }, this.abort.signal))) {
-          await this.deleteWaitIntent(intent).catch(() => undefined);
-        } else {
-          pending.set(restore.taskId, 'SERVER_WAIT_RESTORE_UNRESOLVED');
+        if (!stillEnabled || (registered && await restoreServerWait(transport,
+          restore.hostAllowedRoots ? restore : { ...restore, task: registered }, this.abort.signal))) {
+          try {
+            await this.deleteWaitIntent(intent);
+            continue;
+          } catch {
+            // Preserve the record until the store acknowledges its deletion.
+          }
         }
+        pending.set(restore.taskId, 'SERVER_WAIT_RESTORE_UNRESOLVED');
       }
       const queued = await this.options.store.getPendingRemoteCancels?.(hostId) ?? [];
       const cancellable = [];
@@ -1538,8 +1574,10 @@ class ProductionMonitor implements ProductionMonitorApi {
     const waitStatus = this.autoStart.getStatus(task.taskId);
     const confirmedStarting = task.autoStart?.enabled === true && waitStatus?.armId === task.autoStart.armId &&
       waitStatus.remoteConfirmed === true && waitStatus.phase === 'starting' && !waitStatus.errorCode;
-    if (confirmedStarting && (prior?.lifecycle === 'completed' || prior?.lifecycle === 'failed')) {
-      bindingState = this.initialBinding(task.taskId);
+    const confirmedStarted = distinctStartedAttempt(task, registry.hosts.find(host => host.hostId === task.hostId), prior,
+      this.autoStart.getConfirmedStartedAttempt(task.taskId), observedAt);
+    if ((confirmedStarting || confirmedStarted) && (prior?.lifecycle === 'completed' || prior?.lifecycle === 'failed')) {
+      bindingState = createInitialBindingState();
     }
 
     const logSources = task.sources.filter((source) => source.kind === 'log');
@@ -1567,7 +1605,7 @@ class ProductionMonitor implements ProductionMonitorApi {
 
     for (const sourceId of logCache.cursors.keys()) logCache.tails.set(sourceId, await this.readLogTail(task.taskId, sourceId));
     const cursorIdentities = () => [...logCache.cursors.values()].map(({ sourceId, generation, fileIdentity }) => ({ sourceId, generation, fileIdentity }));
-    const terminalLogSources = task.attributionMode === 'log_only' && !prior?.currentRun &&
+    const terminalLogSources = !confirmedStarted && task.attributionMode === 'log_only' && !prior?.currentRun &&
       (prior?.lifecycle === 'completed' || prior?.lifecycle === 'failed') ? prior.logRunSources ?? cursorIdentities() : null;
     let logRunRestarted = false;
     if (logCache.cursors.size > 0) {
@@ -1671,7 +1709,7 @@ class ProductionMonitor implements ProductionMonitorApi {
       checkpoint = toPublicCheckpoint(record);
     }
 
-    const managedExitCode = confirmedStarting ? undefined : managed?.exitCode;
+    const managedExitCode = confirmedStarting ? undefined : confirmedStarted ? confirmedStarted.exitCode : managed?.exitCode;
     const managedExitPending = managedExitCode === null;
     const logOnlyActive = task.attributionMode === 'log_only' &&
       (newlyCommittedEvents.length > 0 || Object.keys(outputSamples).length > 0);
@@ -1691,6 +1729,7 @@ class ProductionMonitor implements ProductionMonitorApi {
       logOnlyActive,
       logRunRestarted,
       confirmedStarting,
+      confirmedStarted,
       resources: taskResources(hostObservation.gpu, prior, observedAt, procMetrics),
     });
     if (projected.attributionConfidence === 'log_only' && projected.lifecycle === 'running') {
@@ -1700,7 +1739,7 @@ class ProductionMonitor implements ProductionMonitorApi {
       projected.logRunSources = terminalLogSources ?? prior?.logRunSources ?? cursorIdentities();
     }
     projected = retainObservedRun(projected, task, taskObservation);
-    projected = projectStatusRecord(projected, task, hostObservation, taskObservation, prior, managedExitPending, confirmedStarting);
+    projected = projectStatusRecord(projected, task, hostObservation, taskObservation, prior, managedExitPending, confirmedStarting || !!confirmedStarted);
     projected = withTaskGpu(projected, prior, task, taskObservation, observedAt);
     const snapshot = this.storeSnapshotFor(projected, task);
     if (newlyCommittedEvents.length > 0) {

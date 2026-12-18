@@ -109,6 +109,14 @@ export class AutoStartController {
     return areProcessKeysEqual(result.processKey, key) ? { exitCode: result.exitCode ?? null } : undefined;
   }
 
+  getConfirmedStartedAttempt(taskId: string): ServerWaitResult | undefined {
+    const state = this.states.get(taskId);
+    const result = state?.lastConfirmedResult;
+    return state?.status.remoteConfirmed === true && state.status.phase === 'started' && result?.state === 'started' &&
+      result.armId === state.status.armId && result.configHash === state.hash && !result.unconfirmed
+      ? structuredClone(result) : undefined;
+  }
+
   markReconcilePending(taskId: string, code: string): void {
     const state = this.states.get(taskId);
     if (state) this.unconfirmed(state, code, '服务器等待变更尚未确认，请重新连接以恢复。');

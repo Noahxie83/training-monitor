@@ -211,14 +211,18 @@ export interface ServerWaitResult {
   guardReplaced?: true;
   guardResolved?: true;
   restoreAcknowledged?: true;
+  watcherAcknowledged?: true;
+  watcherNotNeeded?: true;
 }
 
 export interface ServerWaitCancelScope {
   stateDir?: string;
   hostAllowedRoots?: string[];
+  cancelToken?: string;
+  requireIdle?: boolean;
 }
 
-export interface ServerWaitCancelItem {
+export interface ServerWaitCancelItem extends ServerWaitCancelScope {
   task: TaskRegistration;
   configHash: string;
 }
@@ -230,7 +234,8 @@ export interface Transport {
   getServerWait?(task: TaskRegistration, configHash: string, signal: AbortSignal): Promise<ServerWaitResult>;
   cancelServerWait?(task: TaskRegistration, configHash: string, signal: AbortSignal, originalScope?: ServerWaitCancelScope): Promise<ServerWaitResult>;
   cancelServerWaits?(items: ServerWaitCancelItem[], signal: AbortSignal): Promise<Map<string, ServerWaitResult>>;
-  restoreServerWait?(task: TaskRegistration, configHash: string, cancelToken: string, signal: AbortSignal): Promise<ServerWaitResult>;
+  restoreServerWait?(task: TaskRegistration, configHash: string, cancelToken: string, signal: AbortSignal,
+    originalScope?: ServerWaitCancelScope): Promise<ServerWaitResult>;
   refreshServerWaitGuard?(previous: ServerWaitCancelItem, next: ServerWaitCancelItem, signal: AbortSignal, options?: {
     allowIdleReplacement?: boolean;
     rearmFinished?: boolean;

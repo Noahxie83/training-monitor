@@ -90,7 +90,7 @@ describe('collector campaign audit regressions', () => {
     monitor.transport.resolveServerWaitGuard = vi.fn<NonNullable<Transport['resolveServerWaitGuard']>>(async (_previous, next, commit) => {
       expect(commit).toBe(true);
       expect((await monitor.api.getRegistry()).tasks[0]!.autoStart!.armId).toBe(refreshedArm);
-      return { ...waitResult(next.task, next.configHash, 'started'), guardResolved: true };
+      return { ...waitResult(next.task, next.configHash, 'started'), guardResolved: true, watcherAcknowledged: true };
     });
     await monitor.api.start();
     expect((await observeProgress(monitor)).currentRun?.mainProcessKey).toEqual(processKey);
@@ -166,7 +166,7 @@ describe('collector campaign audit regressions', () => {
       if (!reconnect) throw new Error('Host offline');
       pendingArm = undefined;
       activeArm = commit ? refreshedArm : initialArm;
-      return { ...waitResult(next.task, next.configHash, commit ? 'started' : 'cancelled'), guardResolved: true };
+      return { ...waitResult(next.task, next.configHash, commit ? 'started' : 'cancelled'), guardResolved: true, watcherAcknowledged: true };
     });
     monitor.transport.resolveServerWaitGuard = resolve;
 
@@ -226,6 +226,57 @@ describe('collector campaign audit regressions', () => {
     expect(await refresh(monitor)).toMatchObject({ lifecycle: 'failed', statusObservedAt: failed.statusObservedAt });
   });
 
+  it.each([true, false].flatMap(committed => [false, true].map(unconfirmed => ({ committed, unconfirmed }))))
+  ('keeps a guard decision until its watcher is healthy (commit $committed, unconfirmed $unconfirmed)', async ({ committed, unconfirmed }) => {
+    const monitor = await monitorFor(registryForRun());
+    let healthy = false;
+    monitor.transport.getServerWait = async (task, hash) => waitResult(task, hash, 'started');
+    monitor.transport.ensureServerWait = vi.fn();
+    monitor.transport.refreshServerWaitGuard = async (_previous, next) => {
+      if (!committed) throw new Error('Prepare reply lost');
+      return { ...waitResult(next.task, next.configHash, 'started'), guardAdopted: true, cancelToken };
+    };
+    monitor.transport.resolveServerWaitGuard = vi.fn<NonNullable<Transport['resolveServerWaitGuard']>>(async (_previous, next, commit) => {
+      expect(commit).toBe(committed);
+      const status = waitResult(next.task, next.configHash, commit ? 'started' : 'cancelled');
+      if (healthy) return { ...status, guardResolved: true, watcherAcknowledged: true };
+      return { ...status, guardResolved: true, restorePending: true,
+        ...(unconfirmed ? { unconfirmed: true, errorCode: 'SERVER_WAITER_LOST' } : { errorCode: 'SERVER_WAITER_START_FAILED' }) };
+    });
+    await monitor.api.start();
+    const draft = await monitor.api.getRegistry();
+    draft.tasks[0]!.autoStart!.armId = refreshedArm;
+    await expect(monitor.api.saveRegistry(draft, { guardRefreshTaskIds: ['task-a'] })).rejects.toMatchObject({
+      code: 'GUARD_TRANSFER_UNRESOLVED', errorParams: { committed, unresolvedTransferCount: 1 },
+    });
+    await monitor.reopen();
+    expect(await monitor.store.getWaitIntents!()).toMatchObject([{ kind: 'transfer', item: { taskId: 'task-a' } }]);
+    expect(await refresh(monitor)).toMatchObject({ autoStart: { remoteConfirmed: false, errorCode: 'GUARD_TRANSFER_UNRESOLVED' } });
+    expect(await monitor.store.getWaitIntents!()).toHaveLength(1);
+    healthy = true;
+    expect(await refresh(monitor)).toMatchObject({ autoStart: { remoteConfirmed: true, armId: committed ? refreshedArm : initialArm } });
+    expect(await monitor.store.getWaitIntents!()).toEqual([]);
+    expect(monitor.transport.ensureServerWait).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])('clears a guard decision when the agent explicitly requires no watcher (commit %s)', async committed => {
+    const monitor = await monitorFor(registryForRun());
+    monitor.transport.refreshServerWaitGuard = async (_previous, next) => {
+      if (!committed) throw new Error('Prepare reply lost');
+      return { ...waitResult(next.task, next.configHash, 'started', 0), guardAdopted: true, cancelToken };
+    };
+    monitor.transport.resolveServerWaitGuard = async (_previous, next, commit) => ({
+      ...waitResult(next.task, next.configHash, commit ? 'started' : 'cancelled', 0), guardResolved: true, watcherNotNeeded: true,
+    });
+    await monitor.api.start();
+    const draft = await monitor.api.getRegistry();
+    draft.tasks[0]!.autoStart!.armId = refreshedArm;
+    const save = monitor.api.saveRegistry(draft, { guardRefreshTaskIds: ['task-a'] });
+    if (committed) await expect(save).resolves.toMatchObject({ revision: draft.revision + 1 });
+    else await expect(save).rejects.toMatchObject({ code: 'GUARD_TRANSFER_ABORTED', unresolvedTransfers: [] });
+    expect(await monitor.store.getWaitIntents!()).toEqual([]);
+  });
+
   it('reopens a completed PID-less task only when its new log generation has committed training output', async () => {
     const { monitor, terminal } = await createLogOnlyTerminal('completed');
     const epoch = monitor.api.getHostEpoch!('host-a');
@@ -274,7 +325,7 @@ describe('collector campaign audit regressions', () => {
       ...waitResult(next.task, next.configHash, 'waiting'), guardReplaced: true, cancelToken,
     });
     monitor.transport.resolveServerWaitGuard = async (_previous, next) => ({
-      ...waitResult(next.task, next.configHash, 'waiting'), guardResolved: true,
+      ...waitResult(next.task, next.configHash, 'waiting'), guardResolved: true, watcherAcknowledged: true,
     });
     const draft = await monitor.api.getRegistry();
     draft.tasks[0]!.group = 'Campaign';
@@ -297,5 +348,59 @@ describe('collector campaign audit regressions', () => {
     const groups = projectTaskGroups({ registry: await monitor.api.getRegistry(), snapshot: await monitor.api.getSnapshot() }).groups;
     expect(groups[0]!.counts.completed).toBe(0);
     expect(groups[0]!.members.filter(member => member.task.lifecycle === 'completed')).toEqual([]);
+  });
+
+  it.each([null, 0, 1])('reopens a log-only terminal result on a distinct confirmed started receipt without sampling starting (exit %s)', async exitCode => {
+    const { monitor, terminal } = await createLogOnlyTerminal('completed', true);
+    let state: ServerWaitResult['state'] = 'waiting';
+    let unconfirmed = false;
+    monitor.transport.getServerWait = async (task, hash) => ({ ...waitResult(task, hash, state, exitCode),
+      ...(state === 'started' ? { startedAt: '2026-10-21T00:03:00.000Z' } : {}), ...(unconfirmed ? { unconfirmed: true } : {}) });
+    monitor.transport.ensureServerWait = vi.fn();
+    monitor.transport.refreshServerWaitGuard = async (_previous, next) => ({
+      ...waitResult(next.task, next.configHash, 'waiting'), guardReplaced: true, cancelToken,
+    });
+    monitor.transport.resolveServerWaitGuard = async (_previous, next) => ({
+      ...waitResult(next.task, next.configHash, 'waiting'), guardResolved: true, watcherAcknowledged: true,
+    });
+    const draft = await monitor.api.getRegistry();
+    draft.tasks[0]!.group = 'Campaign';
+    draft.tasks[0]!.autoStart!.armId = refreshedArm;
+    await monitor.api.saveRegistry(draft);
+    expect(await refresh(monitor)).toMatchObject({ lifecycle: 'completed', progress: terminal.progress, statusObservedAt: terminal.statusObservedAt });
+    monitor.advance(180_000);
+    state = 'started';
+    unconfirmed = true;
+    expect(await refresh(monitor)).toMatchObject({ lifecycle: 'completed', progress: terminal.progress, autoStart: { remoteConfirmed: false } });
+    unconfirmed = false;
+    const started = await refresh(monitor);
+    const expectedLifecycle = exitCode === null ? 'running' : exitCode === 0 ? 'completed' : 'failed';
+    expect(started).toMatchObject({ lifecycle: expectedLifecycle, currentRun: { mainProcessKey: processKey },
+      progress: { current: null, global: { completedCount: null } }, autoStart: { phase: 'started', armId: refreshedArm, remoteConfirmed: true } });
+    expect(started.statusObservedAt).not.toBe(terminal.statusObservedAt);
+    if (exitCode !== null) expect(started.exitCode).toBe(exitCode);
+    else expect(started.terminalSummary).toBeUndefined();
+    const groups = projectTaskGroups({ registry: await monitor.api.getRegistry(), snapshot: await monitor.api.getSnapshot() }).groups;
+    expect(groups[0]!.counts.completed).toBe(exitCode === 0 ? 1 : 0);
+    await monitor.reopen();
+    expect(await refresh(monitor)).toMatchObject({ lifecycle: exitCode === null ? 'stopped_unconfirmed' : expectedLifecycle,
+      currentRun: started.currentRun, progress: { current: null, global: { completedCount: null } } });
+  });
+
+  it('preserves a log-only terminal result when the replacement adopts the same earlier attempt', async () => {
+    const { monitor, terminal } = await createLogOnlyTerminal('completed', true);
+    monitor.transport.getServerWait = async (task, hash) => waitResult(task, hash, 'started', 0);
+    monitor.transport.ensureServerWait = vi.fn();
+    monitor.transport.refreshServerWaitGuard = async (_previous, next) => ({
+      ...waitResult(next.task, next.configHash, 'started', 0), guardAdopted: true, cancelToken,
+    });
+    monitor.transport.resolveServerWaitGuard = async (_previous, next) => ({
+      ...waitResult(next.task, next.configHash, 'started', 0), guardResolved: true, watcherNotNeeded: true,
+    });
+    const draft = await monitor.api.getRegistry();
+    draft.tasks[0]!.autoStart = { ...draft.tasks[0]!.autoStart!, armId: refreshedArm, idleSeconds: 60 };
+    await monitor.api.saveRegistry(draft);
+    expect(await refresh(monitor)).toMatchObject({ lifecycle: 'completed', statusObservedAt: terminal.statusObservedAt,
+      progress: terminal.progress, evidence: terminal.evidence, autoStart: { armId: refreshedArm, phase: 'started', remoteConfirmed: true } });
   });
 });

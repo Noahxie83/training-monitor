@@ -5,7 +5,8 @@ import { inflateSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import { createTransport } from '../../src/transport/transport';
 import { encodeFrame } from '../../src/transport/protocol';
-import { restoreServerWait } from '../../src/launch/reconcile';
+import { reconcileServerWaitsForRegistryChange, resolveGuardTransfer, restoreServerWait, waitIntentKey, type WaitReconcileIntent } from '../../src/launch/reconcile';
+import { launchConfigHash } from '../../src/launch/controller';
 import type { Registry } from '../../src/shared/contracts';
 
 class Child extends EventEmitter {
@@ -61,6 +62,7 @@ async function setup(wsl = false, requireWorkerUploadOnFirstEnsure = false) {
   let statusPatch: Record<string, unknown> = {};
   let exitCode = 0;
   let droppedReplies = 0;
+  const operationReplies = new Map<string, { patch: Record<string, unknown>; code: number }>();
   let workerPresent = !requireWorkerUploadOnFirstEnsure;
   const probeSource = await readFile('src/probe/readonly_probe.py', 'utf8');
   const launcherSource = await readFile('src/launch/launcher.py', 'utf8');
@@ -131,13 +133,14 @@ async function setup(wsl = false, requireWorkerUploadOnFirstEnsure = false) {
         version: 1, requestId: request.requestId, sourceId: null, payload: request.op === 'cancel_server_waits'
           ? { ok: true, results: request.items.map((item: any) => ({
               ...payload, state: 'cancelled', taskId: item.taskId, armId: item.armId, configHash: item.configHash,
+              ...(item.cancelToken ? { cancelToken: item.cancelToken } : {}),
               ...(item.taskId === 'bad-result' ? { configHash: 'wrong' } : {}),
             })) }
-          : { ...payload, ...statusPatch },
+          : { ...payload, ...(operationReplies.get(request.op)?.patch ?? statusPatch) },
       })));
       child.stdout.end(body);
       child.stderr.end();
-      child.emit('close', exitCode);
+      child.emit('close', operationReplies.get(request.op)?.code ?? exitCode);
     });
     return child;
   };
@@ -148,6 +151,7 @@ async function setup(wsl = false, requireWorkerUploadOnFirstEnsure = false) {
     stdinSizes,
     invalid: () => { invalid = true; },
     patchStatus: (patch: Record<string, unknown>, code = 0) => { statusPatch = patch; exitCode = code; },
+    patchOperation: (op: string, patch: Record<string, unknown>, code = 0) => { operationReplies.set(op, { patch, code }); },
     dropReplies: (count: number) => { droppedReplies = count; },
     transport: createTransport(
       { hostId: 'h', host: registry.hosts[0]!, registry },
@@ -189,6 +193,96 @@ describe('SSH-only tmux wait transport', () => {
     expect(requests).toHaveLength(2);
     for (const request of requests) expect(request).toMatchObject({ op: 'refresh_server_wait_guard', armId: next.task.autoStart.armId,
       configHash: next.configHash, previousArmId: task.autoStart!.armId, previousConfigHash: previous.configHash });
+  });
+
+  it.each([0, 1, 2])('retains a previously ambiguous prepare when a retry refuses or fails (dropped replies %i)', async dropped => {
+    const { registry, requests, transport, patchOperation, dropReplies } = await setup();
+    const task = registry.tasks[0]!;
+    const draft = structuredClone(registry);
+    draft.tasks[0]!.autoStart!.armId = 'e27ea4ca-bea1-4d99-9bc2-46f3fb5df3df';
+    patchOperation('refresh_server_wait_guard', { state: 'blocked', errorCode: 'GUARD_REFRESH_UNAVAILABLE' });
+    patchOperation('resolve_server_wait_guard', { state: 'failed', errorCode: 'GUARD_TRANSFER_CONFLICT', unconfirmed: true });
+    dropReplies(dropped);
+    const intents = new Map<string, WaitReconcileIntent>();
+    const reconcile = reconcileServerWaitsForRegistryChange(registry, draft, () => transport, signal, {
+      guardRefreshTaskIds: [task.taskId],
+      persistIntents: async rows => { for (const row of rows) intents.set(waitIntentKey(row), row); },
+      deleteIntent: async row => { intents.delete(waitIntentKey(row)); },
+    });
+    if (dropped === 0) {
+      const result = await reconcile;
+      expect(result.registry.tasks[0]!.autoStart).toEqual(task.autoStart);
+      expect(intents.size).toBe(0);
+      expect(requests.map(request => request.op)).toEqual(['refresh_server_wait_guard']);
+    } else {
+      await expect(reconcile).rejects.toMatchObject({ code: 'GUARD_TRANSFER_UNRESOLVED', errorParams: { committed: false } });
+      expect([...intents.values()]).toMatchObject([{ kind: 'transfer', item: {
+        previous: { task: { autoStart: { armId: task.autoStart!.armId } } }, next: { task: { autoStart: { armId: draft.tasks[0]!.autoStart!.armId } } },
+      } }]);
+      expect(requests.map(request => request.op)).toEqual(['refresh_server_wait_guard', 'refresh_server_wait_guard', 'resolve_server_wait_guard']);
+      expect(requests[2]).toMatchObject({ commit: false, previousArmId: task.autoStart!.armId, armId: draft.tasks[0]!.autoStart!.armId });
+    }
+  });
+
+  it.each([true, false].flatMap(commit => [
+    { commit, repair: { state: 'failed', errorCode: 'SERVER_WAITER_START_FAILED' }, code: 0 },
+    { commit, repair: { state: 'started', pid: 42, startedAt: '2026-11-11T00:00:30Z', errorCode: 'SERVER_WAITER_LOST', unconfirmed: true }, code: 0 },
+    { commit, repair: { state: 'missing' }, code: 0 },
+    { commit, repair: { state: 'waiting' }, code: 0 },
+    { commit, repair: { state: 'waiting', watcherAcknowledged: true }, code: 2 },
+    { commit, repair: { state: 'waiting', watcherAcknowledged: true, configHash: 'c'.repeat(64) }, code: 0 },
+  ]))('keeps an unresolved guard on an unsuccessful watcher acknowledgment ($commit, $repair)', async ({ commit, repair, code }) => {
+    const { registry, requests, transport, patchOperation } = await setup();
+    const host = registry.hosts[0]!;
+    const task = registry.tasks[0]!;
+    const nextTask = { ...task, autoStart: { ...task.autoStart!, armId: 'e27ea4ca-bea1-4d99-9bc2-46f3fb5df3df' } };
+    const item = { hostId: host.hostId, taskId: task.taskId, hostAllowedRoots: host.allowedRoots, allowIdleReplacement: false, rearmFinished: false,
+      previous: { task, configHash: launchConfigHash(host, task) }, next: { task: nextTask, configHash: launchConfigHash(host, nextTask) } };
+    if (commit) registry.tasks[0] = nextTask;
+    patchOperation('resolve_server_wait_guard', { state: commit ? 'started' : 'cancelled', guardResolved: true, restorePending: true,
+      ...(commit ? { pid: 42, startedAt: '2026-11-11T00:00:30Z' } : {}) });
+    patchOperation('ensure_server_wait', repair, code);
+    const result = await transport.resolveServerWaitGuard!(item.previous, item.next, commit, signal, item);
+    expect(result).toMatchObject({ unconfirmed: true, armId: nextTask.autoStart.armId });
+    expect(result.guardResolved).toBeUndefined();
+    if ('errorCode' in repair) expect(result.errorCode).toBe(repair.errorCode);
+    expect(requests.map(request => request.op)).toEqual(['resolve_server_wait_guard', 'ensure_server_wait']);
+    expect(requests[1]).toMatchObject({ armId: commit ? nextTask.autoStart.armId : task.autoStart!.armId,
+      configHash: (commit ? item.next : item.previous).configHash });
+    await expect(resolveGuardTransfer(transport, item, commit, signal)).resolves.toBe(false);
+  });
+
+  it.each([true, false].flatMap(commit => (['watching', 'terminal', 'no-watcher'] as const).map(kind => ({ commit, kind }))))
+  ('accepts explicit healthy or no-watcher-needed resolution ($commit, $kind)', async ({ commit, kind }) => {
+    const { registry, requests, transport, patchOperation } = await setup();
+    const host = registry.hosts[0]!;
+    const task = registry.tasks[0]!;
+    const nextTask = { ...task, autoStart: { ...task.autoStart!, armId: 'e27ea4ca-bea1-4d99-9bc2-46f3fb5df3df' } };
+    const item = { hostId: host.hostId, taskId: task.taskId, hostAllowedRoots: host.allowedRoots, allowIdleReplacement: false, rearmFinished: false,
+      previous: { task, configHash: launchConfigHash(host, task) }, next: { task: nextTask, configHash: launchConfigHash(host, nextTask) } };
+    if (commit) registry.tasks[0] = nextTask;
+    patchOperation('resolve_server_wait_guard', { state: commit ? 'started' : 'cancelled', guardResolved: true,
+      ...(commit ? { pid: 42, startedAt: '2026-11-11T00:00:30Z' } : {}),
+      ...(kind === 'no-watcher' ? { watcherNotNeeded: true } : { restorePending: true }) });
+    patchOperation('ensure_server_wait', kind === 'terminal'
+      ? { state: 'started', pid: 42, startedAt: '2026-11-11T00:00:30Z', exitCode: 0, watcherNotNeeded: true }
+      : { state: 'waiting', watcherAcknowledged: true });
+    await expect(resolveGuardTransfer(transport, item, commit, signal)).resolves.toBe(true);
+    expect(requests.map(request => request.op)).toEqual(kind === 'no-watcher' ? ['resolve_server_wait_guard'] : ['resolve_server_wait_guard', 'ensure_server_wait']);
+  });
+
+  it('passes caller cancellation tokens and the idle scope check through single and batch requests', async () => {
+    const { registry, requests, transport } = await setup();
+    const task = registry.tasks[0]!;
+    const hash = launchConfigHash(registry.hosts[0]!, task);
+    const cancelToken = 'e27ea4ca-bea1-4d99-9bc2-46f3fb5df3df';
+    await transport.cancelServerWait!(task, hash, signal, { cancelToken, requireIdle: true });
+    const result = await transport.cancelServerWaits!([{ task, configHash: hash, cancelToken, requireIdle: true }], signal);
+    expect(result.get(task.taskId)?.cancelToken).toBe(cancelToken);
+    const identity = { taskId: task.taskId, armId: task.autoStart!.armId, configHash: hash, cancelToken, requireIdle: true,
+      launchRequest: { armId: task.autoStart!.armId, configHash: hash, sources: task.sources, entryPaths: task.entryPaths, useSupervisor: true } };
+    expect(requests[0]).toMatchObject(identity);
+    expect(requests[1].items[0]).toMatchObject(identity);
   });
 
   it.each([

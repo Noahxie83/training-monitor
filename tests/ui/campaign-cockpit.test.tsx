@@ -266,6 +266,8 @@ describe('pop-out group window', () => {
     render(<GroupMonitor />);
 
     const main = await screen.findByRole('main', { name: `Training group ${CAMPAIGN_GROUP}` });
+    // Flush the cockpit's mount reset before opening the log preview.
+    await act(async () => {});
     expect(screen.getByRole('heading', { name: 'Training group monitor' })).toBeDefined();
     expect(within(main).queryByRole('button', { name: 'Pop out' })).toBeNull();
     expect(within(main).queryAllByRole('button', { name: /Open full details/ })).toHaveLength(0);

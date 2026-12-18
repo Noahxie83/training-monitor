@@ -41,6 +41,8 @@ export interface TaskEvidence {
   logRunRestarted?: boolean;
   /** The remote agent confirmed that a new training attempt is starting. */
   confirmedStarting?: boolean;
+  /** A distinct, authenticated launch receipt first observed after it started. */
+  confirmedStarted?: { processKey?: ProcessKey };
 }
 
 const TERMINAL_ERROR_PATTERNS: { re: RegExp; label: string }[] = [
@@ -57,7 +59,7 @@ const TERMINAL_COMPLETE_PATTERNS: RegExp[] = [
 ];
 
 function inferTerminalStateFromExit(
-  previous: TaskSnapshot,
+  previous: TaskSnapshot | null,
   managedExitCode: number | null | undefined,
   tailLogLines: string[] | undefined,
 ): { lifecycle: Lifecycle; confidence: Confidence; reason: string; exitCode: number | null; terminalSummary: string | null } {
@@ -121,7 +123,7 @@ function inferTerminalStateFromExit(
     }
 
     // Check if progress reached its known target count
-    const display = resolveTaskDisplayProgress(previous.progress);
+    const display = previous && resolveTaskDisplayProgress(previous.progress);
     if (display?.ratio === 1) {
       const reached = `${display.rawCurrent}/${display.total}`;
       return {
@@ -181,7 +183,8 @@ export function projectTask(previous: TaskSnapshot | null, input: TaskEvidence):
   const { task, taskObservation, hostObservation, observedAt } = input;
   const procs = taskObservation.scanComplete ? (taskObservation.processes || []) : [];
   const sameTask = previous?.taskId === task.taskId && previous.hostId === task.hostId;
-  const terminalPrevious = sameTask && !input.confirmedStarting &&
+  const confirmedNewAttempt = input.confirmedStarting || input.confirmedStarted !== undefined;
+  const terminalPrevious = sameTask && !confirmedNewAttempt &&
     (previous.lifecycle === "completed" || previous.lifecycle === "failed") ? previous : null;
 
   const obsTime = parseIsoMs(observedAt);
@@ -212,7 +215,7 @@ export function projectTask(previous: TaskSnapshot | null, input: TaskEvidence):
         registered.sourceId === source.sourceId && registered.kind === "log"))) &&
     taskObservation.taskId === task.taskId && taskObservation.hostId === task.hostId &&
     taskObservation.freshness === "fresh" && taskTimeValid;
-  if (!hostSuccess || (!taskProcessScanComplete && !logOnlyObserved && !input.confirmedStarting)) {
+  if (!hostSuccess || (!taskProcessScanComplete && !logOnlyObserved && !confirmedNewAttempt)) {
     const previousRun = previous?.currentRun;
     const priorContextValid = !!previous &&
       previous.taskId === task.taskId && previous.hostId === task.hostId &&
@@ -389,7 +392,7 @@ export function projectTask(previous: TaskSnapshot | null, input: TaskEvidence):
   const authoritativeExit = typeof input.managedExitCode === "number" && Number.isSafeInteger(input.managedExitCode);
   // A finished or disappeared attempt can leave recent output in the log tail.
   const previousLogRun = attributed.attributionConfidence === "log_only" && !input.logRunRestarted &&
-    (terminalPrevious || authoritativeExit || input.managedExitPending || input.confirmedStarting);
+    (terminalPrevious || authoritativeExit || input.managedExitPending || confirmedNewAttempt);
   const attributionConfidence: AttributionConfidence = previousLogRun ? "none" : attributed.attributionConfidence;
 
   const mainInstance: ProcessInstance | null =
@@ -424,6 +427,9 @@ export function projectTask(previous: TaskSnapshot | null, input: TaskEvidence):
   if (mainInstance && mainInstance.key) {
     const runId = makeRunId(task.hostId, task.taskId, mainInstance.key);
     currentRun = { runId, mainProcessKey: mainInstance.key };
+  } else if (input.confirmedStarted?.processKey) {
+    const key = input.confirmedStarted.processKey;
+    currentRun = { runId: makeRunId(task.hostId, task.taskId, key), mainProcessKey: key };
   }
 
   // Determine lifecycle, confidence, reason, exitCode, terminalSummary
@@ -433,10 +439,16 @@ export function projectTask(previous: TaskSnapshot | null, input: TaskEvidence):
   let exitCode: number | null = null;
   let terminalSummary: string | null = null;
   let preservingTerminal = false;
-  const previousRunExited = sameTask && !input.confirmedStarting && (terminalPrevious || (authoritativeExit && previous.currentRun) || previous.lifecycle === "running" ||
+  const previousRunExited = sameTask && !confirmedNewAttempt && (terminalPrevious ||
+    ((authoritativeExit || input.managedExitPending) && previous.currentRun) || previous.lifecycle === "running" ||
     previous.lifecycle === "unconfirmed" || previous.lifecycle === "stopped_unconfirmed");
 
-  if (mainInstance) {
+  if (input.confirmedStarted && authoritativeExit && (!mainInstance ||
+      areProcessKeysEqual(mainInstance.key, input.confirmedStarted.processKey))) {
+    // The new attempt already exited between scans. Its authenticated exit is
+    // authoritative, and the previous run's log tail cannot explain that exit.
+    ({ lifecycle, confidence, reason, exitCode, terminalSummary } = inferTerminalStateFromExit(null, input.managedExitCode, undefined));
+  } else if (mainInstance) {
     lifecycle = "running";
     confidence = attributionConfidence === "confirmed_process" ? "high" : "medium";
     const treeNote = workerInstances.length > 0 ? ` (+${workerInstances.length} child/worker process${workerInstances.length > 1 ? 'es' : ''})` : "";
@@ -459,6 +471,10 @@ export function projectTask(previous: TaskSnapshot | null, input: TaskEvidence):
     lifecycle = "not_observed";
     confidence = "high";
     reason = "The server is starting a new training attempt";
+  } else if (input.confirmedStarted) {
+    lifecycle = "running";
+    confidence = "medium";
+    reason = "The server confirmed a new training attempt has started";
   } else if (previousRunExited && authoritativeExit && (!terminalPrevious || terminalPrevious.exitCode !== input.managedExitCode)) {
     ({ lifecycle, confidence, reason, exitCode, terminalSummary } = inferTerminalStateFromExit(previous!, input.managedExitCode, input.tailLogLines));
   } else if (terminalPrevious) {

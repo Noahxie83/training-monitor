@@ -1348,11 +1348,220 @@ class ServerAgentTests(unittest.TestCase):
         with mock.patch.object(agent, "_probe_process_identity", return_value="alive"):
             self.assertEqual(agent.refresh_server_wait_guard(request, launcher)["errorCode"], "GUARD_REFRESH_UNAVAILABLE")
 
+    def test_guard_prepare_replay_authenticates_the_stored_pair_after_entry_script_moves(self):
+        original = self.guarded_record()
+        request = self.guard_request()
+        request["allowIdleReplacement"] = False
+        with mock.patch.object(agent, "_probe_process_identity", return_value="alive"):
+            first = agent.refresh_server_wait_guard(request, launcher)
+            self.assertTrue(first["guardAdopted"])
+            self.script.rename(self.script.with_suffix(".deployed"))
+            # The first reply never reached the client; its identical retry uses
+            # the authenticated records even though launch validation would now fail.
+            self.assertEqual(agent.refresh_server_wait_guard(request, launcher), first)
+        self.assertTrue(self.read_job()["retryFinished"])
+        self.assertTrue(self.transferred_record(request)["guardRefreshPending"])
+        result = agent.resolve_server_wait_guard(self.guard_resolution(request, False), agent._lightweight_launcher())
+        self.assertTrue(result["guardResolved"])
+        self.assertTrue(result["restorePending"])
+        self.assertEqual(self.read_job()["processKey"], original["processKey"])
+        self.assertFalse(self.read_job()["retryFinished"])
+
+    def test_idle_guard_replacement_without_an_old_record_selects_fallback_backend(self):
+        for systemd, expected in (("/usr/bin/systemd-run", "systemd_run"), (None, "setsid")):
+            with self.subTest(backend=expected):
+                self.arm = str(uuid.uuid4())
+                request = self.guard_request()
+                with mock.patch.object(launcher, "_scan_for_registered_process", return_value=None), \
+                     mock.patch.object(agent, "_check_tmux", side_effect=agent._AgentError("TMUX_UNAVAILABLE")), \
+                     mock.patch.object(agent, "_check_systemd_run", return_value=systemd):
+                    prepared = agent.refresh_server_wait_guard(request, launcher)
+                    self.assertTrue(prepared["guardReplaced"])
+                    self.assertEqual(self.transferred_record(request)["backend"], expected)
+                    self.assertTrue(agent.resolve_server_wait_guard(self.guard_resolution(request, True), agent._lightweight_launcher())["restorePending"])
+                    # Retire the previous subtest's arm so it cannot exclude the next reservation.
+                    record = self.transferred_record(request)
+                    record.update(state="cancelled", retryFinished=True)
+                    agent._write_json(agent._job_path(str(self.job_path().parent), record["jobKey"]), str(self.job_path().parent), record, launcher)
+
+    def test_guard_prepare_refuses_before_retiring_a_live_guard_if_backend_is_unavailable(self):
+        original = self.guarded_record()
+        request = self.guard_request()
+        with mock.patch.object(agent, "_probe_process_identity", return_value="alive"), \
+             mock.patch.object(agent, "_check_tmux", side_effect=agent._AgentError("TMUX_UNAVAILABLE")):
+            refused = agent.refresh_server_wait_guard(request, launcher)
+        self.assertEqual(refused["errorCode"], "GUARD_REFRESH_UNAVAILABLE")
+        self.assertEqual(self.read_job(), original)
+        self.assertIsNone(self.transferred_record(request))
+
+    def test_guard_adoption_preserves_the_existing_owners_backend(self):
+        original = self.guarded_record()
+        original["backend"] = "setsid"
+        self.write_job(original)
+        request = self.guard_request()
+        with mock.patch.object(agent, "_probe_process_identity", return_value="alive"), \
+             mock.patch.object(agent, "_select_backend") as select_backend:
+            self.assertTrue(agent.refresh_server_wait_guard(request, launcher)["guardAdopted"])
+        select_backend.assert_not_called()
+        self.assertEqual(self.transferred_record(request)["backend"], "setsid")
+
+    def test_guard_rollback_preserves_an_earlier_cancellation_token(self):
+        agent.ensure_server_wait(self.ensure_request(), launcher, worker_source=b"worker-source")
+        token = str(uuid.uuid4())
+        cancelled = agent.cancel_server_wait({**self.manager_request("cancel_server_wait"), "cancelToken": token}, launcher)
+        self.assertEqual(cancelled["cancelToken"], token)
+
+        request = self.guard_request()
+        with mock.patch.object(launcher, "_scan_for_registered_process", return_value=None):
+            self.assertTrue(agent.refresh_server_wait_guard(request, launcher)["guardReplaced"])
+        self.assertTrue(agent.resolve_server_wait_guard(self.guard_resolution(request, False), launcher)["guardResolved"])
+
+        restored = agent.restore_server_wait({**self.manager_request("restore_server_wait"), "cancelToken": token}, launcher)
+        self.assertTrue(restored["restoreAcknowledged"])
+        self.assertEqual(restored["state"], "waiting")
+
+    def test_guard_rollback_requires_a_verified_legacy_watcher_owner(self):
+        original = self.guarded_record()
+        original.update(watcherGeneration=None, watcherOwner=None, watcherPendingUntilEpoch=None)
+        self.write_job(original)
+        request = self.guard_request()
+        with mock.patch.object(agent, "_probe_process_identity", return_value="alive"):
+            self.assertTrue(agent.refresh_server_wait_guard(request, launcher)["guardAdopted"])
+            aborted = agent.resolve_server_wait_guard(self.guard_resolution(request, False), launcher)
+        self.assertTrue(aborted["restorePending"])
+
+        ensure = self.ensure_request(retryOnExit=True, idle_seconds=60)
+        self.session_exists.return_value = "alive"
+        owner = {"pid": 84, "hostBootId": "boot", "startTicks": "200"}
+        with mock.patch.object(agent, "_probe_lifetime_lock", side_effect=["missing", "alive"]), \
+             mock.patch.object(agent, "_backend_worker_identity", return_value=owner):
+            unowned = agent.ensure_server_wait(ensure, launcher, worker_source=b"worker-source")
+            self.assertNotIn("watcherAcknowledged", unowned)
+            owned = agent.ensure_server_wait(ensure, launcher, worker_source=b"worker-source")
+            self.assertTrue(owned["watcherAcknowledged"])
+
+    def verify_guard_resolution_watcher_failure(self, *, commit, permanent):
+        original = self.guarded_record()
+        request = self.guard_request()
+        resolution = self.guard_resolution(request, commit)
+        with mock.patch.object(agent, "_probe_process_identity", return_value="alive"):
+            self.assertTrue(agent.refresh_server_wait_guard(request, launcher)["guardAdopted"])
+            self.assertTrue(agent.resolve_server_wait_guard(resolution, agent._lightweight_launcher())["restorePending"])
+            ensure = self.replacement_ensure(request) if commit else self.ensure_request(retryOnExit=True)
+            self.session_exists.return_value = "missing"
+            if permanent:
+                with mock.patch.object(agent, "_new_session", side_effect=agent._AgentError("SERVER_WAITER_START_FAILED", permanent=True)):
+                    repair = agent.ensure_server_wait(ensure, launcher, worker_source=b"worker-source")
+                self.assertEqual(repair["errorCode"], "SERVER_WAITER_START_FAILED")
+                active = self.transferred_record(request) if commit else self.read_job()
+                self.assertTrue(active["watcherRepairDisabled"])
+            else:
+                with mock.patch.object(agent, "_check_tmux", side_effect=agent._AgentError("TMUX_UNAVAILABLE")):
+                    repair = agent.ensure_server_wait(ensure, launcher, worker_source=b"worker-source")
+                self.assertTrue(repair["unconfirmed"])
+            self.assertNotIn("watcherAcknowledged", repair)
+            self.assertNotIn("watcherNotNeeded", repair)
+            unresolved = agent.resolve_server_wait_guard(resolution, agent._lightweight_launcher())
+            self.assertTrue(unresolved["restorePending"])
+            self.assertNotIn("watcherNotNeeded", unresolved)
+
+            # The durable guard decision can retry repair once its backend is
+            # available, even when the previous start failure was permanent.
+            if permanent:
+                active["nextWatcherRepairAtEpoch"] = 0
+                path = agent._job_path(str(self.job_path().parent), active["jobKey"])
+                agent._write_json(path, str(self.job_path().parent), active, launcher)
+                self.assertTrue(agent.resolve_server_wait_guard(resolution, agent._lightweight_launcher())["restorePending"])
+            def claim(_exe, _uid, _name, _script, job_key, state_root, **_options):
+                path = agent._job_path(state_root, job_key)
+                record = agent._read_json(path, launcher)
+                record.update(watcherPendingUntilEpoch=None, watcherOwner={"pid": 84, "hostBootId": "boot", "startTicks": "200"})
+                agent._write_json(path, state_root, record, launcher)
+
+            with mock.patch.object(agent, "_observe_waiter", return_value=("missing", None, None)), \
+                 mock.patch.object(agent, "_probe_lifetime_lock", return_value="alive"), \
+                 mock.patch.object(agent, "_new_session", side_effect=claim):
+                recovered = agent.ensure_server_wait(ensure, launcher, worker_source=b"worker-source")
+            self.assertTrue(recovered["watcherAcknowledged"])
+            self.assertEqual(recovered["processKey"], original["processKey"])
+            self.assertIsNone(recovered["errorCode"])
+
+    def test_guard_commit_retains_repair_after_permanent_watcher_start_failure(self):
+        self.verify_guard_resolution_watcher_failure(commit=True, permanent=True)
+
+    def test_guard_rollback_retains_repair_after_permanent_watcher_start_failure(self):
+        self.verify_guard_resolution_watcher_failure(commit=False, permanent=True)
+
+    def test_guard_commit_requires_confirmation_after_backend_becomes_unavailable(self):
+        self.verify_guard_resolution_watcher_failure(commit=True, permanent=False)
+
+    def test_guard_rollback_requires_confirmation_after_backend_becomes_unavailable(self):
+        self.verify_guard_resolution_watcher_failure(commit=False, permanent=False)
+
+    def test_guard_commit_with_disabled_retry_explicitly_needs_no_watcher(self):
+        self.guarded_record()
+        request = self.guard_request()
+        request["retryOnExit"] = False
+        with mock.patch.object(agent, "_probe_process_identity", return_value="alive"):
+            self.assertTrue(agent.refresh_server_wait_guard(request, launcher)["guardAdopted"])
+        result = agent.resolve_server_wait_guard(self.guard_resolution(request, True), agent._lightweight_launcher())
+        self.assertTrue(result["watcherNotNeeded"])
+        self.assertNotIn("restorePending", result)
+
+    def test_guard_commit_with_successful_exit_needs_no_watcher_even_if_backend_is_unavailable(self):
+        original = self.guarded_record()
+        request = self.guard_request()
+        with mock.patch.object(agent, "_probe_process_identity", return_value="alive"):
+            self.assertTrue(agent.refresh_server_wait_guard(request, launcher)["guardAdopted"])
+        resolution = self.guard_resolution(request, True)
+        self.assertTrue(agent.resolve_server_wait_guard(resolution, launcher)["restorePending"])
+        pending = self.transferred_record(request)
+        pending["watcherPendingUntilEpoch"] = agent.time.time() + 60
+        state_root = str(self.job_path().parent)
+        agent._write_json(agent._job_path(state_root, pending["jobKey"]), state_root, pending, launcher)
+        self.write_exit(original, 0)
+        with mock.patch.object(agent, "_probe_process_identity", return_value="missing"), \
+             mock.patch.object(agent, "_check_tmux", side_effect=agent._AgentError("TMUX_UNAVAILABLE")):
+            result = agent.resolve_server_wait_guard(resolution, agent._lightweight_launcher())
+        self.assertTrue(result["watcherNotNeeded"])
+        self.assertEqual(result["exitCode"], 0)
+        self.assertTrue(self.transferred_record(request)["retryFinished"])
+        self.assertIsNone(self.transferred_record(request)["watcherPendingUntilEpoch"])
+
+    def test_idle_scope_migration_checks_the_original_attempt_before_cancelling(self):
+        original = self.guarded_record()
+        request = {**self.ensure_request(retryOnExit=True), "op": "cancel_server_wait", "requireIdle": True,
+                   "cancelToken": str(uuid.uuid4())}
+        request["launchRequest"]["useSupervisor"] = True
+        with mock.patch.object(agent, "_probe_process_identity", return_value="alive"), \
+             mock.patch.object(launcher, "_scan_for_registered_process", return_value=None):
+            refused = agent.cancel_server_wait(request, launcher)
+        self.assertEqual(refused["errorCode"], "GUARD_REFRESH_UNAVAILABLE")
+        self.assertEqual(self.read_job(), original)
+        self.write_exit(original, 0)
+        with mock.patch.object(agent, "_probe_process_identity", return_value="missing"), \
+             mock.patch.object(launcher, "_scan_for_registered_process", return_value=None):
+            cancelled = agent.cancel_server_wait(request, launcher)
+        self.assertEqual(cancelled["cancelToken"], request["cancelToken"])
+        self.assertEqual(cancelled["state"], "cancelled")
+
+    def test_idle_scope_migration_can_replace_an_entry_that_no_longer_exists(self):
+        agent.ensure_server_wait(self.ensure_request(), launcher, worker_source=b"worker-source")
+        self.script.unlink()
+        request = {**self.ensure_request(), "op": "cancel_server_wait", "requireIdle": True,
+                   "cancelToken": str(uuid.uuid4())}
+        with mock.patch.object(launcher, "_scan_for_registered_process", return_value=None) as scan:
+            cancelled = agent.cancel_server_wait(request, launcher)
+        scan.assert_called_once()
+        self.assertEqual(cancelled["cancelToken"], request["cancelToken"])
+        self.assertEqual(cancelled["state"], "cancelled")
+
     def test_guard_abort_of_missing_wait_does_not_authorize_fresh_replacement(self):
         self.job_path().parent.mkdir(mode=0o700)
         request = self.guard_request()
         aborted = agent.resolve_server_wait_guard(self.guard_resolution(request, False), agent._lightweight_launcher())
         self.assertTrue(aborted["guardResolved"])
+        self.assertTrue(aborted["watcherNotNeeded"])
         self.assertNotIn("restorePending", aborted)
         self.assertFalse(self.job_path().exists())
         self.assertTrue(self.transferred_record(request)["guardRefreshAborted"])
