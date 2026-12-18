@@ -6,9 +6,9 @@ import type {
   TaskRegistration,
   TaskSnapshot,
 } from '../../shared/contracts';
-import { validateAutoStartConfig } from '../../shared/auto-start';
+import { MAX_RETRY_BACKOFF_SECONDS, validateAutoStartConfig } from '../../shared/auto-start';
 import { validateGroupId } from '../../shared/validate';
-import { newAutoStartArmId } from '../components/AutoStartFields';
+import { AUTO_START_DEFAULTS, newAutoStartArmId } from '../components/AutoStartFields';
 import { effectiveAutoStartKey } from './auto-start-equality';
 
 /**
@@ -149,8 +149,10 @@ export function buildBatchRearmRegistry(
 }
 
 /**
- * Guard-refresh tasks the backend could not adopt safely: it keeps their previous `armId` in the
- * saved registry instead of the proposed one. Returns them in request order.
+ * Tasks the backend did not re-arm: it keeps their previous `armId` in the saved registry instead
+ * of the proposed one (a refused live-attempt adoption, including a task that started running
+ * after the preview). Pass the guard-refresh IDs for re-arm, or every updated ID for a parameter
+ * edit. Returns them in request order.
  */
 export function guardRefreshSkippedIds(previous: Registry, saved: Registry, guardRefreshTaskIds: readonly string[]): string[] {
   const before = new Map(previous.tasks.map((task) => [task.taskId, task.autoStart?.armId]));
@@ -217,8 +219,12 @@ export const BATCH_AUTOSTART_LIMITS: Record<Exclude<BatchAutoStartField, 'retryO
   maxDevices: { min: 1, max: 64 },
   maxWorkersPerDevice: { min: 1, max: 16 },
   maxRetries: { min: 0, max: 100 },
-  retryBackoffSeconds: { min: 0, max: 86_400 },
+  // Same inclusive integer range as the shared validator, transport and agent (0..86400 s).
+  retryBackoffSeconds: { min: 0, max: MAX_RETRY_BACKOFF_SECONDS },
 };
+
+/** The single-task editor's default idle cap: only this inherited value is lifted to 100%. */
+export const DEFAULT_IDLE_UTILIZATION_PERCENT = Number(AUTO_START_DEFAULTS.maxUtilizationPercent);
 
 export type BatchAutoStartWarning = 'utilization_raised' | 'sharing_fields_skipped';
 
@@ -234,6 +240,12 @@ export interface BatchAutoStartPlan {
   utilizationRaisedIds: string[];
   /** Tasks that received the non-sharing fields but had no `gpuSharing` for the sharing fields. */
   sharingSkippedIds: string[];
+  /**
+   * Updated tasks that are running now. They must be sent as `SaveRegistryOptions.guardRefreshTaskIds`
+   * so the backend adopts the live attempt under the new policy instead of cancelling it and arming
+   * a fresh, unattached wait; when adoption is unavailable it keeps the previous rule and `armId`.
+   */
+  guardRefreshTaskIds: string[];
   warnings: BatchAutoStartWarning[];
 }
 
@@ -247,9 +259,11 @@ export function patchHasChanges(patch: BatchAutoStartPatch): boolean {
  * Applies a tri-state auto-start patch to every eligible selected task.
  *
  * Invariants (Review Focus #4):
- * - Setting `minFreeMemoryMiB` on an idle-cap task (no previous `minFreeMemoryMiB`) raises
- *   `maxUtilizationPercent` to 100 so the old idle-cap threshold cannot deadlock the new free-memory
- *   gate on shared GPUs. Existing free-memory rules keep their explicit `maxUtilizationPercent`.
+ * - Setting `minFreeMemoryMiB` on an idle-cap task (no previous `minFreeMemoryMiB`) whose
+ *   `maxUtilizationPercent` is still the inherited default idle cap (<= 5%) raises it to 100 so the
+ *   old idle-cap threshold cannot deadlock the new free-memory gate on shared GPUs. An explicitly
+ *   raised cap (e.g. 60%) and existing free-memory rules keep their `maxUtilizationPercent`.
+ * - Updated tasks that are running (per `snapshots`) are listed in `guardRefreshTaskIds`.
  * - Non-SSH hosts and tasks without auto-start are skipped; sharing-only patches skip tasks
  *   without `gpuSharing` instead of failing the whole batch.
  * - `enabled` is preserved. A task whose *effective* config (defaults normalized) is unchanged is
@@ -260,6 +274,7 @@ export function buildBatchPatchAutoStartRegistry(
   registry: Registry,
   taskIds: Iterable<string>,
   patch: BatchAutoStartPatch,
+  snapshots: TaskSnapshotLookup = new Map(),
 ): BatchAutoStartPlan {
   const ids = idSet(taskIds);
   const hosts = hostById(registry);
@@ -272,6 +287,7 @@ export function buildBatchPatchAutoStartRegistry(
   const unchangedIds: string[] = [];
   const utilizationRaisedIds: string[] = [];
   const sharingSkippedIds: string[] = [];
+  const guardRefreshTaskIds: string[] = [];
   const skipped: BatchSkippedTask[] = [...ids].filter((id) => !present.has(id)).map((taskId) => ({ taskId, reason: 'missing' as const }));
 
   const tasks = registry.tasks.map((task) => {
@@ -294,8 +310,11 @@ export function buildBatchPatchAutoStartRegistry(
     let raisesUtilization = false;
     if (patch.minFreeMemoryMiB !== undefined) {
       next.minFreeMemoryMiB = patch.minFreeMemoryMiB;
-      // Only the idle_cap -> free_memory transition lifts the utilization cap.
-      if (!prior.minFreeMemoryMiB && prior.maxUtilizationPercent < 100) {
+      // Only the idle_cap -> free_memory transition lifts the utilization cap, and only from the
+      // inherited default idle cap: an explicitly raised limit (e.g. 60%) is the user's choice.
+      const priorCap: number | null | undefined = prior.maxUtilizationPercent;
+      const inheritedIdleCap = priorCap == null || priorCap <= DEFAULT_IDLE_UTILIZATION_PERCENT;
+      if (!prior.minFreeMemoryMiB && inheritedIdleCap) {
         next.maxUtilizationPercent = 100;
         raisesUtilization = true;
       }
@@ -326,6 +345,17 @@ export function buildBatchPatchAutoStartRegistry(
       const autoStart = validateAutoStartConfig({ ...next, armId: newAutoStartArmId() }, task);
       updatedIds.push(task.taskId);
       if (raisesUtilization) utilizationRaisedIds.push(task.taskId);
+      // A running task's live attempt must be adopted under the new policy, never cancelled and
+      // replaced by an unattached wait that could relaunch it after a successful exit.
+      if (
+        snapshots.get(task.taskId)?.lifecycle === 'running' &&
+        task.enabled &&
+        hosts.get(task.hostId)?.enabled !== false &&
+        autoStart.enabled &&
+        autoStart.execution === 'server_tmux'
+      ) {
+        guardRefreshTaskIds.push(task.taskId);
+      }
       return { ...task, autoStart };
     } catch {
       const sharing = sharingSkippedIds.indexOf(task.taskId);
@@ -346,6 +376,7 @@ export function buildBatchPatchAutoStartRegistry(
     skipped,
     utilizationRaisedIds,
     sharingSkippedIds,
+    guardRefreshTaskIds,
     warnings,
   };
 }

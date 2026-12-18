@@ -12,12 +12,20 @@ import { validateAutoStartConfig } from '../../shared/auto-start';
 import { taskAlgorithmName, taskLogFormat } from '../../shared/task-profile';
 import { isValidAbsolutePath } from '../../shared/validate';
 import { useFocusTrap } from '../hooks/useFocusTrap';
-import { parseHostUnreachableReconcileError } from '../hooks/useMonitor';
+import { parseGuardTransferCommitted, parseHostUnreachableReconcileError } from '../hooks/useMonitor';
+import { labelReconcileTasks, unresolvedRestoresSentence, type ReconcileTaskRef } from '../utils/reconcile-errors';
 import { slugifyTaskId } from '../utils/format';
 import { useI18n } from '../i18n';
 import { Icon } from './Icon';
 import { ForceLocalReconcileModal } from './ForceLocalReconcileModal';
-import { getWorkDirAllowedRootsWarning, parseAndValidateTaskForm, type TaskFormInputs } from './task-form';
+import {
+  getWorkDirAllowedRootsWarning,
+  parseAndValidateTaskForm,
+  resolveTaskFormGroup,
+  splitTaskFormList,
+  type PreservedTaskLists,
+  type TaskFormInputs,
+} from './task-form';
 import {
   AutoStartFields,
   autoStartScopeKey,
@@ -41,6 +49,11 @@ interface TaskEditorProps {
   onClose: () => void;
   onSave: (registry: Registry, options?: SaveRegistryOptions) => Promise<Registry>;
   onSaved: (taskId: string, hostId: string) => void;
+  /**
+   * A save that was committed but left a remote guard transfer unresolved: the editor closes via
+   * `onSaved` and hands the localized warning to the window.
+   */
+  onSaveWarning?: (message: string) => void;
   onReload: () => Promise<Registry>;
   onOpenSettings: () => void;
   onRequestDiscoverProcesses?: (hostId: string) => void;
@@ -58,6 +71,7 @@ export function TaskEditor({
   onClose,
   onSave,
   onSaved,
+  onSaveWarning,
   onReload,
   onOpenSettings,
   onRequestDiscoverProcesses,
@@ -124,6 +138,9 @@ export function TaskEditor({
   );
   // The draft as first derived from the stored rule: an equal draft means the user never edited it.
   const initialAutoStartDraft = useRef(autoStartDraft);
+  // The form as first derived from the stored task: an unchanged field was never edited.
+  const initialFields = useRef(fields);
+  const initialEnabled = useRef(task?.enabled ?? true);
   const [enabled, setEnabled] = useState(task?.enabled ?? true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -133,6 +150,7 @@ export function TaskEditor({
     taskId: string;
     hostId: string;
     taskCount: number;
+    unresolvedRestores: ReconcileTaskRef[];
   } | null>(null);
   const autoStartRef = useRef<HTMLElement>(null);
   const container = useFocusTrap(!pendingForceLocal, () => {
@@ -154,11 +172,23 @@ export function TaskEditor({
   const selectedHost = registry.hosts.find((host) => host.hostId === fields.hostId);
   const allowWin = selectedHost?.target.kind === 'local';
 
+  /**
+   * Stored list fields the user left untouched. They are reused verbatim instead of re-splitting
+   * their `; `-joined text, which would break a path that contains a literal comma.
+   */
+  const preservedLists = (): PreservedTaskLists => {
+    if (!task) return {};
+    const initial = initialFields.current;
+    return {
+      ...(fields.allowedDirsStr === initial.allowedDirsStr ? { allowedDirectories: task.allowedDirectories } : {}),
+      ...(fields.entryPathsStr === initial.entryPathsStr ? { entryPaths: task.entryPaths } : {}),
+      ...(fields.ckptDirsStr === initial.ckptDirsStr ? { checkpointDirectories: task.checkpointDirectories } : {}),
+    };
+  };
+  const preserved = preservedLists();
+
   // Inline field-level validation feedback
-  const typedWorkDirs = fields.allowedDirsStr
-    .split(/[;,]/)
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const typedWorkDirs = preserved.allowedDirectories ? [...preserved.allowedDirectories] : splitTaskFormList(fields.allowedDirsStr);
   const inlineWorkDirInvalid =
     typedWorkDirs.length > 0 && typedWorkDirs.some((d) => !isValidAbsolutePath(d, allowWin));
   const inlineWorkDirRootsWarning = inlineWorkDirInvalid
@@ -168,15 +198,11 @@ export function TaskEditor({
   const inlineLogInvalid =
     fields.logPath.trim().length > 0 && !isValidAbsolutePath(fields.logPath.trim(), allowWin);
 
+  const preservedEntries = preserved.entryPaths;
+  const preservedDirs = preserved.allowedDirectories;
   const context = useMemo<AutoStartContext>(() => {
-    const entryPaths = fields.entryPathsStr
-      .split(/[;,]/)
-      .map((item) => item.trim())
-      .filter(Boolean);
-    const allowedDirectories = fields.allowedDirsStr
-      .split(/[;,]/)
-      .map((item) => item.trim())
-      .filter(Boolean);
+    const entryPaths = preservedEntries ? [...preservedEntries] : splitTaskFormList(fields.entryPathsStr);
+    const allowedDirectories = preservedDirs ? [...preservedDirs] : splitTaskFormList(fields.allowedDirsStr);
     const logPath = fields.logPath.trim();
     const existingLog = task?.sources.find((source) => source.kind === 'log');
     const logSources = logPath
@@ -191,7 +217,7 @@ export function TaskEditor({
       defaultGpuText,
       hasStatusSource: !!fields.statusPath?.trim(),
     };
-  }, [fields.entryPathsStr, fields.allowedDirsStr, fields.logPath, fields.statusPath, fields.taskId, fields.hostId, task, hostSnapshots]);
+  }, [fields.entryPathsStr, fields.allowedDirsStr, fields.logPath, fields.statusPath, fields.taskId, fields.hostId, task, hostSnapshots, preservedEntries, preservedDirs]);
 
   useEffect(() => {
     if (!focusAutoStart) return;
@@ -303,30 +329,22 @@ export function TaskEditor({
     }
   }
 
-  async function save(event: React.FormEvent) {
-    event.preventDefault();
-    if (saving) return;
-    const parsed = parseAndValidateTaskForm(fields, registry.hosts, registry.tasks, task?.taskId, locale);
-    if (!parsed.task) {
-      setError(parsed.error);
-      return;
-    }
-    if (task && !registry.tasks.some((item) => item.taskId === task.taskId)) {
-      setError(t('taskEditor.validation.taskRemoved'));
-      return;
-    }
-    if (autoStartDraft.enabled && selectedHost?.target.kind !== 'ssh') {
-      setError(t('taskEditor.validation.autoStartSshOnly'));
-      return;
-    }
-    const autoStart = resolveAutoStartForTask(parsed.task, task?.autoStart, task, autoStartDraft);
-    if (autoStart.error) {
-      setError(autoStart.error);
-      return;
-    }
-    const nextTask: TaskRegistration = { ...parsed.task, enabled };
-    if (autoStart.config) nextTask.autoStart = autoStart.config;
-    else delete nextTask.autoStart;
+  /**
+   * True when the user changed the tri-state group and nothing else. A stored rule that still
+   * needs the explicit desktop -> server conversion takes the full path, which performs it.
+   */
+  function isGroupOnlyEdit(): boolean {
+    if (!task || enabled !== initialEnabled.current) return false;
+    if (task.autoStart && task.autoStart.execution !== 'server_tmux') return false;
+    if (JSON.stringify(autoStartDraft) !== JSON.stringify(initialAutoStartDraft.current)) return false;
+    const initial = initialFields.current;
+    const isGroupKey = (key: keyof TaskFormInputs) => key === 'groupText' || key === 'groupStandalone';
+    const keys = [...new Set([...Object.keys(initial), ...Object.keys(fields)] as (keyof TaskFormInputs)[])];
+    return keys.some((key) => isGroupKey(key) && fields[key] !== initial[key])
+      && keys.every((key) => isGroupKey(key) || fields[key] === initial[key]);
+  }
+
+  async function persist(nextTask: TaskRegistration) {
     const nextRegistry: Registry = {
       ...registry,
       tasks: task
@@ -347,15 +365,68 @@ export function TaskEditor({
           taskId: nextTask.taskId,
           hostId: nextTask.hostId,
           taskCount: reconcile.taskCount,
+          unresolvedRestores: labelReconcileTasks(reconcile.unresolvedRestores, nextRegistry, registry),
         });
         return;
       }
-      const message = reason instanceof Error ? reason.message : String(reason);
-      setConflict(/revision|conflict|409/i.test(message) || message === t('errors.REVISION_CONFLICT'));
-      setError(message);
+      handleSaveFailure(reason, nextTask.taskId, nextTask.hostId);
     } finally {
       setSaving(false);
     }
+  }
+
+  function handleSaveFailure(reason: unknown, savedTaskId: string, savedHostId: string) {
+    const message = reason instanceof Error ? reason.message : String(reason);
+    // Persisted, with a guard transfer still unresolved: close, and let the window show the warning.
+    if (parseGuardTransferCommitted(reason) && onSaveWarning) {
+      onSaveWarning(message);
+      onSaved(savedTaskId, savedHostId);
+      return;
+    }
+    setConflict(/revision|conflict|409/i.test(message) || message === t('errors.REVISION_CONFLICT'));
+    setError(message);
+  }
+
+  async function save(event: React.FormEvent) {
+    event.preventDefault();
+    if (saving) return;
+    if (task && !registry.tasks.some((item) => item.taskId === task.taskId)) {
+      setError(t('taskEditor.validation.taskRemoved'));
+      return;
+    }
+    // A group-only edit copies the stored registration and changes nothing but `group`: paths,
+    // sources and the auto-start rule stay byte-identical, so the launch hash and arm cannot change.
+    if (task && isGroupOnlyEdit()) {
+      const original = registry.tasks.find((item) => item.taskId === task.taskId)!;
+      const group = resolveTaskFormGroup(fields, original);
+      if (!group.ok) {
+        setError(t('taskEditor.validation.groupInvalid'));
+        return;
+      }
+      const nextTask = structuredClone(original);
+      if (group.group === undefined) delete nextTask.group;
+      else nextTask.group = group.group;
+      await persist(nextTask);
+      return;
+    }
+    const parsed = parseAndValidateTaskForm(fields, registry.hosts, registry.tasks, task?.taskId, locale, preservedLists());
+    if (!parsed.task) {
+      setError(parsed.error);
+      return;
+    }
+    if (autoStartDraft.enabled && selectedHost?.target.kind !== 'ssh') {
+      setError(t('taskEditor.validation.autoStartSshOnly'));
+      return;
+    }
+    const autoStart = resolveAutoStartForTask(parsed.task, task?.autoStart, task, autoStartDraft);
+    if (autoStart.error) {
+      setError(autoStart.error);
+      return;
+    }
+    const nextTask: TaskRegistration = { ...parsed.task, enabled };
+    if (autoStart.config) nextTask.autoStart = autoStart.config;
+    else delete nextTask.autoStart;
+    await persist(nextTask);
   }
 
   async function confirmForceLocalSave() {
@@ -363,16 +434,14 @@ export function TaskEditor({
     setSaving(true);
     setError(null);
     setConflict(false);
+    const { taskId: savedTaskId, hostId: savedHostId } = pendingForceLocal;
     try {
       await onSave(pendingForceLocal.registry, { forceLocal: true });
-      const { taskId: savedTaskId, hostId: savedHostId } = pendingForceLocal;
       setPendingForceLocal(null);
       onSaved(savedTaskId, savedHostId);
     } catch (reason) {
-      const message = reason instanceof Error ? reason.message : String(reason);
       setPendingForceLocal(null);
-      setConflict(/revision|conflict|409/i.test(message) || message === t('errors.REVISION_CONFLICT'));
-      setError(message);
+      handleSaveFailure(reason, savedTaskId, savedHostId);
     } finally {
       setSaving(false);
     }
@@ -748,9 +817,14 @@ export function TaskEditor({
       {pendingForceLocal && (
         <ForceLocalReconcileModal
           taskCount={pendingForceLocal.taskCount}
+          unresolvedRestores={pendingForceLocal.unresolvedRestores}
           busy={saving}
           onCancel={() => {
-            if (!saving) setPendingForceLocal(null);
+            if (saving) return;
+            // Abandoning the save leaves the cancelled-but-unrestored waits: keep them visible.
+            const restores = unresolvedRestoresSentence(locale, pendingForceLocal.unresolvedRestores);
+            if (restores) setError(restores);
+            setPendingForceLocal(null);
           }}
           onConfirm={() => void confirmForceLocalSave()}
         />

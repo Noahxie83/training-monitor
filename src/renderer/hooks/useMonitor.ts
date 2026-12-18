@@ -1,8 +1,18 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { projectRegistrySnapshot } from '../../shared/registry-snapshot';
 import { RECENT_ALERT_LIMIT, type MonitorSnapshot, type MonitorUpdate } from '../../shared/api';
-import type { AlertEvent, Preferences, Registry, SaveRegistryOptions } from '../../shared/contracts';
+import type { AlertEvent, GroupProgressMode, Preferences, PreferencesPatch, Registry, SaveRegistryOptions } from '../../shared/contracts';
 import { translate, type Locale } from '../i18n';
+import {
+  parseGuardTransferError,
+  parseHostUnreachableFailure,
+  reconcileFailureMessage,
+  reconcileFailureReport,
+  type GuardTransferErrorCode,
+  type GuardTransferFailure,
+  type ReconcileFailureReport,
+  type UnresolvedRestore,
+} from '../utils/reconcile-errors';
 
 const MAX_RECENT_ALERTS = 50;
 
@@ -37,8 +47,107 @@ export interface UseMonitorOptions {
   onFocusTask?: (taskId: string, hostId?: string) => void;
 }
 
-/** A full preferences value, or an updater applied to the latest saved preferences. */
-export type PreferencesUpdate = Preferences | ((current: Preferences) => Preferences);
+/**
+ * A preferences change: a field-level patch (a full value is reduced to the fields it changes), or
+ * an updater that builds one from the newest *requested* preferences.
+ */
+export type PreferencesUpdate =
+  | PreferencesPatch
+  | Preferences
+  | ((current: Preferences) => PreferencesPatch | Preferences);
+
+function ownProgressMode(modes: Preferences['groupProgressModes'], groupId: string): GroupProgressMode | undefined {
+  return modes && Object.hasOwn(modes, groupId) ? modes[groupId] : undefined;
+}
+
+/** Applies a patch locally exactly like main's `mergePreferences` (a `null` group mode deletes the key). */
+export function applyPreferencesPatch(base: Preferences, patch: PreferencesPatch): Preferences {
+  const { groupProgressModesPatch, ...fields } = patch;
+  const next: Preferences = { ...base, ...fields };
+  if (groupProgressModesPatch) {
+    const modes: Record<string, GroupProgressMode> = Object.create(null);
+    for (const [groupId, mode] of Object.entries(base.groupProgressModes ?? {})) modes[groupId] = mode;
+    for (const [groupId, mode] of Object.entries(groupProgressModesPatch)) {
+      if (mode === null) delete modes[groupId];
+      else modes[groupId] = mode;
+    }
+    next.groupProgressModes = modes;
+  }
+  return next;
+}
+
+function samePreferenceValue(a: unknown, b: unknown): boolean {
+  return a === b || JSON.stringify(a) === JSON.stringify(b);
+}
+
+/**
+ * The minimal patch that turns `base` into `requested`: unchanged fields are dropped (so a stale
+ * whole object never re-sends another window's or another request's field), whole group-mode maps
+ * become per-key `groupProgressModesPatch` edits, and `revision` / `windowBounds` are never sent.
+ */
+export function preferencesPatchFrom(base: Preferences, requested: PreferencesPatch | Preferences): PreferencesPatch {
+  const patch: PreferencesPatch = {};
+  const modes: Record<string, GroupProgressMode | null> = Object.create(null);
+  const setMode = (groupId: string, mode: GroupProgressMode | null) => {
+    const current = ownProgressMode(base.groupProgressModes, groupId);
+    if (mode === null ? current === undefined : current === mode) delete modes[groupId];
+    else modes[groupId] = mode;
+  };
+  for (const [key, value] of Object.entries(requested)) {
+    if (value === undefined || key === 'revision' || key === 'windowBounds') continue;
+    if (key === 'groupProgressModesPatch') {
+      for (const [groupId, mode] of Object.entries(value as Record<string, GroupProgressMode | null>)) setMode(groupId, mode);
+    } else if (key === 'groupProgressModes') {
+      const next = value as Record<string, GroupProgressMode>;
+      for (const groupId of Object.keys(base.groupProgressModes ?? {})) if (!Object.hasOwn(next, groupId)) setMode(groupId, null);
+      for (const [groupId, mode] of Object.entries(next)) setMode(groupId, mode);
+    } else if (!samePreferenceValue(value, (base as unknown as Record<string, unknown>)[key])) {
+      (patch as Record<string, unknown>)[key] = value;
+    }
+  }
+  if (Object.keys(modes).length > 0) patch.groupProgressModesPatch = modes;
+  return patch;
+}
+
+export function isEmptyPreferencesPatch(patch: PreferencesPatch): boolean {
+  return Object.entries(patch).every(
+    ([key, value]) => key === 'groupProgressModesPatch' && Object.keys(value ?? {}).length === 0,
+  );
+}
+
+/** Drops from an older in-flight patch every field a newer patch overrides. */
+function withoutOverridden(older: PreferencesPatch, newer: PreferencesPatch): PreferencesPatch {
+  const kept: PreferencesPatch = {};
+  for (const [key, value] of Object.entries(older)) {
+    if (key === 'groupProgressModesPatch') {
+      const modes: Record<string, GroupProgressMode | null> = Object.create(null);
+      for (const [groupId, mode] of Object.entries(value as Record<string, GroupProgressMode | null>)) {
+        if (!newer.groupProgressModesPatch || !Object.hasOwn(newer.groupProgressModesPatch, groupId)) modes[groupId] = mode;
+      }
+      if (Object.keys(modes).length > 0) kept.groupProgressModesPatch = modes;
+    } else if (!Object.hasOwn(newer, key)) {
+      (kept as Record<string, unknown>)[key] = value;
+    }
+  }
+  return kept;
+}
+
+/**
+ * Sends a field-level patch: main merges it into the latest persisted preferences under its write
+ * lock. Older bridges without `patchPreferences` get the full requested value instead.
+ */
+function sendPreferencesPatch(patch: PreferencesPatch, whole: Preferences): Promise<Preferences> {
+  if (typeof window.desktop?.patchPreferences === 'function') return window.desktop.patchPreferences(patch);
+  if (typeof window.monitor.patchPreferences === 'function') return window.monitor.patchPreferences(patch);
+  const { revision: _revision, ...value } = whole;
+  return window.monitor.savePreferences(value);
+}
+
+interface PendingPreferencesPatch {
+  seq: number;
+  /** Fields this request still owns: a newer request removes the fields it overrides. */
+  patch: PreferencesPatch;
+}
 
 /** Explicit alert dismissal / clear go through the desktop bridge (it re-broadcasts to every window). */
 function dismissAlertRemotely(alertId: string): void {
@@ -57,36 +166,59 @@ export class HostUnreachableReconcileClientError extends Error {
   readonly code = 'HOST_UNREACHABLE_RECONCILE' as const;
   readonly errorCode = 'HOST_UNREACHABLE_RECONCILE' as const;
   readonly taskCount: number;
+  /** Waits on reachable hosts that this save cancelled and could not restore. */
+  readonly unresolvedRestores: UnresolvedRestore[];
+  readonly reconcileReport?: ReconcileFailureReport;
 
-  constructor(taskCount: number, message: string) {
+  constructor(
+    taskCount: number,
+    message: string,
+    details: { unresolvedRestores?: UnresolvedRestore[]; report?: ReconcileFailureReport } = {},
+  ) {
     super(message);
     this.name = 'HostUnreachableReconcileClientError';
     this.taskCount = taskCount;
+    this.unresolvedRestores = details.unresolvedRestores ?? [];
+    if (details.report) this.reconcileReport = details.report;
   }
 }
 
-export function parseHostUnreachableReconcileError(err: unknown): { taskCount: number } | null {
+/**
+ * A guard transfer whose remote outcome is unknown (`GUARD_TRANSFER_UNRESOLVED`) or that was rolled
+ * back (`GUARD_TRANSFER_ABORTED`). Unlike a confirmed refusal it is never a harmless skip:
+ * `committed` says whether the registry change was persisted.
+ */
+export class GuardTransferClientError extends Error {
+  readonly code: GuardTransferErrorCode;
+  readonly errorCode: GuardTransferErrorCode;
+  readonly committed: boolean;
+  readonly guardTransfer: GuardTransferFailure;
+  readonly reconcileReport: ReconcileFailureReport;
+
+  constructor(failure: GuardTransferFailure, report: ReconcileFailureReport, message: string) {
+    super(message);
+    this.name = 'GuardTransferClientError';
+    this.code = failure.code;
+    this.errorCode = failure.code;
+    this.committed = failure.committed;
+    this.guardTransfer = failure;
+    this.reconcileReport = report;
+  }
+}
+
+/** True for a guard-transfer failure whose registry change was nevertheless committed. */
+export function parseGuardTransferCommitted(err: unknown): boolean {
+  return parseGuardTransferError(err)?.committed === true;
+}
+
+export function parseHostUnreachableReconcileError(
+  err: unknown,
+): { taskCount: number; unresolvedRestores: UnresolvedRestore[] } | null {
   if (!err) return null;
   if (err instanceof HostUnreachableReconcileClientError) {
-    return { taskCount: err.taskCount };
+    return { taskCount: err.taskCount, unresolvedRestores: err.unresolvedRestores };
   }
-  const obj = err as {
-    code?: unknown;
-    errorCode?: unknown;
-    errorParams?: { taskCount?: unknown };
-    message?: unknown;
-  };
-  if (obj.errorCode === 'HOST_UNREACHABLE_RECONCILE' || obj.code === 'HOST_UNREACHABLE_RECONCILE') {
-    const count = Number(obj.errorParams?.taskCount);
-    return { taskCount: Number.isSafeInteger(count) && count > 0 ? count : 1 };
-  }
-  const msg = typeof obj.message === 'string' ? obj.message : String(err);
-  const match = /HOST_UNREACHABLE_RECONCILE(?::(\d+))?/.exec(msg);
-  if (match) {
-    const count = match[1] ? Number(match[1]) : 1;
-    return { taskCount: Number.isSafeInteger(count) && count > 0 ? count : 1 };
-  }
-  return null;
+  return parseHostUnreachableFailure(err);
 }
 
 function applyDocumentTheme(nextTheme: 'light' | 'dark'): void {
@@ -124,9 +256,14 @@ export function useMonitor(options: UseMonitorOptions = {}) {
   const [connectingHostIds, setConnectingHostIds] = useState<string[]>([]);
   const [hostConnectionErrors, setHostConnectionErrors] = useState<Record<string, string>>({});
   const [preferences, setPreferences] = useState<Preferences>({ theme: 'system' });
-  // Latest committed preferences, and the newest requested ones that functional updates build on.
+  // Latest acknowledged (persisted) preferences. Requested-but-unacknowledged changes live in
+  // `pendingPreferencePatchesRef` and are rebased on top of every newer acknowledgment.
   const preferencesRef = useRef<Preferences>(preferences);
-  const desiredPreferencesRef = useRef<Preferences>(preferences);
+  const pendingPreferencePatchesRef = useRef<PendingPreferencesPatch[]>([]);
+  const preferenceSeqRef = useRef(0);
+  // Newest request whose reply (or a broadcast issued after it) was applied; orders revisionless replies.
+  const acknowledgedPreferenceSeqRef = useRef(0);
+  const preferencesRevisionRef = useRef(Number.NEGATIVE_INFINITY);
   const [resolvedTheme, setResolvedTheme] = useState<'light' | 'dark'>('dark');
   const [registry, setRegistry] = useState<Registry | null>(null);
   const [alerts, setAlerts] = useState<AlertEvent[]>([]);
@@ -137,7 +274,9 @@ export function useMonitor(options: UseMonitorOptions = {}) {
   recentAlertsRef.current = recentAlerts;
   // Session dismissals of attention items (alert IDs and state-derived incident keys).
   const [dismissedAlertIds, setDismissedAlertIds] = useState<ReadonlySet<string>>(() => new Set());
-  const [unreadAlertCount, setUnreadAlertCount] = useState<number>(0);
+  // Unread alerts by identity (mirrors main's tray): a dismissal removes exactly the dismissed IDs.
+  const [unreadAlertIds, setUnreadAlertIds] = useState<ReadonlySet<string>>(() => new Set());
+  const unreadAlertCount = unreadAlertIds.size;
   // Bumped by every authoritative alert list (cross-window broadcast or local clear) so a slower
   // hydration can never resurrect alerts that were dismissed or cleared meanwhile.
   const alertsEpochRef = useRef(0);
@@ -177,6 +316,7 @@ export function useMonitor(options: UseMonitorOptions = {}) {
   const [isLoadingSnapshot, setIsLoadingSnapshot] = useState(false);
   const [isLoadingPreferences, setIsLoadingPreferences] = useState(false);
   const [isSavingPreferences, setIsSavingPreferences] = useState(false);
+  // Invalidates an in-flight preferences *load* once a save or broadcast happened meanwhile.
   const preferencesRequest = useRef(0);
   const snapshotRequest = useRef(0);
   const refreshRequest = useRef(0);
@@ -254,7 +394,6 @@ export function useMonitor(options: UseMonitorOptions = {}) {
   const commitPreferences = useCallback(
     (value: Preferences) => {
       preferencesRef.current = value;
-      desiredPreferencesRef.current = value;
       localeRef.current = value.locale === 'en-US' ? 'en-US' : 'zh-CN';
       themePreferenceRef.current = value.theme;
       setPreferences(value);
@@ -263,15 +402,51 @@ export function useMonitor(options: UseMonitorOptions = {}) {
     [applyTheme],
   );
 
+  /** The acknowledged preferences with every still-in-flight local patch rebased on top. */
+  const desiredPreferences = useCallback(
+    () =>
+      pendingPreferencePatchesRef.current.reduce(
+        (current, entry) => applyPreferencesPatch(current, entry.patch),
+        preferencesRef.current,
+      ),
+    [],
+  );
+
+  /** Saving lasts while any request still owns a field (superseded requests no longer count). */
+  const syncSavingPreferences = useCallback(() => {
+    if (!mountedRef.current) return;
+    setIsSavingPreferences(pendingPreferencePatchesRef.current.some((entry) => !isEmptyPreferencesPatch(entry.patch)));
+  }, []);
+
+  /**
+   * Applies an acknowledged snapshot (reply, broadcast or load) monotonically by `revision`, so an
+   * older echo can never replace a newer write. Revisionless values (older bridges) are ordered by
+   * request sequence; a broadcast or load without `seq` supersedes every reply issued before it.
+   */
+  const acceptPreferences = useCallback(
+    (value: Preferences, seq?: number): boolean => {
+      if (typeof value.revision === 'number') {
+        if (value.revision < preferencesRevisionRef.current) return false;
+        preferencesRevisionRef.current = value.revision;
+      } else if (seq !== undefined && seq < acknowledgedPreferenceSeqRef.current) {
+        return false;
+      }
+      acknowledgedPreferenceSeqRef.current = Math.max(acknowledgedPreferenceSeqRef.current, seq ?? preferenceSeqRef.current);
+      commitPreferences(value);
+      return true;
+    },
+    [commitPreferences],
+  );
+
   const retryPreferencesLoad = useCallback(async () => {
     const request = ++preferencesRequest.current;
     setIsLoadingPreferences(true);
-    setIsSavingPreferences(false);
+    syncSavingPreferences();
     setPreferencesError(null);
     try {
       const prefs = await window.monitor.getPreferences();
       if (!mountedRef.current || request !== preferencesRequest.current) return;
-      commitPreferences(prefs);
+      acceptPreferences(prefs);
     } catch (err: any) {
       if (mountedRef.current && request === preferencesRequest.current) {
         const loc = localeRef.current;
@@ -284,7 +459,7 @@ export function useMonitor(options: UseMonitorOptions = {}) {
     } finally {
       if (mountedRef.current && request === preferencesRequest.current) setIsLoadingPreferences(false);
     }
-  }, [commitPreferences]);
+  }, [acceptPreferences, syncSavingPreferences]);
 
   const registryRef = useRef<Registry | null>(registry);
   const latestRevisionRef = useRef(Number.NEGATIVE_INFINITY);
@@ -312,7 +487,12 @@ export function useMonitor(options: UseMonitorOptions = {}) {
     const sorted = mergeAlerts(history, [], RECENT_ALERT_LIMIT);
     setRecentAlerts(sorted);
     setAlerts(sorted.slice(0, MAX_RECENT_ALERTS));
-    setUnreadAlertCount((count) => Math.min(count, sorted.length));
+    // Keep exactly the unread alerts that survived (a dismissal elsewhere removes its own ID only).
+    const surviving = new Set(history.map((alert) => alert.alertId));
+    setUnreadAlertIds((previous) => {
+      if ([...previous].every((alertId) => surviving.has(alertId))) return previous;
+      return new Set([...previous].filter((alertId) => surviving.has(alertId)));
+    });
   }, []);
 
   const focusTask = useCallback((taskId: string, explicitHostId?: string) => {
@@ -349,9 +529,11 @@ export function useMonitor(options: UseMonitorOptions = {}) {
     const stopPreferenceUpdates = window.desktop?.onPreferencesChanged((value) => {
       if (!mounted) return;
       preferencesRequest.current++;
-      commitPreferences(value);
+      // An older echo is dropped; a newer one becomes the base under the still-pending patches,
+      // which keep both their fields and the saving state until their own replies arrive.
+      if (!acceptPreferences(value)) return;
       setIsLoadingPreferences(false);
-      setIsSavingPreferences(false);
+      syncSavingPreferences();
       setPreferencesError(null);
       setPreferencesSaveError(null);
     });
@@ -438,7 +620,15 @@ export function useMonitor(options: UseMonitorOptions = {}) {
       } else if (update.kind === 'alert') {
         setAlerts((prev) => [update.alert, ...prev.filter((a) => a.alertId !== update.alert.alertId)].slice(0, MAX_RECENT_ALERTS));
         setRecentAlerts((prev) => mergeAlerts([update.alert], prev, RECENT_ALERT_LIMIT));
-        setUnreadAlertCount((c) => c + 1);
+        const alertId = update.alert.alertId;
+        setUnreadAlertIds((previous) => {
+          if (previous.has(alertId)) return previous;
+          const next = new Set(previous);
+          next.add(alertId);
+          // Same bound as main's tray: the oldest unread falls out first.
+          while (next.size > RECENT_ALERT_LIMIT) next.delete(next.values().next().value!);
+          return next;
+        });
       }
     });
 
@@ -455,7 +645,8 @@ export function useMonitor(options: UseMonitorOptions = {}) {
       stopAlertUpdates?.();
     };
   }, [
-    commitPreferences,
+    acceptPreferences,
+    syncSavingPreferences,
     retryPreferencesLoad,
     retrySnapshotLoad,
     applyExternalRegistry,
@@ -541,29 +732,37 @@ export function useMonitor(options: UseMonitorOptions = {}) {
   );
 
   /**
-   * Saves preferences. An updater is applied to the newest *requested* preferences (not to a render
-   * snapshot), so a delayed partial update — e.g. a group rename carrying its progress mode — keeps
-   * a theme or locale change requested meanwhile, even while that save is still in flight. Saves
-   * stay concurrent; only the newest request may commit, report errors or clear the saving state.
+   * Saves a preferences change as a field-level patch. An updater sees the newest *requested*
+   * preferences (acknowledged + every in-flight patch), so a delayed partial update — e.g. a group
+   * rename carrying its progress mode — never drops a theme, locale or sidebar change requested
+   * meanwhile. Requests stay concurrent (no queueing behind registry saves); a newer request takes
+   * over the fields it overrides, and only a request that still owns a field reports its failure.
    */
   const updatePreferences = useCallback(
-    async (update: PreferencesUpdate) => {
-      const newPrefs = typeof update === 'function' ? update(desiredPreferencesRef.current) : update;
-      desiredPreferencesRef.current = newPrefs;
-      const request = ++preferencesRequest.current;
+    async (update: PreferencesUpdate): Promise<void> => {
+      const base = desiredPreferences();
+      const patch = preferencesPatchFrom(base, typeof update === 'function' ? update(base) : update);
+      if (isEmptyPreferencesPatch(patch)) return;
+      const seq = ++preferenceSeqRef.current;
+      preferencesRequest.current++;
+      for (const pending of pendingPreferencePatchesRef.current) pending.patch = withoutOverridden(pending.patch, patch);
+      const entry: PendingPreferencesPatch = { seq, patch };
+      pendingPreferencePatchesRef.current.push(entry);
+      const settle = () => {
+        pendingPreferencePatchesRef.current = pendingPreferencePatchesRef.current.filter((item) => item !== entry);
+      };
       setIsLoadingPreferences(false);
       setIsSavingPreferences(true);
       setPreferencesSaveError(null);
+      let saved: Preferences;
       try {
-        const saved = await window.monitor.savePreferences(newPrefs);
-        if (!mountedRef.current || request !== preferencesRequest.current) return;
-        commitPreferences(saved);
-        setPreferencesError(null);
-        setAnnouncement(translate(localeRef.current, 'monitor.preferencesSaved'));
+        saved = await sendPreferencesPatch(patch, desiredPreferences());
       } catch (err: any) {
-        if (!mountedRef.current || request !== preferencesRequest.current) return;
-        // The newest request failed: later updaters build on what is actually saved.
-        desiredPreferencesRef.current = preferencesRef.current;
+        settle();
+        if (!mountedRef.current) return;
+        syncSavingPreferences();
+        // Every field of this request was overridden by a newer one: that request reports instead.
+        if (isEmptyPreferencesPatch(entry.patch)) return;
         const loc = localeRef.current;
         setPreferencesSaveError(
           translate(loc, 'monitor.savePreferencesFailed', {
@@ -571,11 +770,15 @@ export function useMonitor(options: UseMonitorOptions = {}) {
           }),
         );
         throw err;
-      } finally {
-        if (mountedRef.current && request === preferencesRequest.current) setIsSavingPreferences(false);
       }
+      settle();
+      if (!mountedRef.current) return;
+      acceptPreferences(saved, seq);
+      syncSavingPreferences();
+      setPreferencesError(null);
+      setAnnouncement(translate(localeRef.current, 'monitor.preferencesSaved'));
     },
-    [commitPreferences],
+    [acceptPreferences, desiredPreferences, syncSavingPreferences],
   );
 
   const updateRegistry = useCallback(async (newRegistry: Registry, options?: SaveRegistryOptions) => {
@@ -590,14 +793,42 @@ export function useMonitor(options: UseMonitorOptions = {}) {
       return saved;
     } catch (err: any) {
       const loc = localeRef.current;
+      // Labels come from the requested registry, else the one before the save (removed tasks).
+      const labelSources = [newRegistry, registryRef.current];
       const reconcile = parseHostUnreachableReconcileError(err);
       if (reconcile) {
-        const localized = translate(loc, 'errors.HOST_UNREACHABLE_RECONCILE', {
+        const report = reconcileFailureReport(err, ...labelSources) ?? {
+          code: 'HOST_UNREACHABLE_RECONCILE' as const,
+          committed: false,
           taskCount: reconcile.taskCount,
+          transfers: [],
+          restores: [],
+        };
+        throw new HostUnreachableReconcileClientError(reconcile.taskCount, reconcileFailureMessage(loc, report), {
+          unresolvedRestores: reconcile.unresolvedRestores,
+          report,
         });
-        throw new HostUnreachableReconcileClientError(reconcile.taskCount, localized);
       }
-      const message = err?.message || translate(loc, 'monitor.saveRegistryFailed');
+      // Unknown or rolled-back guard transfers are reported as such, never as a safe skip; the
+      // caller decides where to show them (`committed` means the registry change is persisted).
+      const guard = parseGuardTransferError(err);
+      if (guard) {
+        const report = reconcileFailureReport(err, ...labelSources)!;
+        throw new GuardTransferClientError(guard, report, reconcileFailureMessage(loc, report));
+      }
+      const report = reconcileFailureReport(err, ...labelSources);
+      if (report) {
+        const localized = Object.assign(new Error(reconcileFailureMessage(loc, report)), { reconcileReport: report, cause: err });
+        setRegistryError(localized.message);
+        throw localized;
+      }
+      const raw = typeof err?.message === 'string' ? err.message : '';
+      if (raw.includes('INVALID_AUTO_START')) {
+        const localized = Object.assign(new Error(translate(loc, 'errors.INVALID_AUTO_START')), { code: 'INVALID_AUTO_START', cause: err });
+        setRegistryError(localized.message);
+        throw localized;
+      }
+      const message = raw || translate(loc, 'monitor.saveRegistryFailed');
       setRegistryError(message);
       throw err;
     }
@@ -641,7 +872,7 @@ export function useMonitor(options: UseMonitorOptions = {}) {
 
   /** Opening the bell only resets the unread badge; it never removes alerts. */
   const markAlertsRead = useCallback(() => {
-    setUnreadAlertCount(0);
+    setUnreadAlertIds((previous) => (previous.size === 0 ? previous : new Set()));
     void Promise.resolve(window.desktop?.markAlertsRead?.()).catch(() => undefined);
   }, []);
   /** Bell "Clear": removes every alert (bell and attention strip) in every window. */
@@ -653,7 +884,7 @@ export function useMonitor(options: UseMonitorOptions = {}) {
       return [];
     });
     setRecentAlerts([]);
-    setUnreadAlertCount(0);
+    setUnreadAlertIds(new Set());
     clearAlertsRemotely();
   }, []);
   /**
@@ -671,6 +902,11 @@ export function useMonitor(options: UseMonitorOptions = {}) {
     const alertIds = new Set(keys.filter((key) => known.has(key)));
     if (alertIds.size === 0) return;
     for (const id of alertIds) removedAlertIdsRef.current.add(id);
+    setUnreadAlertIds((previous) =>
+      [...alertIds].some((alertId) => previous.has(alertId))
+        ? new Set([...previous].filter((alertId) => !alertIds.has(alertId)))
+        : previous,
+    );
     setAlerts((previous) => previous.filter((alert) => !alertIds.has(alert.alertId)));
     setRecentAlerts((previous) => previous.filter((alert) => !alertIds.has(alert.alertId)));
     for (const id of alertIds) dismissAlertRemotely(id);
@@ -728,6 +964,7 @@ export function useMonitor(options: UseMonitorOptions = {}) {
     dismissAlerts,
     restoreDismissals,
     unreadAlertCount,
+    unreadAlertIds,
     markAlertsRead,
     clearAlerts,
   };

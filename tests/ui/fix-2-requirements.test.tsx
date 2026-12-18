@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/react';
+import { act, render, screen, fireEvent, waitFor, cleanup } from '@testing-library/react';
 import React from 'react';
 import { App } from '../../src/renderer/App';
 import { SettingsModal } from '../../src/renderer/components/SettingsModal';
@@ -424,41 +424,84 @@ describe('T7 Fix 2 Requirements - Group B: Async State, Isolation, Boundary (I3,
     expect(reloadBtn).toBeDefined();
   });
 
-  // I16: Visible error states for async failures and no unhandled rejections
-  it('I16: surfaces visible errors for refresh failure and search failure without unhandled rejections', async () => {
-    const api = createControlledMockApi({
-      snapshot: {
-        version: 1,
-        demo: false,
-        hosts: [testHostConnected],
-        tasks: [testFlowTask],
-        sources: [testFlowSource],
-      },
-    });
+  // I16: Visible error states for async failures and no unhandled rejections. Refresh and search
+  // are separate, deterministic checks: each waits for the state it depends on to settle.
+  const i16Snapshot = () => ({
+    version: 1 as const,
+    demo: false,
+    hosts: [testHostConnected],
+    tasks: [testFlowTask],
+    sources: [testFlowSource],
+  });
 
-    // Mock refresh failure
-    api.requestRefresh = vi.fn().mockRejectedValue(new Error('SSH Socket Timeout'));
-    // Mock search failure
-    api.searchLogs = vi.fn().mockRejectedValue(new Error('Search Index Corrupted'));
+  function trackUnhandledRejections() {
+    const reasons: unknown[] = [];
+    const onRejection = (reason: unknown) => reasons.push(reason);
+    process.on('unhandledRejection', onRejection);
+    return { reasons, stop: () => process.off('unhandledRejection', onRejection) };
+  }
 
-    window.monitor = api;
-    render(<App />);
+  it('I16: surfaces a visible error for a refresh failure without unhandled rejections', async () => {
+    const rejections = trackUnhandledRejections();
+    try {
+      const api = createControlledMockApi({ snapshot: i16Snapshot() });
+      api.requestRefresh = vi.fn().mockRejectedValue(new Error('SSH Socket Timeout'));
+      window.monitor = api;
+      render(<App />);
 
-    // 1. Trigger refresh
-    const refreshBtn = screen.getByRole('button', { name: /刷新/i });
-    fireEvent.click(refreshBtn);
+      // The header refresh control, by its exact name (the log console has its own refresh button).
+      const refreshBtn = await screen.findByRole('button', { name: '刷新全部宿主与任务数据 (Ctrl+R)' });
+      fireEvent.click(refreshBtn);
 
-    await waitFor(() => {
-      expect(screen.getByText(/刷新观测数据失败.*SSH Socket Timeout/i)).toBeDefined();
-    });
+      expect(await screen.findByText(/刷新观测数据失败.*SSH Socket Timeout/)).toBeDefined();
+      expect(api.requestRefresh).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(rejections.reasons).toEqual([]);
+    } finally {
+      rejections.stop();
+    }
+  });
 
-    // 2. Trigger search failure
-    const searchInput = screen.getByPlaceholderText(/搜索日志/i);
-    fireEvent.change(searchInput, { target: { value: 'target_search' } });
+  it('I16: surfaces a visible error for a search failure on the settled active source without unhandled rejections', async () => {
+    const rejections = trackUnhandledRejections();
+    try {
+      const api = createControlledMockApi({ snapshot: i16Snapshot() });
+      const getLogs = vi.spyOn(api, 'getLogs');
+      let rejectSearch!: (err: Error) => void;
+      const searchResult = new Promise<never>((_, reject) => {
+        rejectSearch = reject;
+      });
+      api.searchLogs = vi.fn(() => searchResult);
+      window.monitor = api;
+      render(<App />);
 
-    await waitFor(() => {
-      expect(screen.getByText(/日志搜索失败.*Search Index Corrupted/i)).toBeDefined();
-    });
+      // Wait for the active log source to settle: its initial page is fetched and loaded, so the
+      // source-change reset cannot clear the search state after the search starts.
+      await waitFor(() => expect(getLogs).toHaveBeenCalledWith(expect.objectContaining({ sourceId: 'flow-log' })));
+      const searchInput = await screen.findByPlaceholderText(/搜索日志/);
+      await waitFor(() => expect(screen.queryByText('正在读取日志…')).toBeNull());
+      expect(getLogs).toHaveBeenCalledTimes(1);
+
+      fireEvent.change(searchInput, { target: { value: 'target_search' } });
+      await waitFor(() => expect(api.searchLogs).toHaveBeenCalledTimes(1));
+      expect(api.searchLogs).toHaveBeenCalledWith(
+        expect.objectContaining({ sourceIds: ['flow-log'], literal: 'target_search' }),
+      );
+
+      await act(async () => {
+        rejectSearch(new Error('Search Index Corrupted'));
+        await searchResult.catch(() => undefined);
+      });
+
+      expect(await screen.findByText(/日志搜索失败.*Search Index Corrupted/)).toBeDefined();
+      expect((searchInput as HTMLInputElement).value).toBe('target_search');
+      expect(getLogs).toHaveBeenCalledTimes(1);
+      expect(rejections.reasons).toEqual([]);
+    } finally {
+      rejections.stop();
+    }
   });
 });
 

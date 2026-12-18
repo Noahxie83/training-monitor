@@ -1,11 +1,12 @@
 import React, { useMemo, useState } from 'react';
-import type { AutoStartConfig, Registry } from '../../shared/contracts';
+import type { AutoStartConfig, Registry, TaskSnapshot } from '../../shared/contracts';
 import { useI18n } from '../i18n';
 import {
   BATCH_AUTOSTART_LIMITS,
   buildBatchPatchAutoStartRegistry,
   commonAutoStartValue,
   patchHasChanges,
+  snapshotLookup,
   type BatchAutoStartPatch,
 } from '../utils/batch-registry';
 import type { BatchConfirmMeta } from './BatchActionBar';
@@ -42,6 +43,8 @@ const SECTIONS: { key: string; fields: NumericField[] }[] = [
 export interface BatchAutoStartModalProps {
   taskIds: string[];
   registry: Registry;
+  /** Live task snapshots: running tasks are updated by live-attempt adoption (`guardRefreshTaskIds`). */
+  snapshotTasks?: readonly TaskSnapshot[];
   busy: boolean;
   error: string | null;
   onCancel: () => void;
@@ -52,7 +55,7 @@ export interface BatchAutoStartModalProps {
  * Tri-state batch auto-start editor: every blank field keeps each task's current value.
  * The pure planner enforces the safety invariants; this view previews affected/skipped counts.
  */
-export function BatchAutoStartModal({ taskIds, registry, busy, error, onCancel, onConfirm }: BatchAutoStartModalProps) {
+export function BatchAutoStartModal({ taskIds, registry, snapshotTasks, busy, error, onCancel, onConfirm }: BatchAutoStartModalProps) {
   const { t } = useI18n();
   const [drafts, setDrafts] = useState<Record<NumericField, string>>({
     minFreeMemoryMiB: '',
@@ -92,9 +95,11 @@ export function BatchAutoStartModal({ taskIds, registry, busy, error, onCancel, 
 
   const hasErrors = Object.keys(fieldErrors).length > 0;
   const hasChanges = patchHasChanges(patch);
+  // Re-planned on every snapshot, so a task that starts running while the dialog is open is adopted.
+  const snapshots = useMemo(() => snapshotLookup(snapshotTasks), [snapshotTasks]);
   const plan = useMemo(
-    () => (hasChanges && !hasErrors ? buildBatchPatchAutoStartRegistry(registry, ids, patch) : null),
-    [registry, taskIds, patch, hasChanges, hasErrors], // ids derive from taskIds + registry
+    () => (hasChanges && !hasErrors ? buildBatchPatchAutoStartRegistry(registry, ids, patch, snapshots) : null),
+    [registry, taskIds, patch, hasChanges, hasErrors, snapshots], // ids derive from taskIds + registry
   );
 
   const describeCommon = (field: NumericField): string => {
@@ -131,7 +136,9 @@ export function BatchAutoStartModal({ taskIds, registry, busy, error, onCancel, 
             type="button"
             className="btn btn-primary"
             disabled={busy || !plan || plan.updatedIds.length === 0}
-            onClick={() => plan && onConfirm(plan.registry, { updatedIds: plan.updatedIds })}
+            onClick={() =>
+              plan && onConfirm(plan.registry, { updatedIds: plan.updatedIds, guardRefreshTaskIds: plan.guardRefreshTaskIds })
+            }
           >
             {busy ? t('batch.saving') : t('batch.autoStartApply', { count: plan?.updatedIds.length ?? 0 })}
           </button>
@@ -207,6 +214,18 @@ export function BatchAutoStartModal({ taskIds, registry, busy, error, onCancel, 
                   registry={registry}
                   hostLabel={hostLabel}
                   label={t('batch.unchangedTasks')}
+                  defaultOpen={false}
+                />
+              </li>
+            )}
+            {plan.guardRefreshTaskIds.length > 0 && (
+              <li className="is-info">
+                <span>{t('batch.previewGuardRefresh', { count: plan.guardRefreshTaskIds.length })}</span>
+                <BatchTaskList
+                  taskIds={plan.guardRefreshTaskIds}
+                  registry={registry}
+                  hostLabel={hostLabel}
+                  label={t('batch.guardRefreshTasks')}
                   defaultOpen={false}
                 />
               </li>

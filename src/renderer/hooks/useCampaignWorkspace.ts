@@ -12,7 +12,7 @@ import { projectTaskGroups, type TaskGroupProjection } from '../../shared/groups
 import type { BatchRequest } from '../components/BatchActionBar';
 import type { QuickSelectPreset } from '../components/TaskFleetTree';
 import { buildBatchGroupRegistry, buildBatchRearmRegistry, snapshotLookup } from '../utils/batch-registry';
-import { applyAttentionDismissals, quickSelectTaskIds, recoveredFailureDismissals, withProgressMode } from '../utils/campaign';
+import { applyAttentionDismissals, quickSelectTaskIds, recoveredFailureDismissals } from '../utils/campaign';
 import type { PreferencesUpdate } from './useMonitor';
 import { useRegistryMutation, type RegistryMutationController } from './useRegistryMutation';
 import { useTaskSelection, type TaskSelectionController } from './useTaskSelection';
@@ -23,7 +23,10 @@ export interface CampaignWorkspaceInput {
   snapshot: MonitorSnapshot | null;
   registry: Registry | null;
   preferences: Preferences;
-  /** Accepts updaters so delayed partial updates apply on top of the latest saved preferences. */
+  /**
+   * Field-level preference patches (`patchPreferences`); updaters see the newest requested
+   * preferences, so a delayed patch never re-sends a stale theme or sidebar mode.
+   */
   updatePreferences: (update: PreferencesUpdate) => Promise<void>;
   updateRegistry: (registry: Registry, options?: SaveRegistryOptions) => Promise<Registry>;
   recentAlerts: AlertEvent[];
@@ -155,17 +158,14 @@ export function useCampaignWorkspace(input: CampaignWorkspaceInput): CampaignWor
 
   const changeProgressMode = useCallback(
     (groupId: string, mode: GroupProgressMode) => {
-      void updatePreferences((current) => ({
-        ...current,
-        groupProgressModes: withProgressMode(current.groupProgressModes, groupId, mode),
-      })).catch(() => undefined);
+      void updatePreferences({ groupProgressModesPatch: { [groupId]: mode } }).catch(() => undefined);
     },
     [updatePreferences],
   );
 
   const changeSidebarViewMode = useCallback(
     (mode: SidebarViewMode) => {
-      void updatePreferences((current) => ({ ...current, sidebarViewMode: mode })).catch(() => undefined);
+      void updatePreferences({ sidebarViewMode: mode }).catch(() => undefined);
     },
     [updatePreferences],
   );
@@ -182,25 +182,32 @@ export function useCampaignWorkspace(input: CampaignWorkspaceInput): CampaignWor
         return;
       }
       const label = nextLabel.trim();
-      // Keep the chosen progress-aggregation mode attached to the renamed group.
-      const previousMode = preferences.groupProgressModes && Object.hasOwn(preferences.groupProgressModes, group.groupId)
-        ? preferences.groupProgressModes[group.groupId]
-        : undefined;
+      const moveProgressMode = () => {
+        if (label === group.groupId) return;
+        // Move the chosen progress-aggregation mode to the renamed group as one patch that touches
+        // only these two keys: the mode is read from the newest requested preferences at that
+        // moment, and a theme / locale / sidebar change made while the rename was saving is never
+        // re-sent (main merges the patch into the latest persisted preferences).
+        void updatePreferences((current) => {
+          const modes = current.groupProgressModes;
+          const mode = modes && Object.hasOwn(modes, group.groupId) ? modes[group.groupId] : undefined;
+          if (!mode) return {};
+          return { groupProgressModesPatch: { [group.groupId]: null, ...(mode === 'auto' ? {} : { [label]: mode }) } };
+        }).catch(() => undefined);
+      };
       void mutation.mutate(next, {
+        baseRegistry: registry,
         onSuccess: () => {
           onRenamed?.(label);
-          if (previousMode && previousMode !== 'auto') {
-            // Applied to the latest preferences: a theme/locale change made while the rename was
-            // saving must survive.
-            void updatePreferences((current) => ({
-              ...current,
-              groupProgressModes: withProgressMode(current.groupProgressModes, label, previousMode),
-            })).catch(() => undefined);
-          }
+          moveProgressMode();
+        },
+        onCommitted: () => {
+          onRenamed?.(label);
+          moveProgressMode();
         },
       });
     },
-    [registry, mutation, preferences, updatePreferences],
+    [registry, mutation, updatePreferences],
   );
 
   const ungroupTasks = useCallback(

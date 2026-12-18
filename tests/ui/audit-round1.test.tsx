@@ -24,6 +24,10 @@ import {
   snapshotLookup,
 } from '../../src/renderer/utils/batch-registry';
 import type { DesktopApi, MonitorSnapshot } from '../../src/shared/api';
+import { launchConfigHash } from '../../src/launch/controller';
+import { cancelChangedServerWaits } from '../../src/launch/reconcile';
+import { validateRegistry } from '../../src/shared/validate';
+import type { Transport } from '../../src/transport/types';
 import type { AlertEvent, AutoStartConfig, AutoStartStatus, Preferences, Registry, SaveRegistryOptions } from '../../src/shared/contracts';
 import { CAMPAIGN_GROUP, HOST_A, HOST_B, ORIGINAL_ARM_ID, buildCampaign, mockDesktop, sshAutoStart, withGpu } from './campaign-fixtures';
 import { createControlledMockApi, testFlowTask, testHostConnected, testRegistry } from './fixtures';
@@ -63,18 +67,21 @@ function waitingStatus(overrides: Partial<AutoStartStatus> = {}): AutoStartStatu
   };
 }
 
-/** Host-A campaign: 1 idle-cap disabled (failed), 2 free-memory sharing (completed), 3 enabled (running), 4 none, 5 local. */
+/**
+ * Host-A campaign: 1 idle-cap disabled (failed), 2 free-memory sharing (completed), 3 enabled (running), 4 none, 5 local.
+ * The idle-cap rules keep the editor's default 5% cap, the only value the free-memory switch lifts.
+ */
 function mixedFleet() {
   const input = buildCampaign();
   const { registry, snapshot } = input;
   const task = (n: number) => registry.tasks.find((item) => item.taskId === id(n))!;
-  task(1).autoStart = sshAutoStart(registry, id(1), { enabled: false });
+  task(1).autoStart = sshAutoStart(registry, id(1), { enabled: false, maxUtilizationPercent: 5 });
   task(2).autoStart = sshAutoStart(registry, id(2), {
     maxUtilizationPercent: 100,
     minFreeMemoryMiB: 4096,
     gpuSharing: { groupId: 'paper-t1', maxDevices: 1, maxWorkersPerDevice: 2 },
   });
-  task(3).autoStart = sshAutoStart(registry, id(3));
+  task(3).autoStart = sshAutoStart(registry, id(3), { maxUtilizationPercent: 5 });
   registry.hosts.push({ hostId: 'local', label: 'Local', enabled: true, allowedRoots: ['/var/tmp'], target: { kind: 'local' } });
   task(5).hostId = 'local';
   task(5).autoStart = sshAutoStart(registry, id(5), { enabled: false });
@@ -240,6 +247,102 @@ describe('AUD-02 group-only task edits never rotate the auto-start arm', () => {
     // Same key order too: the launch hash serializes the rule.
     expect(JSON.stringify(saved.autoStart)).toBe(JSON.stringify(autoStart));
     expect(saved.autoStart!.launch.mode).toBe('python_script');
+    expect(saved.autoStart!.armId).toBe(ORIGINAL_ARM_ID);
+  });
+
+  /** Round 2: a validated SSH task whose second entry path contains a literal comma. */
+  function commaPathRegistry(): Registry {
+    const registry = structuredClone(testRegistry);
+    registry.tasks[0] = {
+      ...registry.tasks[0]!,
+      entryPaths: ['train.py', 'runs/set,a/train.py'],
+      autoStart: {
+        execution: 'server_tmux',
+        enabled: true,
+        armId: ORIGINAL_ARM_ID,
+        gpuDeviceIds: [],
+        idleSeconds: 60,
+        maxUtilizationPercent: 10,
+        maxMemoryMiB: 2048,
+        launch: {
+          mode: 'python_script',
+          pythonPath: '/usr/bin/python3',
+          entryPath: 'train.py',
+          cwd: '/data2/cy/xzn/Code/Flow_Matching',
+          arguments: '',
+          logSourceId: 'flow-log',
+        },
+      },
+    };
+    expect(() => validateRegistry(registry)).not.toThrow();
+    return registry;
+  }
+
+  function renderEditor(registry: Registry) {
+    const onSave = vi.fn(async (next: Registry) => next);
+    render(
+      <I18nProvider locale="zh-CN">
+        <TaskEditor
+          registry={registry}
+          task={registry.tasks[0]!}
+          hostId="lab-campus"
+          existingGroups={['Sweep B']}
+          onClose={vi.fn()}
+          onSave={onSave}
+          onSaved={vi.fn()}
+          onReload={vi.fn(async () => registry)}
+          onOpenSettings={vi.fn()}
+        />
+      </I18nProvider>,
+    );
+    return onSave;
+  }
+
+  it('keeps comma-containing entry paths, the launch hash and the arm identical on a group-only save', async () => {
+    const registry = commaPathRegistry();
+    const original = structuredClone(registry.tasks[0]!);
+    const host = registry.hosts.find((item) => item.hostId === 'lab-campus')!;
+    const onSave = renderEditor(registry);
+    fireEvent.change(screen.getByRole('combobox', { name: '训练组（选填）' }), { target: { value: 'Sweep B' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存更改' }));
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+    const savedRegistry = onSave.mock.calls[0]![0];
+    const saved = savedRegistry.tasks[0]!;
+
+    expect(saved.group).toBe('Sweep B');
+    expect(saved.entryPaths).toEqual(['train.py', 'runs/set,a/train.py']);
+    expect(saved.entryPaths).toEqual(original.entryPaths);
+    expect(launchConfigHash(host, saved)).toBe(launchConfigHash(host, original));
+    expect(saved.autoStart!.armId).toBe(ORIGINAL_ARM_ID);
+    // Everything but the group is the original registration, byte for byte.
+    const { group: _group, ...rest } = saved;
+    expect(JSON.stringify(rest)).toBe(JSON.stringify(original));
+    expect(() => validateRegistry(savedRegistry)).not.toThrow();
+
+    // The backend reconciler therefore cancels nothing remotely.
+    const transport = { cancelServerWaits: vi.fn(), cancelServerWait: vi.fn() } as unknown as Transport;
+    const reconciled = await cancelChangedServerWaits(registry, savedRegistry, () => transport, new AbortController().signal);
+    expect(reconciled.pendingCancels).toEqual([]);
+    expect(transport.cancelServerWaits).not.toHaveBeenCalled();
+    expect(transport.cancelServerWait).not.toHaveBeenCalled();
+  });
+
+  it('preserves untouched comma-containing paths verbatim in a mixed (label + group) edit', async () => {
+    const registry = commaPathRegistry();
+    const original = structuredClone(registry.tasks[0]!);
+    const host = registry.hosts.find((item) => item.hostId === 'lab-campus')!;
+    const onSave = renderEditor(registry);
+    fireEvent.change(screen.getByDisplayValue('Flow Matching (CIFAR-10)'), { target: { value: 'Flow Matching v2' } });
+    fireEvent.change(screen.getByRole('combobox', { name: '训练组（选填）' }), { target: { value: 'Sweep B' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存更改' }));
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+    const saved = onSave.mock.calls[0]![0].tasks[0]!;
+    expect(saved.label).toBe('Flow Matching v2');
+    expect(saved.group).toBe('Sweep B');
+    expect(saved.entryPaths).toEqual(original.entryPaths);
+    expect(saved.allowedDirectories).toEqual(original.allowedDirectories);
+    expect(saved.checkpointDirectories).toEqual(original.checkpointDirectories);
+    expect(launchConfigHash(host, saved)).toBe(launchConfigHash(host, original));
     expect(saved.autoStart!.armId).toBe(ORIGINAL_ARM_ID);
   });
 });
@@ -427,7 +530,7 @@ describe('AUD-17 batch patch compares effective configs and keeps explicit utili
   it('leaves minFree 4096 / util 60 untouched when patched with 4096', () => {
     const { registry } = buildCampaign();
     registry.tasks[0]!.autoStart = sshAutoStart(registry, id(1), { minFreeMemoryMiB: 4096, maxUtilizationPercent: 60 });
-    registry.tasks[1]!.autoStart = sshAutoStart(registry, id(2));
+    registry.tasks[1]!.autoStart = sshAutoStart(registry, id(2), { maxUtilizationPercent: 5 });
     const same = buildBatchPatchAutoStartRegistry(registry, [id(1)], { minFreeMemoryMiB: 4096 });
     expect(same.updatedIds).toEqual([]);
     expect(same.unchangedIds).toEqual([id(1)]);
@@ -441,10 +544,45 @@ describe('AUD-17 batch patch compares effective configs and keeps explicit utili
     expect(changed.registry.tasks[0]!.autoStart).toMatchObject({ minFreeMemoryMiB: 8192, maxUtilizationPercent: 60 });
     expect(changed.registry.tasks[0]!.autoStart!.armId).not.toBe(ORIGINAL_ARM_ID);
 
-    // Only the idle_cap -> free_memory switch raises the cap to 100.
+    // Only the idle_cap -> free_memory switch raises the default (5%) cap to 100.
     const switched = buildBatchPatchAutoStartRegistry(registry, [id(2)], { minFreeMemoryMiB: 4096 });
     expect(switched.utilizationRaisedIds).toEqual([id(2)]);
     expect(switched.registry.tasks[1]!.autoStart!.maxUtilizationPercent).toBe(100);
+  });
+
+  it.each([
+    [5, 100, true],
+    [60, 60, false],
+  ] as const)('first idle-cap -> free-memory 4096 transition from a %i%% cap ends at %i%%', (cap, expected, raised) => {
+    const { registry } = buildCampaign();
+    registry.tasks[0]!.autoStart = sshAutoStart(registry, id(1), { maxUtilizationPercent: cap });
+    expect(registry.tasks[0]!.autoStart!.minFreeMemoryMiB).toBeUndefined();
+    const plan = buildBatchPatchAutoStartRegistry(registry, [id(1)], { minFreeMemoryMiB: 4096 });
+    expect(plan.updatedIds).toEqual([id(1)]);
+    expect(plan.registry.tasks[0]!.autoStart).toMatchObject({ minFreeMemoryMiB: 4096, maxUtilizationPercent: expected });
+    expect(plan.utilizationRaisedIds).toEqual(raised ? [id(1)] : []);
+    expect(plan.warnings.includes('utilization_raised')).toBe(raised);
+  });
+
+  it('previews an explicitly raised 60% cap as kept (no 100% warning) in the batch dialog', () => {
+    const { registry } = buildCampaign();
+    registry.tasks[0]!.autoStart = sshAutoStart(registry, id(1), { maxUtilizationPercent: 60 });
+    registry.tasks[1]!.autoStart = sshAutoStart(registry, id(2), { maxUtilizationPercent: 5 });
+    const onConfirm = vi.fn();
+    render(
+      <I18nProvider locale="zh-CN">
+        <BatchAutoStartModal taskIds={[id(1), id(2)]} registry={registry} busy={false} error={null} onCancel={vi.fn()} onConfirm={onConfirm} />
+      </I18nProvider>,
+    );
+    const dialog = screen.getByRole('dialog', { name: '批量调整自动启动' });
+    fireEvent.change(within(dialog).getByRole('textbox', { name: /最小空闲显存/ }), { target: { value: '4096' } });
+    const raised = within(dialog).getByRole('list', { name: '利用率上限将设为 100% 的任务' });
+    expect(raised.textContent).toContain('A Worker 2');
+    expect(raised.textContent).not.toContain('A Worker 1');
+    fireEvent.click(within(dialog).getByRole('button', { name: '应用到 2 项' }));
+    const next = onConfirm.mock.calls[0]![0] as Registry;
+    expect(next.tasks[0]!.autoStart).toMatchObject({ minFreeMemoryMiB: 4096, maxUtilizationPercent: 60 });
+    expect(next.tasks[1]!.autoStart).toMatchObject({ minFreeMemoryMiB: 4096, maxUtilizationPercent: 100 });
   });
 
   it('treats server defaults as equal to omitted values', () => {

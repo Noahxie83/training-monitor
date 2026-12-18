@@ -1,10 +1,16 @@
 import React from 'react';
 import { useFocusTrap } from '../hooks/useFocusTrap';
 import { useI18n } from '../i18n';
+import type { ReconcileTaskRef } from '../utils/reconcile-errors';
 import { Icon } from './Icon';
 
 interface ForceLocalReconcileModalProps {
   taskCount: number;
+  /**
+   * Waits on reachable hosts that this attempt cancelled and could not restore (the optional
+   * `HOST_UNREACHABLE_RECONCILE:<count>:<JSON>` suffix). They stay cancelled if the save is abandoned.
+   */
+  unresolvedRestores?: readonly ReconcileTaskRef[];
   busy?: boolean;
   error?: string | null;
   onCancel: () => void;
@@ -13,6 +19,7 @@ interface ForceLocalReconcileModalProps {
 
 export function ForceLocalReconcileModal({
   taskCount,
+  unresolvedRestores = [],
   busy = false,
   error,
   onCancel,
@@ -61,6 +68,21 @@ export function ForceLocalReconcileModal({
           <div className="alert alert-warning" role="note">
             <span>{t('reconcile.note')}</span>
           </div>
+          {unresolvedRestores.length > 0 && (
+            <div className="alert alert-danger reconcile-restores" role="note">
+              <strong>{t('reconcile.unresolvedRestoresTitle', { count: unresolvedRestores.length })}</strong>
+              <span>{t('reconcile.unresolvedRestoresBody')}</span>
+              <ul className="batch-result-list" aria-label={t('reconcile.unresolvedRestoresAria')}>
+                {unresolvedRestores.map((task) => (
+                  <li key={task.taskId}>
+                    <span className="batch-task-name">{task.label}</span>
+                    {task.label !== task.taskId && <code className="batch-task-id">{task.taskId}</code>}
+                    {task.hostLabel && <span className="batch-task-host">{task.hostLabel}</span>}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
           {error && (
             <div className="alert alert-danger" role="alert">
               <span>{error}</span>

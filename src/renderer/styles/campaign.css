@@ -1243,6 +1243,33 @@ button.campaign-host-pill:hover {
   min-width: 0;
 }
 
+.batch-result-copy > span {
+  overflow-wrap: anywhere;
+}
+
+.batch-result-copy > .batch-result-heading {
+  margin-top: 4px;
+  font-size: var(--text-meta);
+  font-weight: 600;
+}
+
+/* Unrestored remote waits listed inside the force-local confirmation. */
+.reconcile-restores {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  gap: 4px;
+  min-width: 0;
+  text-align: start;
+}
+
+.reconcile-restores .batch-task-name,
+.reconcile-restores .batch-task-id {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .batch-task-host {
   flex-shrink: 0;
   color: var(--text-muted);
@@ -1279,6 +1306,10 @@ button.campaign-host-pill:hover {
 
 .batch-preview-list li.is-warning {
   color: var(--status-warning);
+}
+
+.batch-preview-list li.is-info {
+  color: var(--status-info);
 }
 
 .batch-check-row .form-hint {

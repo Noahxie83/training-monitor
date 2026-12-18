@@ -1,4 +1,5 @@
 import React from 'react';
+import { MAX_RETRY_BACKOFF_SECONDS } from '../../shared/auto-start';
 import type { AutoStartConfig, HostSnapshot, TaskRegistration } from '../../shared/contracts';
 import { translate, useI18n, type Locale } from '../i18n';
 import { effectiveAutoStartKey } from '../utils/auto-start-equality';
@@ -264,7 +265,8 @@ export function buildAutoStartPayload(
   if (draft.retryBackoffSeconds !== undefined && draft.retryBackoffSeconds.trim() !== '') {
     const rbText = draft.retryBackoffSeconds.trim();
     const n = Number(rbText);
-    if (!/^\d+$/.test(rbText) || !Number.isSafeInteger(n) || n < 0 || n > 86400) {
+    // Same inclusive 0..86400 range as the batch dialog and the main-process validator.
+    if (!/^\d+$/.test(rbText) || !Number.isSafeInteger(n) || n < 0 || n > MAX_RETRY_BACKOFF_SECONDS) {
       return { payload: null, error: err('retryBackoff') };
     }
     retryBackoffSeconds = n;
@@ -824,7 +826,7 @@ export function AutoStartFields({
                     className="form-input is-mono"
                     type="number"
                     min={0}
-                    max={86400}
+                    max={MAX_RETRY_BACKOFF_SECONDS}
                     placeholder="10"
                     value={draft.retryBackoffSeconds ?? ''}
                     onChange={(event) => update({ retryBackoffSeconds: event.target.value })}

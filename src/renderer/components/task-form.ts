@@ -34,6 +34,25 @@ export interface TaskFormInputs {
   groupStandalone?: boolean;
 }
 
+/**
+ * List fields the user did not edit, taken verbatim from the stored registration. The editor shows
+ * lists joined with `; ` and parses them back by splitting on `;` and `,`, which would split a
+ * literal comma inside a valid path (e.g. `runs/set,a/train.py`) and change the launch scope.
+ */
+export interface PreservedTaskLists {
+  allowedDirectories?: readonly string[];
+  entryPaths?: readonly string[];
+  checkpointDirectories?: readonly string[];
+}
+
+/** Splits an edited list field (`;` or `,` separated). */
+export function splitTaskFormList(text: string): string[] {
+  return text
+    .split(/[;,]/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
 /** Resolves the tri-state task group: undefined (inherit), null (explicit standalone) or a name. */
 export function resolveTaskFormGroup(
   fields: Pick<TaskFormInputs, 'groupText' | 'groupStandalone'>,
@@ -84,6 +103,7 @@ export function parseAndValidateTaskForm(
   existingTasks: TaskRegistration[],
   isEditingTaskId?: string | null,
   locale: Locale = 'zh-CN',
+  preserved: PreservedTaskLists = {},
 ): { task: TaskRegistration | null; error: string | null; warning?: string | null } {
   const tr = (key: string, params?: Record<string, string | number | null | undefined>) =>
     translate(locale, `taskEditor.validation.${key}`, params);
@@ -111,10 +131,7 @@ export function parseAndValidateTaskForm(
     return { task: null, error: tr('logFormatInvalid') };
   }
 
-  const dirs = fields.allowedDirsStr
-    .split(/[;,]/)
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const dirs = preserved.allowedDirectories ? [...preserved.allowedDirectories] : splitTaskFormList(fields.allowedDirsStr);
   if (dirs.length === 0) {
     return { task: null, error: allowWinPath ? tr('workDirRequiredWin') : tr('workDirRequiredPosix') };
   }
@@ -125,18 +142,14 @@ export function parseAndValidateTaskForm(
   }
   const warning = getWorkDirAllowedRootsWarning(dirs, selectedHost, locale);
 
-  const entries = fields.entryPathsStr
-    .split(/[;,]/)
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const entries = preserved.entryPaths ? [...preserved.entryPaths] : splitTaskFormList(fields.entryPathsStr);
   if (entries.length === 0) {
     return { task: null, error: tr('entryRequired') };
   }
 
-  const ckpts = fields.ckptDirsStr
-    .split(/[;,]/)
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const ckpts = preserved.checkpointDirectories
+    ? [...preserved.checkpointDirectories]
+    : splitTaskFormList(fields.ckptDirsStr);
   for (const c of ckpts) {
     if (!isValidAbsolutePath(c, allowWinPath)) {
       return { task: null, error: allowWinPath ? tr('ckptAbsWin') : tr('ckptAbsPosix') };

@@ -73,7 +73,7 @@ function GpuMonitorInner() {
       locale={locale}
       documentTitle={translate(locale, 'app.gpuMonitorTitle')}
       onChangeLocale={(next) => {
-        void updatePreferences({ ...preferences, locale: next }).catch(() => undefined);
+        void updatePreferences({ locale: next }).catch(() => undefined);
       }}
     >
       <GpuMonitorContent
@@ -176,7 +176,7 @@ function GpuMonitorContent({
             title={t('header.switchLanguage')}
             onClick={() => {
               const nextLocale = locale === 'zh-CN' ? 'en-US' : 'zh-CN';
-              void updatePreferences({ ...preferences, locale: nextLocale }).catch(() => undefined);
+              void updatePreferences({ locale: nextLocale }).catch(() => undefined);
             }}
           >
             {t('header.langShort')}
@@ -187,10 +187,7 @@ function GpuMonitorContent({
             disabled={isSavingPreferences}
             aria-label={resolvedTheme === 'light' ? t('header.switchToDark') : t('header.switchToLight')}
             onClick={() => {
-              void updatePreferences({
-                ...preferences,
-                theme: resolvedTheme === 'light' ? 'dark' : 'light',
-              }).catch(() => undefined);
+              void updatePreferences({ theme: resolvedTheme === 'light' ? 'dark' : 'light' }).catch(() => undefined);
             }}
           >
             <Icon name={resolvedTheme === 'light' ? 'moon' : 'sun'} size={14} />

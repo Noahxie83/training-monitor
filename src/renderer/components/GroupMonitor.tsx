@@ -104,7 +104,7 @@ export function GroupMonitor() {
       locale={locale}
       documentTitle={title}
       onChangeLocale={(next) => {
-        void updatePreferences((current) => ({ ...current, locale: next })).catch(() => undefined);
+        void updatePreferences({ locale: next }).catch(() => undefined);
       }}
     >
       <GroupMonitorContent
@@ -112,11 +112,11 @@ export function GroupMonitor() {
         isSavingPreferences={isSavingPreferences}
         onToggleLocale={() => {
           const nextLocale = locale === 'zh-CN' ? 'en-US' : 'zh-CN';
-          void updatePreferences((current) => ({ ...current, locale: nextLocale })).catch(() => undefined);
+          void updatePreferences({ locale: nextLocale }).catch(() => undefined);
         }}
         onToggleTheme={() => {
           const theme = resolvedTheme === 'light' ? 'dark' : 'light';
-          void updatePreferences((current) => ({ ...current, theme })).catch(() => undefined);
+          void updatePreferences({ theme }).catch(() => undefined);
         }}
         error={error}
         onRetry={() => void retrySnapshotLoad()}

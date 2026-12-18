@@ -235,6 +235,9 @@ describe('pop-out group window', () => {
     render(<GroupMonitor />);
 
     const main = await screen.findByRole('main', { name: `Training group ${CAMPAIGN_GROUP}` });
+    // `findByRole` can resolve before the cockpit's mount effects flush (under load); a pending
+    // mount reset would then clear the preview opened below. Let them settle first.
+    await act(async () => {});
     expect(within(main).getAllByRole('button', { name: /^Open full details of / })).toHaveLength(16);
     fireEvent.click(within(main).getByRole('button', { name: 'Open full details of A Worker 2' }));
     expect(focusTaskInMain).toHaveBeenCalledWith(`${HOST_A}-2`);

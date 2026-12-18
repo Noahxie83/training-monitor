@@ -9,6 +9,7 @@ import { useCampaignWorkspace } from './hooks/useCampaignWorkspace';
 import { useDeferredWhileBlocked } from './hooks/useDeferredWhileBlocked';
 import { useSelectionEscape } from './hooks/useSelectionEscape';
 import { existingGroupNames } from './utils/batch-registry';
+import { labelReconcileTasks, unresolvedRestoresSentence, type ReconcileTaskRef } from './utils/reconcile-errors';
 import { TaskCockpit } from './components/TaskCockpit';
 import { EvidenceDrawer } from './components/EvidenceDrawer';
 import { SettingsModal, type SettingsTab } from './components/SettingsModal';
@@ -24,6 +25,8 @@ import { newAutoStartArmId } from './components/AutoStartFields';
 interface PendingForceLocalAction {
   registry: Registry;
   taskCount: number;
+  /** Waits this attempt cancelled on reachable hosts and could not restore. */
+  unresolvedRestores: ReconcileTaskRef[];
   kind: 'autostart' | 'remove';
   afterSave?: () => void;
 }
@@ -221,7 +224,12 @@ export function App() {
       const reconcile = parseHostUnreachableReconcileError(reason);
       if (reconcile) {
         setForceLocalError(null);
-        setPendingForceLocal({ registry: nextRegistry, taskCount: reconcile.taskCount, kind: 'autostart' });
+        setPendingForceLocal({
+          registry: nextRegistry,
+          taskCount: reconcile.taskCount,
+          unresolvedRestores: labelReconcileTasks(reconcile.unresolvedRestores, nextRegistry, registry),
+          kind: 'autostart',
+        });
       } else {
         setAutoStartError(reason instanceof Error ? reason.message : String(reason));
       }
@@ -248,7 +256,12 @@ export function App() {
       const reconcile = parseHostUnreachableReconcileError(reason);
       if (reconcile) {
         setForceLocalError(null);
-        setPendingForceLocal({ registry: nextRegistry, taskCount: reconcile.taskCount, kind: 'autostart' });
+        setPendingForceLocal({
+          registry: nextRegistry,
+          taskCount: reconcile.taskCount,
+          unresolvedRestores: labelReconcileTasks(reconcile.unresolvedRestores, nextRegistry, registry),
+          kind: 'autostart',
+        });
       } else {
         setAutoStartError(reason instanceof Error ? reason.message : String(reason));
       }
@@ -275,6 +288,7 @@ export function App() {
         setPendingForceLocal({
           registry: nextRegistry,
           taskCount: reconcile.taskCount,
+          unresolvedRestores: labelReconcileTasks(reconcile.unresolvedRestores, nextRegistry, registry),
           kind: 'remove',
           afterSave: () => {
             document.querySelector<HTMLButtonElement>('.fleet-header button')?.focus();
@@ -423,7 +437,7 @@ export function App() {
 
   const handleToggleLocale = () => {
     const nextLocale = locale === 'zh-CN' ? 'en-US' : 'zh-CN';
-    void updatePreferences((current) => ({ ...current, locale: nextLocale })).catch(() => undefined);
+    void updatePreferences({ locale: nextLocale }).catch(() => undefined);
   };
 
   return (
@@ -431,7 +445,7 @@ export function App() {
       locale={locale}
       documentTitle={t('app.title')}
       onChangeLocale={(next) => {
-        void updatePreferences((current) => ({ ...current, locale: next })).catch(() => undefined);
+        void updatePreferences({ locale: next }).catch(() => undefined);
       }}
     >
       <div className="app-shell" data-theme={resolvedTheme}>
@@ -439,7 +453,7 @@ export function App() {
           theme={resolvedTheme}
           onToggleTheme={() => {
             const theme = resolvedTheme === 'light' ? 'dark' : 'light';
-            void updatePreferences((current) => ({ ...current, theme })).catch(() => undefined);
+            void updatePreferences({ theme }).catch(() => undefined);
           }}
           isSavingTheme={isSavingPreferences}
           onToggleLocale={handleToggleLocale}
@@ -738,6 +752,7 @@ export function App() {
             onClose={() => setTaskEditor(null)}
             onSave={updateRegistry}
             onReload={reloadRegistry}
+            onSaveWarning={setTaskActionError}
             onSaved={(taskId, savedHostId) => {
               selectTask(taskId, savedHostId);
               setTaskEditor(null);
@@ -773,10 +788,17 @@ export function App() {
         {pendingForceLocal && (
           <ForceLocalReconcileModal
             taskCount={pendingForceLocal.taskCount}
+            unresolvedRestores={pendingForceLocal.unresolvedRestores}
             busy={forceLocalBusy}
             error={forceLocalError}
             onCancel={() => {
               if (!forceLocalBusy) {
+                // The abandoned save leaves cancelled-but-unrestored waits behind: keep them visible.
+                const restores = unresolvedRestoresSentence(locale, pendingForceLocal.unresolvedRestores);
+                if (restores) {
+                  if (pendingForceLocal.kind === 'autostart') setAutoStartError(restores);
+                  else setTaskActionError(restores);
+                }
                 setPendingForceLocal(null);
                 setForceLocalError(null);
               }

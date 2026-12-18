@@ -8,6 +8,7 @@ import type {
   HostRegistration,
   HostTarget,
   Preferences,
+  PreferencesPatch,
   Registry,
   SaveRegistryOptions,
   TaskRegistration,
@@ -15,7 +16,8 @@ import type {
 } from '../../shared/contracts';
 import { isValidAbsolutePath, validateHostTarget } from '../../shared/validate';
 import { useFocusTrap } from '../hooks/useFocusTrap';
-import { parseHostUnreachableReconcileError } from '../hooks/useMonitor';
+import { parseHostUnreachableReconcileError, parseGuardTransferCommitted } from '../hooks/useMonitor';
+import { labelReconcileTasks, unresolvedRestoresSentence, type ReconcileTaskRef } from '../utils/reconcile-errors';
 import { useI18n, type Locale } from '../i18n';
 import { Icon } from './Icon';
 import { ForceLocalReconcileModal } from './ForceLocalReconcileModal';
@@ -27,7 +29,8 @@ interface SettingsModalProps {
   initialTab?: SettingsTab;
   onClose: () => void;
   preferences: Preferences;
-  onUpdatePreferences: (newPrefs: Preferences) => Promise<Preferences | void> | void;
+  /** Receives only the changed fields; the host merges them into the latest saved preferences. */
+  onUpdatePreferences: (patch: PreferencesPatch) => Promise<unknown> | void;
   isSavingPreferences?: boolean;
   registry: Registry | null;
   onUpdateRegistry: (newRegistry: Registry, options?: SaveRegistryOptions) => Promise<Registry | void> | void;
@@ -313,7 +316,7 @@ export function SettingsModal({
   onReloadRegistry,
   registryError: externalError,
 }: SettingsModalProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
 
   // Registry editing state
@@ -336,6 +339,7 @@ export function SettingsModal({
     hosts: HostRegistration[];
     tasks: TaskRegistration[];
     taskCount: number;
+    unresolvedRestores: ReconcileTaskRef[];
   } | null>(null);
 
   const hasNestedModal = Boolean(pendingDeleteHost || pendingForceLocal);
@@ -458,7 +462,8 @@ export function SettingsModal({
     const request = ++prefRequest.current;
     setThemeError(null);
     try {
-      await Promise.resolve(onUpdatePreferences({ ...preferences, ...patch }));
+      // Field-level patch: never re-sends a stale copy of fields this modal did not change.
+      await Promise.resolve(onUpdatePreferences(patch));
       return true;
     } catch (err: any) {
       if (request === prefRequest.current) {
@@ -903,10 +908,17 @@ export function SettingsModal({
           hosts: currentHosts,
           tasks: currentTasks,
           taskCount: reconcile.taskCount,
+          unresolvedRestores: labelReconcileTasks(reconcile.unresolvedRestores, updatedRegistry, registry),
         });
         return;
       }
       const msg = err?.message || String(err);
+      // Committed with an unresolved guard transfer: the message says so; it is not a conflict.
+      if (parseGuardTransferCommitted(err)) {
+        setIsConflict(false);
+        setInternalError(msg);
+        return;
+      }
       const isConf = /409|conflict|revision/i.test(msg) || msg === t('errors.REVISION_CONFLICT');
       setIsConflict(isConf);
       setInternalError(msg || t('settings.saveHostsFailed'));
@@ -928,6 +940,11 @@ export function SettingsModal({
     } catch (err: any) {
       const msg = err?.message || String(err);
       setPendingForceLocal(null);
+      if (parseGuardTransferCommitted(err)) {
+        setIsConflict(false);
+        setInternalError(msg);
+        return;
+      }
       const isConf = /409|conflict|revision/i.test(msg) || msg === t('errors.REVISION_CONFLICT');
       setIsConflict(isConf);
       setInternalError(msg || t('settings.saveHostsFailed'));
@@ -2103,9 +2120,15 @@ export function SettingsModal({
       {pendingForceLocal && (
         <ForceLocalReconcileModal
           taskCount={pendingForceLocal.taskCount}
+          unresolvedRestores={pendingForceLocal.unresolvedRestores}
           busy={isSaving}
           onCancel={() => {
-            if (!isSaving) setPendingForceLocal(null);
+            if (isSaving) return;
+            // Abandoning the save leaves the cancelled-but-unrestored waits: keep them visible.
+            if (pendingForceLocal.unresolvedRestores.length > 0) {
+              setInternalError(unresolvedRestoresSentence(locale, pendingForceLocal.unresolvedRestores));
+            }
+            setPendingForceLocal(null);
           }}
           onConfirm={() => void confirmForceLocalSave()}
         />

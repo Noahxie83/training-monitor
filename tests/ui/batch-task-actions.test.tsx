@@ -33,14 +33,14 @@ function mixedFleet() {
   const input = buildCampaign();
   const { registry, snapshot } = input;
   const task = (n: number) => registry.tasks.find((item) => item.taskId === id(n))!;
-  // 1: idle-cap (util 10), disabled; 2: free-mem sharing; 3: idle-cap enabled; 4: no auto-start
-  task(1).autoStart = sshAutoStart(registry, id(1), { enabled: false });
+  // 1: idle-cap (default util 5), disabled; 2: free-mem sharing; 3: idle-cap (default util 5) enabled; 4: no auto-start
+  task(1).autoStart = sshAutoStart(registry, id(1), { enabled: false, maxUtilizationPercent: 5 });
   task(2).autoStart = sshAutoStart(registry, id(2), {
     maxUtilizationPercent: 100,
     minFreeMemoryMiB: 4096,
     gpuSharing: { groupId: 'paper-t1', maxDevices: 1, maxWorkersPerDevice: 2 },
   });
-  task(3).autoStart = sshAutoStart(registry, id(3));
+  task(3).autoStart = sshAutoStart(registry, id(3), { maxUtilizationPercent: 5 });
   // 5: local host task with an (inactive) auto-start config
   registry.hosts.push({ hostId: 'local', label: 'Local', enabled: true, allowedRoots: ['/var/tmp'], target: { kind: 'local' } });
   task(5).hostId = 'local';
