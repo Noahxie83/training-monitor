@@ -1,5 +1,6 @@
 import { useCallback, useRef, useState } from 'react';
 import type { Registry, SaveRegistryOptions } from '../../shared/contracts';
+import { autoStartChangeSkippedIds } from '../utils/batch-registry';
 import { labelReconcileTasks, reconcileFailureReport, type ReconcileFailureReport, type ReconcileTaskRef } from '../utils/reconcile-errors';
 import { parseHostUnreachableReconcileError } from './useMonitor';
 
@@ -19,18 +20,73 @@ export interface NoticeTask {
 export type RegistryMutationNotice =
   | {
       kind: 'guard_refresh_skipped';
-      /** Which batch action asked for the change (decides the wording). */
-      action?: 'rearm' | 'autostart';
-      /** Tasks that kept their previous arm because the remote agent refused a safe adoption. */
+      /**
+       * Which action asked for the change (decides the wording): a batch re-arm, a batch parameter
+       * edit, or a single-task auto-start edit in the task editor.
+       */
+      action?: 'rearm' | 'autostart' | 'edit';
+      /**
+       * Tasks that kept their previous rule and arm because the remote agent refused the change
+       * (for `rearm`, the running tasks whose guard refresh it refused).
+       */
       tasks: NoticeTask[];
       /** Tasks whose arm the save asked to change (adopted + skipped). */
       requestedCount: number;
+      /**
+       * `rearm` only: tasks re-armed without a guard refresh (no live attempt at preview) whose
+       * replacement the backend refused, so they keep their previous rule and arm.
+       */
+      idleSkipped?: { tasks: NoticeTask[]; requestedCount: number };
+      /** `edit` only: the backend also kept the task's previous launch scope (paths and log sources). */
+      scopeKept?: boolean;
     }
   | {
       /** Unknown / rolled-back guard transfers or unrestored waits: the remote state needs attention. */
       kind: 'reconcile_unresolved';
       report: ReconcileFailureReport;
     };
+
+/** Labels from the first registry that knows each task or host (the saved one, then the previous). */
+function noticeTasks(registries: readonly Registry[], taskIds: readonly string[]): NoticeTask[] {
+  const tasks = new Map(registries.flatMap((registry) => registry.tasks.map((task) => [task.taskId, task] as const)).reverse());
+  const hosts = new Map(registries.flatMap((registry) => registry.hosts.map((host) => [host.hostId, host.label || host.hostId] as const)).reverse());
+  return taskIds.map((taskId) => {
+    const task = tasks.get(taskId);
+    return { taskId, label: task?.label || taskId, hostLabel: task ? hosts.get(task.hostId) ?? task.hostId : '' };
+  });
+}
+
+/**
+ * The notice for a save the backend persisted while keeping some tasks' previous auto-start rule
+ * and arm (a confirmed refusal), or `null` when every requested change was applied. `checkedIds`
+ * are the tasks the wording names first (re-arm: the running guard refreshes); for re-arm,
+ * `idleIds` are the other re-armed tasks.
+ */
+export function skippedAutoStartNotice(
+  previous: Registry,
+  requested: Registry,
+  saved: Registry,
+  { action, checkedIds, idleIds = [] }: { action: 'rearm' | 'autostart' | 'edit'; checkedIds: readonly string[]; idleIds?: readonly string[] },
+): RegistryMutationNotice | null {
+  const skipped = autoStartChangeSkippedIds(previous, requested, saved, checkedIds);
+  const idle = action === 'rearm' ? autoStartChangeSkippedIds(previous, requested, saved, idleIds) : [];
+  if (skipped.length === 0 && idle.length === 0) return null;
+  const notice: RegistryMutationNotice = {
+    kind: 'guard_refresh_skipped',
+    action,
+    requestedCount: checkedIds.length,
+    tasks: noticeTasks([saved, previous], skipped),
+  };
+  if (idle.length > 0) notice.idleSkipped = { tasks: noticeTasks([saved, previous], idle), requestedCount: idleIds.length };
+  if (action === 'edit') {
+    const scope = (registry: Registry, taskId: string) => {
+      const task = registry.tasks.find((item) => item.taskId === taskId);
+      return task && JSON.stringify([task.hostId, task.allowedDirectories, task.entryPaths, task.sources]);
+    };
+    notice.scopeKept = skipped.some((taskId) => scope(saved, taskId) !== scope(requested, taskId));
+  }
+  return notice;
+}
 
 export interface RegistryMutationOptions {
   /** Runs with the registry the backend actually persisted (directly or after force-local). */

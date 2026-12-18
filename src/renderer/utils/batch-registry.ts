@@ -8,7 +8,7 @@ import type {
 } from '../../shared/contracts';
 import { MAX_RETRY_BACKOFF_SECONDS, validateAutoStartConfig } from '../../shared/auto-start';
 import { validateGroupId } from '../../shared/validate';
-import { AUTO_START_DEFAULTS, newAutoStartArmId } from '../components/AutoStartFields';
+import { DEFAULT_IDLE_UTILIZATION_PERCENT, freeMemoryTransitionCap, newAutoStartArmId, usesFreeMemoryThreshold } from '../components/AutoStartFields';
 import { effectiveAutoStartKey } from './auto-start-equality';
 
 /**
@@ -163,6 +163,35 @@ export function guardRefreshSkippedIds(previous: Registry, saved: Registry, guar
   });
 }
 
+/** Same stored rule: identical arm and on/off switch, and the same effective wait/launch settings. */
+function sameAutoStartRule(a: AutoStartConfig, b: AutoStartConfig): boolean {
+  return a.armId === b.armId && a.enabled === b.enabled && effectiveAutoStartKey(a) === effectiveAutoStartKey(b);
+}
+
+/**
+ * Tasks among `taskIds` whose requested auto-start change the backend did not apply: the request
+ * changed the stored rule, yet the saved registry still holds the previous rule and arm (a
+ * confirmed refusal of an implicit replacement, idle migration or live-attempt adoption keeps it).
+ * Unlike `guardRefreshSkippedIds` it also covers requests that keep the arm, so pass every task the
+ * save touched. Returns them in request order.
+ */
+export function autoStartChangeSkippedIds(
+  previous: Registry,
+  requested: Registry,
+  saved: Registry,
+  taskIds: readonly string[],
+): string[] {
+  const rule = (registry: Registry) => new Map(registry.tasks.map((task) => [task.taskId, task.autoStart]));
+  const [before, asked, after] = [rule(previous), rule(requested), rule(saved)];
+  return taskIds.filter((taskId) => {
+    const prior = before.get(taskId);
+    const wanted = asked.get(taskId);
+    const kept = after.get(taskId);
+    if (!prior || !wanted || !kept || sameAutoStartRule(wanted, prior)) return false;
+    return sameAutoStartRule(kept, prior) && !sameAutoStartRule(kept, wanted);
+  });
+}
+
 export interface BatchDisablePlan {
   registry: Registry;
   updatedIds: string[];
@@ -224,7 +253,7 @@ export const BATCH_AUTOSTART_LIMITS: Record<Exclude<BatchAutoStartField, 'retryO
 };
 
 /** The single-task editor's default idle cap: only this inherited value is lifted to 100%. */
-export const DEFAULT_IDLE_UTILIZATION_PERCENT = Number(AUTO_START_DEFAULTS.maxUtilizationPercent);
+export { DEFAULT_IDLE_UTILIZATION_PERCENT };
 
 export type BatchAutoStartWarning = 'utilization_raised' | 'sharing_fields_skipped';
 
@@ -312,11 +341,13 @@ export function buildBatchPatchAutoStartRegistry(
       next.minFreeMemoryMiB = patch.minFreeMemoryMiB;
       // Only the idle_cap -> free_memory transition lifts the utilization cap, and only from the
       // inherited default idle cap: an explicitly raised limit (e.g. 60%) is the user's choice.
-      const priorCap: number | null | undefined = prior.maxUtilizationPercent;
-      const inheritedIdleCap = priorCap == null || priorCap <= DEFAULT_IDLE_UTILIZATION_PERCENT;
-      if (!prior.minFreeMemoryMiB && inheritedIdleCap) {
-        next.maxUtilizationPercent = 100;
-        raisesUtilization = true;
+      // The single-task editor applies the same rule (`freeMemoryTransitionCap`).
+      if (!usesFreeMemoryThreshold(prior)) {
+        const cap = freeMemoryTransitionCap(prior.maxUtilizationPercent);
+        if (cap !== prior.maxUtilizationPercent) {
+          next.maxUtilizationPercent = cap;
+          raisesUtilization = true;
+        }
       }
     }
     if (patch.minFreeDiskMiB !== undefined) next.minFreeDiskMiB = patch.minFreeDiskMiB;

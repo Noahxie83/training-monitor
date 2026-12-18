@@ -13,6 +13,7 @@ import { taskAlgorithmName, taskLogFormat } from '../../shared/task-profile';
 import { isValidAbsolutePath } from '../../shared/validate';
 import { useFocusTrap } from '../hooks/useFocusTrap';
 import { parseGuardTransferCommitted, parseHostUnreachableReconcileError } from '../hooks/useMonitor';
+import { skippedAutoStartNotice, type RegistryMutationNotice } from '../hooks/useRegistryMutation';
 import { labelReconcileTasks, unresolvedRestoresSentence, type ReconcileTaskRef } from '../utils/reconcile-errors';
 import { slugifyTaskId } from '../utils/format';
 import { useI18n } from '../i18n';
@@ -54,6 +55,12 @@ interface TaskEditorProps {
    * `onSaved` and hands the localized warning to the window.
    */
   onSaveWarning?: (message: string) => void;
+  /**
+   * A save the backend persisted while keeping the task's previous auto-start rule and arm (a
+   * confirmed refusal of the requested auto-start change): the editor closes via `onSaved` and
+   * hands the notice to the window. Without it the editor stays open and shows the warning itself.
+   */
+  onSaveNotice?: (notice: RegistryMutationNotice) => void;
   onReload: () => Promise<Registry>;
   onOpenSettings: () => void;
   onRequestDiscoverProcesses?: (hostId: string) => void;
@@ -72,6 +79,7 @@ export function TaskEditor({
   onSave,
   onSaved,
   onSaveWarning,
+  onSaveNotice,
   onReload,
   onOpenSettings,
   onRequestDiscoverProcesses,
@@ -144,6 +152,8 @@ export function TaskEditor({
   const [enabled, setEnabled] = useState(task?.enabled ?? true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // A persisted save whose auto-start change the backend refused, when no window notice is wired.
+  const [skipWarning, setSkipWarning] = useState<string | null>(null);
   const [conflict, setConflict] = useState(false);
   const [pendingForceLocal, setPendingForceLocal] = useState<{
     registry: Registry;
@@ -254,8 +264,9 @@ export function TaskEditor({
         return null;
       }
     };
-    // An untouched auto-start section on an unchanged launch scope (e.g. a group-only edit). A
-    // legacy desktop rule still goes through the explicit conversion below (fresh arm).
+    // An untouched auto-start section on an unchanged launch scope (e.g. a label edit). An enabled
+    // legacy desktop rule still goes through the explicit conversion below (fresh arm); a
+    // group-only edit never reaches this point (it clones the stored registration instead).
     if (
       prior &&
       (prior.execution === 'server_tmux' || !prior.enabled) &&
@@ -290,7 +301,8 @@ export function TaskEditor({
         return { config: undefined, error: null };
       }
     }
-    const { payload, error: payloadErr } = buildAutoStartPayload(resolvedDraft, taskContext, locale);
+    // The stored rule decides whether free-memory mode is a transition (lift rule) or a kept cap.
+    const { payload, error: payloadErr } = buildAutoStartPayload(resolvedDraft, taskContext, locale, { prior });
     if (!payload) return { config: undefined, error: payloadErr };
     const unchanged =
       prior?.execution === 'server_tmux' &&
@@ -330,12 +342,12 @@ export function TaskEditor({
   }
 
   /**
-   * True when the user changed the tri-state group and nothing else. A stored rule that still
-   * needs the explicit desktop -> server conversion takes the full path, which performs it.
+   * True when the user changed the tri-state group and nothing else. This holds for every stored
+   * rule, including an enabled legacy desktop rule: a group change never converts it to server
+   * management. The explicit desktop -> server conversion is a save without a group-only change.
    */
   function isGroupOnlyEdit(): boolean {
     if (!task || enabled !== initialEnabled.current) return false;
-    if (task.autoStart && task.autoStart.execution !== 'server_tmux') return false;
     if (JSON.stringify(autoStartDraft) !== JSON.stringify(initialAutoStartDraft.current)) return false;
     const initial = initialFields.current;
     const isGroupKey = (key: keyof TaskFormInputs) => key === 'groupText' || key === 'groupStandalone';
@@ -353,10 +365,10 @@ export function TaskEditor({
     };
     setSaving(true);
     setError(null);
+    setSkipWarning(null);
     setConflict(false);
     try {
-      await onSave(nextRegistry);
-      onSaved(nextTask.taskId, nextTask.hostId);
+      finishSave(await onSave(nextRegistry), nextRegistry, nextTask.taskId, nextTask.hostId);
     } catch (reason) {
       const reconcile = parseHostUnreachableReconcileError(reason);
       if (reconcile) {
@@ -373,6 +385,30 @@ export function TaskEditor({
     } finally {
       setSaving(false);
     }
+  }
+
+  /**
+   * Closes after a persisted save, unless the backend kept the task's previous auto-start rule and
+   * arm although this save asked to change it (a confirmed refusal): that is reported, never shown
+   * as success.
+   */
+  function finishSave(saved: Registry | undefined, requested: Registry, savedTaskId: string, savedHostId: string) {
+    const notice =
+      task && saved && Array.isArray(saved.tasks)
+        ? skippedAutoStartNotice(registry, requested, saved, { action: 'edit', checkedIds: [savedTaskId] })
+        : null;
+    if (notice && !onSaveNotice) {
+      // Nowhere else to show it: stay open with the warning rather than closing as if it applied.
+      const en = locale === 'en-US';
+      const scopeKept = notice.kind === 'guard_refresh_skipped' && notice.scopeKept;
+      setSkipWarning(
+        `${t('batch.editSkippedTitle')}${en ? ': ' : '：'}${t('batch.editSkippedBody')}` +
+          (scopeKept ? `${en ? ' ' : ''}${t('batch.editSkippedScopeKept')}` : ''),
+      );
+      return;
+    }
+    if (notice) onSaveNotice!(notice);
+    onSaved(savedTaskId, savedHostId);
   }
 
   function handleSaveFailure(reason: unknown, savedTaskId: string, savedHostId: string) {
@@ -433,12 +469,13 @@ export function TaskEditor({
     if (!pendingForceLocal || saving) return;
     setSaving(true);
     setError(null);
+    setSkipWarning(null);
     setConflict(false);
-    const { taskId: savedTaskId, hostId: savedHostId } = pendingForceLocal;
+    const { registry: requested, taskId: savedTaskId, hostId: savedHostId } = pendingForceLocal;
     try {
-      await onSave(pendingForceLocal.registry, { forceLocal: true });
+      const saved = await onSave(requested, { forceLocal: true });
       setPendingForceLocal(null);
-      onSaved(savedTaskId, savedHostId);
+      finishSave(saved, requested, savedTaskId, savedHostId);
     } catch (reason) {
       setPendingForceLocal(null);
       handleSaveFailure(reason, savedTaskId, savedHostId);
@@ -475,6 +512,12 @@ export function TaskEditor({
 
         <form onSubmit={save}>
           <div className="modal-body">
+            {skipWarning && (
+              <div className="alert alert-warning" role="alert">
+                <Icon name="warning" size={14} />
+                <span>{skipWarning}</span>
+              </div>
+            )}
             {error && (
               <div className="alert alert-danger" role="alert">
                 <span>{error}</span>

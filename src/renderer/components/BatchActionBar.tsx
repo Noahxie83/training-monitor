@@ -1,8 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
 import type { Registry, TaskSnapshot } from '../../shared/contracts';
-import type { NoticeTask, RegistryMutationController, RegistryMutationNotice } from '../hooks/useRegistryMutation';
+import {
+  skippedAutoStartNotice,
+  type NoticeTask,
+  type RegistryMutationController,
+  type RegistryMutationNotice,
+} from '../hooks/useRegistryMutation';
 import { useI18n } from '../i18n';
-import { guardRefreshSkippedIds } from '../utils/batch-registry';
 import { reconcileFailureMessage, type ReconcileTaskRef } from '../utils/reconcile-errors';
 import { BatchAutoStartModal } from './BatchAutoStartModal';
 import { BatchConfirmModal } from './BatchConfirmModal';
@@ -185,31 +189,6 @@ export interface BatchModalHostProps {
   onCompleted: (request: BatchRequest, meta: BatchConfirmMeta) => void;
 }
 
-/**
- * Tasks whose previous arm the backend preserved. Re-arm checks its guard refreshes; a parameter
- * edit checks every updated task, since any of them may have started running after the preview.
- */
-function guardRefreshNotice(
-  previous: Registry,
-  saved: Registry,
-  checkedIds: readonly string[],
-  action: 'rearm' | 'autostart',
-): RegistryMutationNotice | null {
-  const skippedIds = guardRefreshSkippedIds(previous, saved, checkedIds);
-  if (skippedIds.length === 0) return null;
-  const tasks = new Map(previous.tasks.map((task) => [task.taskId, task]));
-  const hosts = new Map(previous.hosts.map((host) => [host.hostId, host.label || host.hostId]));
-  return {
-    kind: 'guard_refresh_skipped',
-    action,
-    requestedCount: checkedIds.length,
-    tasks: skippedIds.map((taskId) => {
-      const task = tasks.get(taskId);
-      return { taskId, label: task?.label || taskId, hostLabel: task ? hosts.get(task.hostId) ?? task.hostId : '' };
-    }),
-  };
-}
-
 /** Renders the batch modal for `request` plus the shared offline force-local confirmation. */
 export function BatchModalHost({ request, registry, snapshotTasks, mutation, scopeGroupId, onClose, onCompleted }: BatchModalHostProps) {
   const { t } = useI18n();
@@ -237,14 +216,18 @@ export function BatchModalHost({ request, registry, snapshotTasks, mutation, sco
     const previous = registry;
     const guardIds = meta.guardRefreshTaskIds ?? [];
     const action = current.kind === 'autostart' ? 'autostart' : 'rearm';
+    // Every updated task is checked against the saved arms: a parameter edit may meet a task that
+    // started running after the preview, and a re-arm of a non-running task can be refused too.
+    const guarded = new Set(guardIds);
     const checkedIds = action === 'autostart' ? meta.updatedIds : guardIds;
+    const idleIds = action === 'rearm' ? meta.updatedIds.filter((taskId) => !guarded.has(taskId)) : [];
     mutation.setNotice(null);
     const outcome = await mutation.mutate(next, {
       // Kept on the force-local retry as well (the mutation adds `forceLocal` to these options).
       saveOptions: guardIds.length > 0 ? { guardRefreshTaskIds: guardIds } : undefined,
       baseRegistry: previous,
       onSuccess: (saved) => {
-        mutation.setNotice(guardRefreshNotice(previous, saved, checkedIds, action));
+        mutation.setNotice(skippedAutoStartNotice(previous, next, saved, { action, checkedIds, idleIds }));
         onCompleted(current, meta);
       },
       // Persisted, but a guard transfer is unresolved: the notice says so; the dialog is done.
@@ -328,10 +311,22 @@ function NoticeTaskList({ tasks, label }: { tasks: readonly (NoticeTask | Reconc
   );
 }
 
+type SkippedNotice = Extract<RegistryMutationNotice, { kind: 'guard_refresh_skipped' }>;
+
+/** One titled list per kind of skip: running guard refreshes, idle re-arms, parameter or editor edits. */
+function skippedSections(notice: SkippedNotice): { key: string; tasks: NoticeTask[]; total: number }[] {
+  const lead = notice.action === 'autostart' ? 'paramSkipped' : notice.action === 'edit' ? 'editSkipped' : 'guardSkipped';
+  const sections = notice.tasks.length > 0 ? [{ key: lead, tasks: notice.tasks, total: notice.requestedCount }] : [];
+  if (notice.idleSkipped && notice.idleSkipped.tasks.length > 0) {
+    sections.push({ key: 'rearmSkipped', tasks: notice.idleSkipped.tasks, total: notice.idleSkipped.requestedCount });
+  }
+  return sections;
+}
+
 /**
- * Persistent banner for a batch save that did not fully apply: tasks whose previous arm was kept
- * (a confirmed, harmless skip), or — never presented as a skip — guard transfers / restores whose
- * remote outcome is unresolved, stating whether the registry change was committed or aborted.
+ * Persistent banner for a save that did not fully apply: tasks whose previous rule and arm were
+ * kept (a confirmed, harmless skip), or — never presented as a skip — guard transfers / restores
+ * whose remote outcome is unresolved, stating whether the registry change was committed or aborted.
  */
 export function BatchResultNotice({ notice, onDismiss }: { notice: RegistryMutationNotice | null; onDismiss: () => void }) {
   const { locale, t } = useI18n();
@@ -368,16 +363,24 @@ export function BatchResultNotice({ notice, onDismiss }: { notice: RegistryMutat
       </div>
     );
   }
-  const params = notice.action === 'autostart';
+  const sections = skippedSections(notice);
+  if (sections.length === 0) return null;
   return (
-    <div className="alert alert-warning batch-result-notice" role="alert">
+    <div className="alert alert-warning batch-result-notice" role="alert" data-notice-action={notice.action ?? 'rearm'}>
       <Icon name="warning" size={14} />
       <div className="batch-result-copy">
-        <strong>
-          {t(params ? 'batch.paramSkippedTitle' : 'batch.guardSkippedTitle', { count: notice.tasks.length, total: notice.requestedCount })}
-        </strong>
-        <span>{t(params ? 'batch.paramSkippedBody' : 'batch.guardSkippedBody')}</span>
-        <NoticeTaskList tasks={notice.tasks} label={t(params ? 'batch.paramSkippedListAria' : 'batch.guardSkippedListAria')} />
+        {sections.map(({ key, tasks, total }, index) => (
+          <React.Fragment key={key}>
+            <strong className={index > 0 ? 'batch-result-subtitle' : undefined}>
+              {t(`batch.${key}Title`, { count: tasks.length, total })}
+            </strong>
+            <span>
+              {t(`batch.${key}Body`)}
+              {key === 'editSkipped' && notice.scopeKept ? `${locale === 'en-US' ? ' ' : ''}${t('batch.editSkippedScopeKept')}` : ''}
+            </span>
+            <NoticeTaskList tasks={tasks} label={t(`batch.${key}ListAria`)} />
+          </React.Fragment>
+        ))}
       </div>
       <button type="button" className="btn btn-ghost btn-xs" onClick={onDismiss}>
         {t('batch.noticeDismiss')}

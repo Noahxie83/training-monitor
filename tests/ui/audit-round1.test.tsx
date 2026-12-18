@@ -24,8 +24,8 @@ import {
   snapshotLookup,
 } from '../../src/renderer/utils/batch-registry';
 import type { DesktopApi, MonitorSnapshot } from '../../src/shared/api';
-import { launchConfigHash } from '../../src/launch/controller';
-import { cancelChangedServerWaits } from '../../src/launch/reconcile';
+import { AutoStartController, launchConfigHash } from '../../src/launch/controller';
+import { cancelChangedServerWaits, reconcileServerWaitsForRegistryChange } from '../../src/launch/reconcile';
 import { validateRegistry } from '../../src/shared/validate';
 import type { Transport } from '../../src/transport/types';
 import type { AlertEvent, AutoStartConfig, AutoStartStatus, Preferences, Registry, SaveRegistryOptions } from '../../src/shared/contracts';
@@ -325,6 +325,77 @@ describe('AUD-02 group-only task edits never rotate the auto-start arm', () => {
     expect(reconciled.pendingCancels).toEqual([]);
     expect(transport.cancelServerWaits).not.toHaveBeenCalled();
     expect(transport.cancelServerWait).not.toHaveBeenCalled();
+  });
+
+  it('keeps an enabled legacy desktop rule byte-identical on a group-only save, with zero remote operations', async () => {
+    // Round 3: the same validated fixture with an enabled legacy rule (`execution` omitted).
+    const registry = commaPathRegistry();
+    const legacy = registry.tasks[0]!.autoStart!;
+    delete legacy.execution;
+    legacy.gpuDeviceIds = ['GPU 0'];
+    expect(() => validateRegistry(registry)).not.toThrow();
+    const original = structuredClone(registry.tasks[0]!);
+    const host = registry.hosts.find((item) => item.hostId === 'lab-campus')!;
+    const onSave = renderEditor(registry);
+    fireEvent.change(screen.getByRole('combobox', { name: '训练组（选填）' }), { target: { value: 'Sweep B' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存更改' }));
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+    const savedRegistry = validateRegistry(onSave.mock.calls[0]![0]);
+    const saved = savedRegistry.tasks[0]!;
+
+    expect(saved.group).toBe('Sweep B');
+    // The rule is not converted: still the legacy desktop rule, enabled, with the same arm.
+    expect(JSON.stringify(saved.autoStart)).toBe(JSON.stringify(original.autoStart));
+    expect(saved.autoStart!.execution).toBeUndefined();
+    expect(saved.autoStart!.enabled).toBe(true);
+    expect(saved.autoStart!.gpuDeviceIds).toEqual(['GPU 0']);
+    expect(saved.autoStart!.armId).toBe(ORIGINAL_ARM_ID);
+    expect(saved.entryPaths).toEqual(['train.py', 'runs/set,a/train.py']);
+    expect(launchConfigHash(host, saved)).toBe(launchConfigHash(host, original));
+    const { group: _group, ...rest } = saved;
+    expect(JSON.stringify(rest)).toBe(JSON.stringify(original));
+
+    // Zero remote operations: reconciliation neither cancels, adopts nor replaces anything, and the
+    // controller still requires the explicit conversion before managing the rule on the server.
+    const transport = {
+      cancelServerWaits: vi.fn(),
+      cancelServerWait: vi.fn(),
+      refreshServerWaitGuard: vi.fn(),
+      resolveServerWaitGuard: vi.fn(),
+      restoreServerWait: vi.fn(),
+      getServerWait: vi.fn(),
+      ensureServerWait: vi.fn(),
+    };
+    const reconciled = await reconcileServerWaitsForRegistryChange(
+      validateRegistry(registry),
+      savedRegistry,
+      () => transport as unknown as Transport,
+      new AbortController().signal,
+      {},
+    );
+    expect(reconciled.pendingCancels).toEqual([]);
+    expect(reconciled.restores).toEqual([]);
+    expect(reconciled.transfers).toEqual([]);
+    expect(reconciled.registry.tasks[0]).toEqual(saved);
+    const controller = new AutoStartController({ clock: Date.now, registryProvider: async () => savedRegistry });
+    controller.synchronize(savedRegistry);
+    await controller.evaluate(
+      host,
+      saved,
+      {
+        hostId: host.hostId,
+        freshness: 'fresh',
+        observedAt: new Date().toISOString(),
+        phase: null,
+        connection: 'connected',
+        scanComplete: true,
+        hostBootId: 'boot-1',
+        errorCode: null,
+      },
+      transport as unknown as Transport,
+      new AbortController().signal,
+    );
+    for (const operation of Object.values(transport)) expect(operation).not.toHaveBeenCalled();
   });
 
   it('preserves untouched comma-containing paths verbatim in a mixed (label + group) edit', async () => {

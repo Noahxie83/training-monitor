@@ -6,6 +6,7 @@ import { TaskFleetTree, effectiveFleetViewMode, fleetTaskOrder, toggleKey } from
 import { CampaignCockpit } from './components/CampaignCockpit';
 import { BatchActionBar, BatchErrorBanner, BatchModalHost, BatchResultNotice } from './components/BatchActionBar';
 import { useCampaignWorkspace } from './hooks/useCampaignWorkspace';
+import { skippedAutoStartNotice } from './hooks/useRegistryMutation';
 import { useDeferredWhileBlocked } from './hooks/useDeferredWhileBlocked';
 import { useSelectionEscape } from './hooks/useSelectionEscape';
 import { existingGroupNames } from './utils/batch-registry';
@@ -28,7 +29,8 @@ interface PendingForceLocalAction {
   /** Waits this attempt cancelled on reachable hosts and could not restore. */
   unresolvedRestores: ReconcileTaskRef[];
   kind: 'autostart' | 'remove';
-  afterSave?: () => void;
+  /** Runs with the registry the backend persisted on the force-local retry. */
+  afterSave?: (saved: Registry) => void;
 }
 
 export function App() {
@@ -216,10 +218,14 @@ export function App() {
           : item,
       ),
     };
+    // A refused replacement keeps the previous arm: say so instead of reporting a silent success.
+    const reportSkipped = (saved: Registry) =>
+      mutation.setNotice(skippedAutoStartNotice(registry, nextRegistry, saved, { action: 'rearm', checkedIds: [], idleIds: [taskId] }));
     setAutoStartBusy(true);
     setAutoStartError(null);
+    mutation.setNotice(null);
     try {
-      await updateRegistry(nextRegistry);
+      reportSkipped(await updateRegistry(nextRegistry));
     } catch (reason) {
       const reconcile = parseHostUnreachableReconcileError(reason);
       if (reconcile) {
@@ -229,6 +235,7 @@ export function App() {
           taskCount: reconcile.taskCount,
           unresolvedRestores: labelReconcileTasks(reconcile.unresolvedRestores, nextRegistry, registry),
           kind: 'autostart',
+          afterSave: reportSkipped,
         });
       } else {
         setAutoStartError(reason instanceof Error ? reason.message : String(reason));
@@ -307,13 +314,13 @@ export function App() {
     setForceLocalBusy(true);
     setForceLocalError(null);
     try {
-      await updateRegistry(pendingForceLocal.registry, { forceLocal: true });
+      const saved = await updateRegistry(pendingForceLocal.registry, { forceLocal: true });
       const after = pendingForceLocal.afterSave;
       setPendingForceLocal(null);
       setAutoStartError(null);
       setTaskActionError(null);
       setRegistryError(null);
-      after?.();
+      after?.(saved);
     } catch (reason) {
       const msg = reason instanceof Error ? reason.message : String(reason);
       setForceLocalError(msg);
@@ -753,6 +760,7 @@ export function App() {
             onSave={updateRegistry}
             onReload={reloadRegistry}
             onSaveWarning={setTaskActionError}
+            onSaveNotice={mutation.setNotice}
             onSaved={(taskId, savedHostId) => {
               selectTask(taskId, savedHostId);
               setTaskEditor(null);

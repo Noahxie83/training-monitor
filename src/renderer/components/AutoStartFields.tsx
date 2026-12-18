@@ -62,6 +62,33 @@ export const AUTO_START_DEFAULTS = {
 
 export const AUTO_START_HELP = translate('zh-CN', 'autoStartForm.help');
 
+/** The editor's default idle cap: only this inherited value (or an unset cap) is lifted to 100%. */
+export const DEFAULT_IDLE_UTILIZATION_PERCENT = Number(AUTO_START_DEFAULTS.maxUtilizationPercent);
+
+/**
+ * Utilization cap a rule keeps on a genuine idle_cap -> free_memory transition, shared by the
+ * single-task editor and the batch planner: an unset or inherited default cap (<= 5%) is lifted
+ * to 100%, any explicit cap (e.g. 60%) is the user's choice and is kept. Never apply it to a rule
+ * that is already in free-memory mode.
+ */
+export function freeMemoryTransitionCap(priorCap: number | null | undefined): number {
+  return priorCap == null || !Number.isFinite(priorCap) || priorCap <= DEFAULT_IDLE_UTILIZATION_PERCENT ? 100 : priorCap;
+}
+
+/** Whether a stored rule already gates on free GPU memory (the editor's free-memory mode). */
+export function usesFreeMemoryThreshold(config: Pick<AutoStartConfig, 'minFreeMemoryMiB'> | null | undefined): boolean {
+  return !!config?.minFreeMemoryMiB && config.minFreeMemoryMiB > 0;
+}
+
+export interface AutoStartPayloadOptions {
+  /**
+   * The rule stored before this edit. When it is already in free-memory mode its hidden
+   * utilization cap is kept as is; otherwise saving in free-memory mode is a mode transition and
+   * `freeMemoryTransitionCap` applies.
+   */
+  prior?: Pick<AutoStartConfig, 'minFreeMemoryMiB'> | null;
+}
+
 const GPU_INDEX = /^(0|[1-9]\d{0,3})$/;
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 
@@ -209,6 +236,7 @@ export function buildAutoStartPayload(
   draft: AutoStartDraft,
   context: AutoStartContext,
   locale: Locale = 'zh-CN',
+  options: AutoStartPayloadOptions = {},
 ): { payload: AutoStartPayload | null; error: string | null } {
   const err = (key: string, params?: Record<string, string | number | null | undefined>) =>
     translate(locale, `autoStartForm.validation.${key}`, params);
@@ -220,7 +248,14 @@ export function buildAutoStartPayload(
   }
 
   const useFreeMem = draft.thresholdMode === 'free_mem' || (draft.thresholdMode === undefined && Number(draft.minFreeMemoryMiB ?? 0) > 0);
-  const utilizationText = useFreeMem ? '100' : draft.maxUtilizationPercent.trim();
+  const draftUtilizationText = draft.maxUtilizationPercent.trim();
+  // The cap is hidden in free-memory mode: a rule already in that mode keeps its stored cap (e.g. a
+  // batch-set 60%); only a genuine idle_cap -> free_memory transition applies the lift rule.
+  const utilizationText = !useFreeMem
+    ? draftUtilizationText
+    : usesFreeMemoryThreshold(options.prior) && draftUtilizationText !== ''
+      ? draftUtilizationText
+      : String(freeMemoryTransitionCap(draftUtilizationText === '' ? null : Number(draftUtilizationText)));
   const maxUtilizationPercent = Number(utilizationText);
   if (!utilizationText || !Number.isFinite(maxUtilizationPercent) || maxUtilizationPercent < 0 || maxUtilizationPercent > 100) {
     return { payload: null, error: err('maxUtil') };

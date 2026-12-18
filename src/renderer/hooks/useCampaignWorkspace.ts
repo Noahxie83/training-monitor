@@ -14,7 +14,7 @@ import type { QuickSelectPreset } from '../components/TaskFleetTree';
 import { buildBatchGroupRegistry, buildBatchRearmRegistry, snapshotLookup } from '../utils/batch-registry';
 import { applyAttentionDismissals, quickSelectTaskIds, recoveredFailureDismissals } from '../utils/campaign';
 import type { PreferencesUpdate } from './useMonitor';
-import { useRegistryMutation, type RegistryMutationController } from './useRegistryMutation';
+import { skippedAutoStartNotice, useRegistryMutation, type RegistryMutationController } from './useRegistryMutation';
 import { useTaskSelection, type TaskSelectionController } from './useTaskSelection';
 
 const ATTENTION_TICK_MS = 60_000;
@@ -223,7 +223,15 @@ export function useCampaignWorkspace(input: CampaignWorkspaceInput): CampaignWor
       if (!registry || taskIds.length === 0) return;
       const plan = buildBatchRearmRegistry(registry, taskIds, snapshotLookup(snapshot?.tasks), { includeRunning: false });
       if (plan.updatedIds.length === 0) return;
-      void mutation.mutate(plan.registry);
+      mutation.setNotice(null);
+      void mutation.mutate(plan.registry, {
+        baseRegistry: registry,
+        // A refused replacement keeps a task's previous arm: list it instead of reporting success.
+        onSuccess: (saved) =>
+          mutation.setNotice(
+            skippedAutoStartNotice(registry, plan.registry, saved, { action: 'rearm', checkedIds: [], idleIds: plan.updatedIds }),
+          ),
+      });
     },
     [registry, snapshot, mutation],
   );

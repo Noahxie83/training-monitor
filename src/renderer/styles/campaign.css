@@ -1253,6 +1253,11 @@ button.campaign-host-pill:hover {
   font-weight: 600;
 }
 
+/* A second skip list in the same notice (e.g. idle re-arms after running guard refreshes). */
+.batch-result-copy > .batch-result-subtitle {
+  margin-top: 6px;
+}
+
 /* Unrestored remote waits listed inside the force-local confirmation. */
 .reconcile-restores {
   display: flex;

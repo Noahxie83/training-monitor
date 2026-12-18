@@ -12,6 +12,10 @@ import { translate, type Locale } from '../i18n';
  *
  * `<JSON>` is `{ unresolvedRestores: { hostId, taskId, armId }[], unresolvedTransfers: { hostId,
  * taskId, previousArmId, nextArmId }[] }`. In-process errors carry the same lists as properties.
+ *
+ * A structured code is recognized only as the leading token once the transport prefixes are
+ * stripped (or as the error's declared code), and it decides the recovery action on its own: the
+ * JSON payload and any localized display text are never searched for another code.
  */
 
 export interface UnresolvedRestore {
@@ -70,17 +74,32 @@ export interface ReconcileFailureReport {
 }
 
 const MAX_ITEMS = 1024;
-const GUARD_RE = /(GUARD_TRANSFER_UNRESOLVED|GUARD_TRANSFER_ABORTED)(?::(\d+))?(?::(committed|aborted))?/;
-const HOST_RE = /HOST_UNREACHABLE_RECONCILE(?::(\d+))?/;
-const DETAILS_MARKER = '{"unresolved';
+/**
+ * Task references are opaque identifiers of up to 1024 code points: the bound `validateTaskId`
+ * applies to new IDs and to the registered (legacy) identities every registry read returns.
+ */
+const MAX_ID_CODE_POINTS = 1024;
+const MAX_ARM_CODE_POINTS = 128;
+/** Start of the JSON details object main appends (`{"unresolvedRestores":…,"unresolvedTransfers":…}`). */
+const DETAILS_MARKER = '{"unresolvedRestores":';
 
-function shortText(value: unknown, max = 1024): string | null {
-  return typeof value === 'string' && value.length > 0 && value.length <= max ? value : null;
+/** Structured codes, recognized only as the leading token of a message (after transport prefixes). */
+const STRUCTURED_CODES = ['GUARD_TRANSFER_UNRESOLVED', 'GUARD_TRANSFER_ABORTED', 'HOST_UNREACHABLE_RECONCILE'] as const;
+type StructuredCode = (typeof STRUCTURED_CODES)[number];
+
+/** Electron's `ipcRenderer.invoke` wrapper: `Error invoking remote method '<channel>': `. */
+const IPC_PREFIX_RE = /^Error invoking remote method '[^'\r\n]*': /;
+/** The stringified error name that follows it (`Error: <message>`). */
+const ERROR_NAME_PREFIX = 'Error: ';
+
+/** Non-empty string of at most `max` Unicode code points (not UTF-16 code units). */
+function shortText(value: unknown, max = MAX_ID_CODE_POINTS): string | null {
+  return typeof value === 'string' && value.length > 0 && Array.from(value).length <= max ? value : null;
 }
 
 function nestedArm(value: unknown): string | null {
   const task = (value as { task?: { autoStart?: { armId?: unknown } } } | null | undefined)?.task;
-  return shortText(task?.autoStart?.armId, 128);
+  return shortText(task?.autoStart?.armId, MAX_ARM_CODE_POINTS);
 }
 
 function normalizeRestores(value: unknown): UnresolvedRestore[] {
@@ -89,7 +108,7 @@ function normalizeRestores(value: unknown): UnresolvedRestore[] {
     const row = item as Record<string, unknown> | null;
     const hostId = shortText(row?.hostId);
     const taskId = shortText(row?.taskId);
-    return hostId && taskId ? [{ hostId, taskId, armId: shortText(row?.armId, 128) }] : [];
+    return hostId && taskId ? [{ hostId, taskId, armId: shortText(row?.armId, MAX_ARM_CODE_POINTS) }] : [];
   });
 }
 
@@ -103,8 +122,8 @@ function normalizeTransfers(value: unknown): UnresolvedTransfer[] {
     return [{
       hostId,
       taskId,
-      previousArmId: shortText(row?.previousArmId, 128) ?? nestedArm(row?.previous),
-      nextArmId: shortText(row?.nextArmId, 128) ?? nestedArm(row?.next),
+      previousArmId: shortText(row?.previousArmId, MAX_ARM_CODE_POINTS) ?? nestedArm(row?.previous),
+      nextArmId: shortText(row?.nextArmId, MAX_ARM_CODE_POINTS) ?? nestedArm(row?.next),
     }];
   });
 }
@@ -115,25 +134,98 @@ function messageOf(err: unknown): string {
   return typeof message === 'string' ? message : String(err);
 }
 
-/** Parses the JSON details object that starts at `start` (the rest of the message). */
-function detailsAt(message: string, start: number): ReconcileFailureLists | null {
-  const open = message.indexOf('{', start);
-  const close = message.lastIndexOf('}');
-  if (open < 0 || close < open) return null;
+/** Parses `text` as exactly one JSON details object; anything else yields `null`. */
+function parseDetails(text: string): ReconcileFailureLists | null {
   try {
-    const parsed = JSON.parse(message.slice(open, close + 1)) as Record<string, unknown>;
-    if (!parsed || typeof parsed !== 'object') return null;
+    const parsed = JSON.parse(text) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const record = parsed as Record<string, unknown>;
     return {
-      unresolvedRestores: normalizeRestores(parsed.unresolvedRestores),
-      unresolvedTransfers: normalizeTransfers(parsed.unresolvedTransfers),
+      unresolvedRestores: normalizeRestores(record.unresolvedRestores),
+      unresolvedTransfers: normalizeTransfers(record.unresolvedTransfers),
     };
   } catch {
     return null;
   }
 }
 
-/** Lists carried by the error object itself (in-process) or serialized after its message. */
-function failureLists(err: unknown, message: string, from: number): ReconcileFailureLists {
+/** Removes only the recognized transport wrappers: the Electron IPC prefix, then one `Error: `. */
+export function stripTransportPrefix(message: string): string {
+  let rest = message;
+  const ipc = IPC_PREFIX_RE.exec(rest);
+  if (ipc) rest = rest.slice(ipc[0].length);
+  if (rest.startsWith(ERROR_NAME_PREFIX)) rest = rest.slice(ERROR_NAME_PREFIX.length);
+  return rest;
+}
+
+/** A message whose leading token is a structured code, split into its header fields and payload. */
+interface StructuredFrame {
+  code: StructuredCode;
+  /** `<taskCount>` header field (`null` when absent). */
+  taskCount: number | null;
+  /** Guard frames only: the `committed|aborted` header field (`null` when absent). */
+  committed: boolean | null;
+  /** The trailing JSON payload (`null` when absent or not exactly one details object). */
+  details: ReconcileFailureLists | null;
+}
+
+/**
+ * Reads `<CODE>[:<taskCount>][:<committed|aborted>][:<JSON>]` anchored at the start of the message.
+ * The code is identified once; the header fields are read positionally and the payload is parsed
+ * as one JSON value, so text inside it (e.g. a task ID that contains another code) is never scanned.
+ */
+function parseStructuredFrame(message: string): StructuredFrame | null {
+  const text = stripTransportPrefix(message);
+  const code = STRUCTURED_CODES.find((candidate) => text === candidate || text.startsWith(`${candidate}:`));
+  if (!code) return null;
+  let rest = text.slice(code.length);
+  const field = (pattern: RegExp): string | null => {
+    const match = pattern.exec(rest);
+    if (!match) return null;
+    rest = rest.slice(match[0].length);
+    return match[1]!;
+  };
+  const count = field(/^:(\d{1,15})(?=:|$)/);
+  const state = code === 'HOST_UNREACHABLE_RECONCILE' ? null : field(/^:(committed|aborted)(?=:|$)/);
+  return {
+    code,
+    taskCount: count === null ? null : Number(count),
+    committed: state === null ? null : state === 'committed',
+    details: rest.startsWith(':{') ? parseDetails(rest.slice(1)) : null,
+  };
+}
+
+function isStructuredCode(value: string): value is StructuredCode {
+  return (STRUCTURED_CODES as readonly string[]).includes(value);
+}
+
+/** The code an error object declares itself (`errorCode`, `code`, or an attached report's code). */
+function declaredCode(err: unknown): string | null {
+  const obj = err as { errorCode?: unknown; code?: unknown; reconcileReport?: { code?: unknown } } | null;
+  if (!obj || typeof obj !== 'object') return null;
+  if (typeof obj.errorCode === 'string') return obj.errorCode;
+  if (typeof obj.code === 'string') return obj.code;
+  const reportCode = obj.reconcileReport && typeof obj.reconcileReport === 'object' ? obj.reconcileReport.code : undefined;
+  return typeof reportCode === 'string' ? reportCode : null;
+}
+
+/**
+ * The error's structured code, decided once: a declared code is authoritative (its message, which
+ * may be localized display text, only supplies header fields when it carries the same code);
+ * otherwise only the leading token of the transport-stripped message counts.
+ */
+function classify(err: unknown): { code: StructuredCode; frame: StructuredFrame | null } | null {
+  const frame = parseStructuredFrame(messageOf(err));
+  const declared = declaredCode(err);
+  if (declared !== null) {
+    if (!isStructuredCode(declared)) return null;
+    return { code: declared, frame: frame?.code === declared ? frame : null };
+  }
+  return frame ? { code: frame.code, frame } : null;
+}
+
+/** Lists carried by the error object itself (in-process) or by the frame's JSON payload. */
+function failureLists(err: unknown, frame: StructuredFrame | null): ReconcileFailureLists {
   const obj = err as { unresolvedRestores?: unknown; unresolvedTransfers?: unknown } | null;
   if (obj && typeof obj === 'object' && (Array.isArray(obj.unresolvedRestores) || Array.isArray(obj.unresolvedTransfers))) {
     return {
@@ -141,19 +233,12 @@ function failureLists(err: unknown, message: string, from: number): ReconcileFai
       unresolvedTransfers: normalizeTransfers(obj.unresolvedTransfers),
     };
   }
-  return detailsAt(message, from) ?? { unresolvedRestores: [], unresolvedTransfers: [] };
+  return frame?.details ?? { unresolvedRestores: [], unresolvedTransfers: [] };
 }
 
 function positiveCount(value: unknown, fallback: number): number {
   const count = Number(value);
   return Number.isSafeInteger(count) && count > 0 ? count : fallback;
-}
-
-function errorCode(err: unknown): string | null {
-  const obj = err as { errorCode?: unknown; code?: unknown } | null;
-  if (!obj || typeof obj !== 'object') return null;
-  if (typeof obj.errorCode === 'string') return obj.errorCode;
-  return typeof obj.code === 'string' ? obj.code : null;
 }
 
 /** `GUARD_TRANSFER_UNRESOLVED` / `GUARD_TRANSFER_ABORTED`, never to be shown as a safe skip. */
@@ -163,26 +248,14 @@ export function parseGuardTransferError(err: unknown): GuardTransferFailure | nu
   if (known && typeof known === 'object' && (known.code === 'GUARD_TRANSFER_UNRESOLVED' || known.code === 'GUARD_TRANSFER_ABORTED')) {
     return known;
   }
-  const message = messageOf(err);
-  const code = errorCode(err);
+  const found = classify(err);
+  if (!found || (found.code !== 'GUARD_TRANSFER_UNRESOLVED' && found.code !== 'GUARD_TRANSFER_ABORTED')) return null;
   const params = (err as { errorParams?: { taskCount?: unknown; committed?: unknown } } | null)?.errorParams;
-  if (code === 'GUARD_TRANSFER_UNRESOLVED' || code === 'GUARD_TRANSFER_ABORTED') {
-    const match = GUARD_RE.exec(message);
-    const lists = failureLists(err, message, match ? match.index + match[0].length : 0);
-    return {
-      code,
-      taskCount: positiveCount(params?.taskCount ?? match?.[2], Math.max(1, lists.unresolvedTransfers.length)),
-      committed: params?.committed === true || match?.[3] === 'committed',
-      ...lists,
-    };
-  }
-  const match = GUARD_RE.exec(message);
-  if (!match) return null;
-  const lists = failureLists(err, message, match.index + match[0].length);
+  const lists = failureLists(err, found.frame);
   return {
-    code: match[1] as GuardTransferErrorCode,
-    taskCount: positiveCount(match[2], Math.max(1, lists.unresolvedTransfers.length)),
-    committed: match[3] === 'committed',
+    code: found.code,
+    taskCount: positiveCount(params?.taskCount ?? found.frame?.taskCount, Math.max(1, lists.unresolvedTransfers.length)),
+    committed: typeof params?.committed === 'boolean' ? params.committed : found.frame?.committed === true,
     ...lists,
   };
 }
@@ -190,22 +263,12 @@ export function parseGuardTransferError(err: unknown): GuardTransferFailure | nu
 /** `HOST_UNREACHABLE_RECONCILE[:<count>[:<JSON>]]`, including its optional unresolved restores. */
 export function parseHostUnreachableFailure(err: unknown): HostUnreachableFailure | null {
   if (!err) return null;
-  const message = messageOf(err);
-  const code = errorCode(err);
-  const params = (err as { errorParams?: { taskCount?: unknown }; taskCount?: unknown } | null);
-  if (code === 'HOST_UNREACHABLE_RECONCILE') {
-    const match = HOST_RE.exec(message);
-    const lists = failureLists(err, message, match ? match.index + match[0].length : message.length);
-    return {
-      taskCount: positiveCount(params?.errorParams?.taskCount ?? params?.taskCount ?? match?.[1], 1),
-      unresolvedRestores: lists.unresolvedRestores,
-    };
-  }
-  const match = HOST_RE.exec(message);
-  if (!match) return null;
+  const found = classify(err);
+  if (found?.code !== 'HOST_UNREACHABLE_RECONCILE') return null;
+  const params = err as { errorParams?: { taskCount?: unknown }; taskCount?: unknown } | null;
   return {
-    taskCount: positiveCount(match[1], 1),
-    unresolvedRestores: failureLists(err, message, match.index + match[0].length).unresolvedRestores,
+    taskCount: positiveCount(params?.errorParams?.taskCount ?? params?.taskCount ?? found.frame?.taskCount, 1),
+    unresolvedRestores: failureLists(err, found.frame).unresolvedRestores,
   };
 }
 
@@ -213,8 +276,14 @@ export function parseHostUnreachableFailure(err: unknown): HostUnreachableFailur
 export function parseReconcileFailureLists(err: unknown): (ReconcileFailureLists & { reason: string }) | null {
   if (!err) return null;
   const message = messageOf(err);
-  const marker = message.indexOf(DETAILS_MARKER);
-  const lists = failureLists(err, message, marker < 0 ? message.length : marker);
+  // The details object is the message's suffix; its quotes are escaped inside JSON strings, so the
+  // last unescaped marker is where it starts.
+  const marker = message.lastIndexOf(DETAILS_MARKER);
+  const obj = err as { unresolvedRestores?: unknown; unresolvedTransfers?: unknown } | null;
+  const carried = obj && typeof obj === 'object' && (Array.isArray(obj.unresolvedRestores) || Array.isArray(obj.unresolvedTransfers));
+  const lists = carried
+    ? failureLists(err, null)
+    : (marker < 0 ? null : parseDetails(message.slice(marker))) ?? { unresolvedRestores: [], unresolvedTransfers: [] };
   if (lists.unresolvedRestores.length === 0 && lists.unresolvedTransfers.length === 0) return null;
   const reason = (marker < 0 ? message : message.slice(0, marker)).replace(/[:\s]+$/, '');
   return { ...lists, reason };
