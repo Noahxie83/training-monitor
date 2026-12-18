@@ -19,6 +19,23 @@ async function makeTempDir(prefix: string): Promise<string> {
 }
 
 describe('v1 -> v2 registry migration and config recovery', () => {
+  it('restores group preferences after a disk reload and another surface saves its bounds', async () => {
+    const dir = await makeTempDir('monitor-group-prefs-');
+    const store = createPreferencesStore(dir);
+    const group = { x: 30, y: 30, width: 1120, height: 760, isMaximized: true };
+    await store.save({
+      theme: 'system', sidebarViewMode: 'group', groupProgressModes: { 'Campaign 1': 'max' },
+      alerts: { groupCompletedNotification: false },
+    });
+    const gpu = { x: 20, y: 20, width: 980, height: 720 };
+    await store.saveWindowBounds('gpu', gpu);
+    await store.saveWindowBounds('group', group);
+    expect(await createPreferencesStore(dir).load()).toEqual({
+      theme: 'system', sidebarViewMode: 'group', groupProgressModes: { 'Campaign 1': 'max' },
+      windowBounds: { group, gpu }, alerts: { groupCompletedNotification: false },
+    });
+  });
+
   it('creates an empty neutral v2 default registry with no personal presets', async () => {
     const def = createDefaultRegistry();
     expect(def).toEqual({ version: 2, revision: 0, hosts: [], tasks: [] });

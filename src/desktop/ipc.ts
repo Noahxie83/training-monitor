@@ -16,6 +16,7 @@ import {
   validateDiscoveredWslDistros,
   validateExportLogsQuery,
   validateGpuSeriesQuery,
+  validateGroupId,
   validateLogPage,
   validateLogQuery,
   validateLogSearchPage,
@@ -24,6 +25,7 @@ import {
   validateMonitorSnapshot,
   validateMonitorUpdate,
   validatePreferences,
+  validateRecentAlerts,
   validateRegistry,
   validateWebhookChannelConfig,
 } from '../shared/validate';
@@ -37,6 +39,7 @@ const MAX_CONTENTS_SUBSCRIPTIONS = 8;
 
 interface MonitorWindows {
   openGpuWindow: (hostId?: string) => void;
+  openGroupWindow?: (groupId: string) => void;
   setActiveTask?: (taskId: string | null, source: WebContents) => void;
   clearAlerts?: (source: WebContents) => void;
   onPreferencesChanged?: (preferences: Preferences) => void;
@@ -69,6 +72,10 @@ export function registerMonitorIpc(api: MonitorApi, windows?: MonitorWindows): (
   };
   const handlers: [string, (event: IpcMainInvokeEvent, arg?: unknown) => unknown][] = [
     [CHANNELS.snapshot, async (event) => { assertSender(event); return validateMonitorSnapshot(await api.getSnapshot()); }],
+    [CHANNELS.recentAlerts, async (event) => {
+      assertSender(event);
+      return api.getRecentAlerts ? validateRecentAlerts(await api.getRecentAlerts()) : [];
+    }],
     [CHANNELS.subscribe, (event, arg) => {
       assertSender(event);
       if (!arg || typeof arg !== 'object' || Array.isArray(arg) || Object.keys(arg).some((key) => !['sessionId', 'subscriptionId'].includes(key))) throw new TypeError('INVALID_SUBSCRIPTION');
@@ -206,6 +213,12 @@ export function registerMonitorIpc(api: MonitorApi, windows?: MonitorWindows): (
       if (!windows) throw new Error('GPU_WINDOW_UNAVAILABLE');
       windows.openGpuWindow(arg as string | undefined);
     }],
+    [CHANNELS.openGroup, async (event, arg) => {
+      assertSender(event);
+      const groupId = validateGroupId(arg);
+      if (!windows?.openGroupWindow) throw new Error('GROUP_WINDOW_UNAVAILABLE');
+      windows.openGroupWindow(groupId);
+    }],
     [CHANNELS.activeTask, (event, arg) => {
       assertSender(event);
       if (arg !== null && (typeof arg !== 'string' || !arg || arg.length > 256)) throw new TypeError('INVALID_TASK_ID');
@@ -283,7 +296,7 @@ function assertSender(event: IpcMainEvent | IpcMainInvokeEvent): void {
   try {
     const actual = new URL(frame.url);
     const expected = rendererEntryUrl();
-    if (actual.protocol === expected.protocol) {
+    if (actual.protocol === expected.protocol && !actual.username && !actual.password && validSurfaceParameters(actual)) {
       if (expected.protocol === 'file:') {
         const actualPath = path.resolve(fileURLToPath(actual));
         const expectedPath = path.resolve(fileURLToPath(expected));
@@ -299,6 +312,23 @@ function assertSender(event: IpcMainEvent | IpcMainInvokeEvent): void {
     // Malformed and untrusted URLs are denied by the same guard.
   }
   throw new Error('UNAUTHORIZED_SENDER');
+}
+
+function validSurfaceParameters(url: URL): boolean {
+  if (!url.search) return true;
+  const params = url.searchParams;
+  const view = params.get('view');
+  if (params.getAll('view').length !== 1) return false;
+  if (view === 'group') {
+    const groupId = params.get('groupId');
+    return params.size === 2 && groupId !== null && groupId === validateGroupId(groupId) &&
+      url.search === '?' + new URLSearchParams({ view, groupId }).toString();
+  }
+  if (view === 'gpu') {
+    const hostId = params.get('hostId');
+    return params.size === 1 || (params.size === 2 && !!hostId && hostId.length <= 256);
+  }
+  return false;
 }
 
 export const monitorIpcChannels = CHANNELS;

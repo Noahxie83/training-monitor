@@ -10,7 +10,7 @@ import type { MonitorApi, MonitorSnapshot } from '../shared/api';
 import type { ConfigRecoveryNotice, Preferences } from '../shared/contracts';
 import { openStore } from '../store/client';
 import { createTransport, HostSessionPool } from '../transport/transport';
-import { configureDefaultSession, createGpuWindowManager, createWindow, createWindowGeometry } from './window';
+import { configureDefaultSession, createGpuWindowManager, createGroupWindowManager, createWindow, createWindowGeometry } from './window';
 import { registerMonitorIpc } from './ipc';
 import { runStoreCanary } from './runtime-canary';
 import { CHANNELS } from './channels';
@@ -175,9 +175,12 @@ function startDesktop(userData: string, isolated: boolean): void {
           if (preferences.alerts?.desktopNotifications === false) return;
           showDesktopAlert(alert, (taskId, hostId) => {
             const window = showMainWindow();
-            if (!taskId || !window) return;
-            const payload = hostId ? { taskId, hostId } : { taskId };
-            const deliver = () => { if (!window.isDestroyed()) window.webContents.send(CHANNELS.focusTask, payload); };
+            if (!window) return;
+            const groupId = (alert.kind === 'group_completed' || !taskId) ? alert.groupId : undefined;
+            if (!groupId && !taskId) return;
+            const channel = groupId ? CHANNELS.focusGroup : CHANNELS.focusTask;
+            const payload = groupId ? { groupId } : { taskId, hostId };
+            const deliver = () => { if (!window.isDestroyed()) window.webContents.send(channel, payload); };
             if (window.webContents.isLoadingMainFrame()) window.webContents.once('did-finish-load', deliver);
             else deliver();
           });
@@ -196,6 +199,7 @@ function startDesktop(userData: string, isolated: boolean): void {
     }
     geometry = createWindowGeometry(preferences.windowBounds, preferencesStore.saveWindowBounds);
     const gpuWindows = createGpuWindowManager(geometry);
+    const groupWindows = createGroupWindowManager(geometry);
     disposeSummary = api.subscribe((update) => {
       if (update.kind === 'alert' && update.alert.severity !== 'info') activeAlertCount += 1;
       if (update.kind === 'snapshot') {
@@ -221,6 +225,7 @@ function startDesktop(userData: string, isolated: boolean): void {
     });
     disposeIpc = registerMonitorIpc(api, {
       openGpuWindow: (hostId) => gpuWindows.open(hostId),
+      openGroupWindow: (groupId) => groupWindows.open(groupId),
       setActiveTask(taskId, source) {
         if (mainWindow?.webContents !== source) return;
         selectedTaskId = taskId;

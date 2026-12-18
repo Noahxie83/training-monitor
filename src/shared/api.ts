@@ -26,6 +26,8 @@ export interface MonitorSnapshot {
   sources: LogSourceSnapshot[];
 }
 
+export const RECENT_ALERT_LIMIT = 200;
+
 export type MonitorUpdate =
   | { kind: 'snapshot'; snapshot: MonitorSnapshot }
   | { kind: 'logs'; sourceId: string; events: LogEvent[] }
@@ -93,6 +95,7 @@ export interface ControlTaskRequest {
 
 export interface MonitorApi {
   getSnapshot(): Promise<MonitorSnapshot>;
+  getRecentAlerts?(): Promise<AlertEvent[]>;
   subscribe(listener: (update: MonitorUpdate) => void): () => void;
   requestRefresh(scope: { hostId?: string; taskId?: string }): Promise<void>;
   getLogs(query: LogQuery): Promise<LogPage>;
@@ -121,6 +124,7 @@ export const MONITOR_API_KEYS = [
   'getLogs',
   'getMetricSeries',
   'getPreferences',
+  'getRecentAlerts',
   'getRegistry',
   'getSnapshot',
   'requestRefresh',
@@ -151,10 +155,13 @@ export interface CopyCommandRequest {
 export interface DesktopApi {
   platform?: string;
   openGpuWindow(hostId?: string): Promise<void>;
+  openGroupWindow?(groupId: string): Promise<void>;
   clearAlerts?(): Promise<void>;
   setActiveTask?(taskId: string | null): Promise<void>;
   copyDiagnosticText?(text: string): Promise<void>;
   onGpuHostSelected(listener: (hostId: string) => void): () => void;
+  onGroupSelected?(listener: (groupId: string) => void): () => void;
+  onFocusGroup?(listener: (groupId: string) => void): () => void;
   onPreferencesChanged(listener: (preferences: Preferences) => void): () => void;
   onRegistryChanged(listener: (registry: Registry) => void): () => void;
   discoverSshHosts(): Promise<DiscoveredSshHost[]>;

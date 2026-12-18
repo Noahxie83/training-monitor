@@ -27,6 +27,7 @@ import uuid
 VERSION = 1
 FRAME_MAGIC = b"TMF1"
 MAX_REQUEST_BYTES = 2 * 1024 * 1024
+MAX_BATCH_CANCEL_ITEMS = 128
 MAX_SOURCE_BYTES = 4 * 1024 * 1024
 MAX_GPU_CSV_BYTES = 16 * 1024
 MAX_JOB_FILES = 256
@@ -1991,9 +1992,8 @@ def _reconcile_saved_attempt(record, state_root, launcher):
     return "started"
 
 
-def cancel_server_wait(request, launcher):
-    deadline = _monotonic() + MANAGER_BUDGET_SECONDS
-    common = _validate_manager_request(request)
+def _cancel_server_wait(common, launcher, deadline):
+    _remaining(deadline, 1)
     hosts, _tasks = _canonical_roots(
         launcher, common["hostAllowedRoots"], common["taskAllowedDirectories"])
     state_root = _state_directory(hosts[0], launcher, create=True, state_dir=common.get("stateDir"))
@@ -2028,6 +2028,48 @@ def cancel_server_wait(request, launcher):
         return _record_status(record)
     finally:
         _release_file_lock(control_fd)
+
+
+def cancel_server_wait(request, launcher):
+    common = _validate_manager_request(request)
+    return _cancel_server_wait(common, launcher, _monotonic() + MANAGER_BUDGET_SECONDS)
+
+
+def cancel_server_waits(request, launcher):
+    if (type(request.get("version")) is not int or request["version"] != VERSION
+            or request.get("sourceId") is not None):
+        raise _AgentError("INVALID_REQUEST")
+    _strict_string(request.get("requestId"))
+    items = request.get("items")
+    if not isinstance(items, list) or not 1 <= len(items) <= MAX_BATCH_CANCEL_ITEMS:
+        raise _AgentError("INVALID_REQUEST")
+
+    batch_deadline = _monotonic() + min(25, MANAGER_BUDGET_SECONDS + len(items) * 0.2)
+    results = []
+    for item in items:
+        item = item if isinstance(item, dict) else {}
+        task_id = item.get("taskId")
+        task_id = task_id if isinstance(task_id, str) and len(task_id) <= 1024 else ""
+        arm_id = item.get("armId")
+        arm_id = arm_id if isinstance(arm_id, str) and len(arm_id) <= 128 else ""
+        identity = {"armId": arm_id.encode("utf-8", "replace").decode("utf-8"), "configHash": item.get("configHash")}
+        try:
+            if item.get("op", "cancel_server_wait") != "cancel_server_wait":
+                raise _AgentError("INVALID_REQUEST")
+            common = _validate_manager_request({**item, "op": "cancel_server_wait"})
+            identity = common
+            # Give each item's control lock a bounded wait within the shared budget.
+            deadline = min(batch_deadline, _monotonic() + MANAGER_BUDGET_SECONDS)
+            result = _cancel_server_wait(common, launcher, deadline)
+        except _AgentError as exc:
+            result = _failure_payload(identity, exc)
+        except Exception as exc:
+            code = "STATE_DISK_SPACE_LOW" if _storage_exhausted(exc) else "AGENT_INTERNAL_ERROR"
+            result = _failure_payload(identity, _AgentError(code))
+        if result["state"] == "failed":
+            result["unconfirmed"] = True
+        results.append({"taskId": task_id.encode("utf-8", "replace").decode("utf-8"), **result})
+    return {"ok": True, "results": results}
 
 
 def _gpu_number(text):
@@ -3019,6 +3061,8 @@ def _dispatch(request, launcher):
         return get_server_wait(request, launcher)
     if operation == "cancel_server_wait":
         return cancel_server_wait(request, launcher)
+    if operation == "cancel_server_waits":
+        return cancel_server_waits(request, launcher)
     raise _AgentError("REQUEST_OP_UNSUPPORTED")
 
 
@@ -3063,7 +3107,7 @@ def _failure_payload(request, error):
 
 
 def _emit_frame(envelope):
-    payload = json.dumps(envelope, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    payload = json.dumps(envelope, separators=(",", ":"), ensure_ascii=False).encode("utf-8", "backslashreplace")
     sys.stdout.buffer.write(FRAME_MAGIC)
     sys.stdout.buffer.write(len(payload).to_bytes(4, "big"))
     sys.stdout.buffer.write(payload)
@@ -3075,7 +3119,9 @@ def _manager_main():
     try:
         request = _decode_request(REQUEST_B64)
         op = request.get("op")
-        if LAUNCHER_SOURCE_B64 == "__LAUNCHER_SOURCE_B64__" and op in {"get_server_wait", "cancel_server_wait", "ensure_server_wait"}:
+        if LAUNCHER_SOURCE_B64 == "__LAUNCHER_SOURCE_B64__" and op in {
+            "get_server_wait", "cancel_server_wait", "cancel_server_waits", "ensure_server_wait",
+        }:
             launcher = _lightweight_launcher()
         else:
             launcher = _load_launcher(LAUNCHER_SOURCE_B64)

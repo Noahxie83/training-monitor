@@ -1,5 +1,5 @@
 import type { HostRegistration, Registry, TaskRegistration } from '../shared/contracts';
-import type { ServerWaitResult, Transport } from '../transport/types';
+import { SERVER_WAIT_CANCEL_BATCH_LIMIT, type ServerWaitCancelItem, type ServerWaitResult, type Transport } from '../transport/types';
 import { launchConfigHash } from './controller';
 
 const CONFIRMED_SERVER_WAIT_STATES: ServerWaitResult['state'][] = ['cancelled', 'missing', 'started'];
@@ -32,14 +32,6 @@ function isServerWaitTask(task: TaskRegistration | undefined): boolean {
   return task?.autoStart?.enabled === true && task.autoStart.execution === 'server_tmux';
 }
 
-function hostById(registry: Registry, hostId: string | undefined): HostRegistration | undefined {
-  return registry.hosts.find(host => host.hostId === hostId);
-}
-
-function taskById(registry: Registry, taskId: string | undefined): TaskRegistration | undefined {
-  return registry.tasks.find(task => task.taskId === taskId);
-}
-
 function unreachableReconcileError(affectedTasks: PendingRemoteCancel[]): HostUnreachableReconcileError {
   const err = new Error(
     'HOST_UNREACHABLE_RECONCILE: 无法确认服务器取消等待，原规则仍可能运行，请重新连接后再修改。',
@@ -51,6 +43,46 @@ function unreachableReconcileError(affectedTasks: PendingRemoteCancel[]): HostUn
   return err;
 }
 
+function isConfirmed(result: ServerWaitResult | undefined, armId: string, configHash: string): boolean {
+  return !!result && !result.unconfirmed && result.armId === armId && result.configHash === configHash &&
+    CONFIRMED_SERVER_WAIT_STATES.includes(result.state);
+}
+
+async function cancelHostWaits(
+  transport: Transport,
+  tasks: ServerWaitCancelItem[],
+  signal: AbortSignal,
+): Promise<Map<string, ServerWaitResult>> {
+  const results = new Map<string, ServerWaitResult>();
+  if (transport.cancelServerWaits) {
+    for (let start = 0; start < tasks.length && !signal.aborted; start += SERVER_WAIT_CANCEL_BATCH_LIMIT) {
+      const batch = tasks.slice(start, start + SERVER_WAIT_CANCEL_BATCH_LIMIT);
+      try {
+        const replies = await transport.cancelServerWaits(batch, signal);
+        for (const [taskId, reply] of replies) {
+          if (batch.some(item => item.task.taskId === taskId)) results.set(taskId, reply);
+        }
+      } catch {
+        // Keep confirmations from the other batches on the same host.
+      }
+    }
+  } else if (transport.cancelServerWait) {
+    const concurrency = 2;
+    let nextIndex = 0;
+    await Promise.all(Array.from({ length: Math.min(concurrency, tasks.length) }, async () => {
+      while (!signal.aborted && nextIndex < tasks.length) {
+        const { task, configHash } = tasks[nextIndex++]!;
+        try {
+          results.set(task.taskId, await transport.cancelServerWait!(task, configHash, signal));
+        } catch {
+          // Continue the queue so all other attempts can still be confirmed.
+        }
+      }
+    }));
+  }
+  return results;
+}
+
 export async function cancelChangedServerWaits(
   current: Registry,
   next: Registry,
@@ -58,75 +90,55 @@ export async function cancelChangedServerWaits(
   signal: AbortSignal,
   options: CancelChangedServerWaitsOptions = {},
 ): Promise<{ pendingCancels: PendingRemoteCancel[] }> {
-  const changed = new Set<string>();
+  const oldHosts = new Map(current.hosts.map(host => [host.hostId, host]));
+  const nextHosts = new Map(next.hosts.map(host => [host.hostId, host]));
+  const nextTasks = new Map(next.tasks.map(task => [task.taskId, task]));
+  const changedByHost = new Map<HostRegistration, ServerWaitCancelItem[]>();
   for (const oldTask of current.tasks) {
-    const oldHost = hostById(current, oldTask.hostId);
+    const oldHost = oldHosts.get(oldTask.hostId);
     if (!isServerWaitTask(oldTask) || !oldHost || oldHost.target.kind !== 'ssh') continue;
 
-    const nextTask = taskById(next, oldTask.taskId);
-    const nextHost = hostById(next, nextTask?.hostId);
+    const nextTask = nextTasks.get(oldTask.taskId);
+    const nextHost = nextTask && nextHosts.get(nextTask.hostId);
+    const configHash = launchConfigHash(oldHost, oldTask);
     const requiresCancellation = !nextTask
       || !nextTask.enabled
       || !nextTask.autoStart?.enabled
       || !nextHost
       || !nextHost.enabled
-      || launchConfigHash(oldHost, oldTask) !== launchConfigHash(nextHost, nextTask);
-    if (requiresCancellation) changed.add(oldTask.taskId);
+      || configHash !== launchConfigHash(nextHost, nextTask);
+    if (requiresCancellation) {
+      const changed = changedByHost.get(oldHost) ?? [];
+      changed.push({ task: oldTask, configHash });
+      changedByHost.set(oldHost, changed);
+    }
   }
 
-  const pendingCancels: PendingRemoteCancel[] = [];
   const nowIso = new Date((options.now ?? Date.now)()).toISOString();
-
-  for (const taskId of changed) {
-    const oldTask = taskById(current, taskId)!;
-    const oldHost = hostById(current, oldTask.hostId)!;
-    const oldHash = launchConfigHash(oldHost, oldTask);
-    const pendingItem: PendingRemoteCancel = {
-      hostId: oldHost.hostId,
-      taskId: oldTask.taskId,
-      armId: oldTask.autoStart!.armId,
-      configHash: oldHash,
-      task: structuredClone(oldTask),
-      queuedAt: nowIso,
-      ...(oldHost.stateDir ? { stateDir: oldHost.stateDir } : {}),
-      hostAllowedRoots: [...oldHost.allowedRoots],
-    };
-
-    if (signal.aborted) {
-      pendingCancels.push(pendingItem);
-      if (options.forceLocal) {
-        await options.onPendingCancel?.(pendingItem);
-        continue;
-      }
-      throw unreachableReconcileError(pendingCancels);
-    }
-
-    let result: ServerWaitResult | null = null;
-    try {
-      const transport = await transportProvider(oldHost, current);
-      if (!transport.cancelServerWait) throw new Error('CANCEL_UNAVAILABLE');
-      result = await transport.cancelServerWait(oldTask, oldHash, signal);
-    } catch {
-      result = null;
-    }
-
-    const confirmed = !signal.aborted &&
-      result !== null &&
-      !result.unconfirmed &&
-      result.armId === oldTask.autoStart!.armId &&
-      result.configHash === oldHash &&
-      CONFIRMED_SERVER_WAIT_STATES.includes(result.state);
-
-    if (!confirmed) {
-      pendingCancels.push(pendingItem);
-      if (options.forceLocal) {
-        await options.onPendingCancel?.(pendingItem);
-      } else {
-        throw unreachableReconcileError(pendingCancels);
+  const byHost = await Promise.all([...changedByHost].map(async ([host, items]) => {
+    let results: Map<string, ServerWaitResult> | undefined;
+    if (!signal.aborted) {
+      try {
+        const transport = await transportProvider(host, current);
+        results = await cancelHostWaits(transport, items, signal);
+      } catch {
+        // Failure to open the host leaves all of its changed tasks unconfirmed.
       }
     }
+    return items.flatMap(({ task, configHash }): PendingRemoteCancel[] => {
+      const armId = task.autoStart!.armId;
+      if (isConfirmed(results?.get(task.taskId), armId, configHash)) return [];
+      return [{
+        hostId: host.hostId, taskId: task.taskId, armId, configHash, task: structuredClone(task), queuedAt: nowIso,
+        ...(host.stateDir ? { stateDir: host.stateDir } : {}), hostAllowedRoots: [...host.allowedRoots],
+      }];
+    });
+  }));
+  const pendingCancels = byHost.flat();
+  if (pendingCancels.length && !options.forceLocal) throw unreachableReconcileError(pendingCancels);
+  for (const item of pendingCancels) {
+    await options.onPendingCancel?.(item);
   }
-
   return { pendingCancels };
 }
 
@@ -153,12 +165,7 @@ export async function flushPendingRemoteCancels(
     }
     try {
       const result = await transport.cancelServerWait(item.task, item.configHash, signal, item);
-      const confirmed =
-        !result.unconfirmed &&
-        result.armId === item.armId &&
-        result.configHash === item.configHash &&
-        CONFIRMED_SERVER_WAIT_STATES.includes(result.state);
-      if (confirmed) {
+      if (isConfirmed(result, item.armId, item.configHash)) {
         flushed.push(item);
       } else {
         remaining.push(item);

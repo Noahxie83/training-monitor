@@ -1,14 +1,16 @@
 import { validateAutoStartConfig, validateAutoStartStatus } from './auto-start';
+import { RECENT_ALERT_LIMIT } from './api';
 import type {
   AlertEvent,
-  AlertEventKind,
   AlertPreferences,
+  AlertRuleKind,
   Bytes,
   CustomPatternConfig,
   DiscoveredProcess,
   DiscoveredSshHost,
   DiscoveredWslDistro,
   Freshness,
+  GroupProgressMode,
   GpuDeviceDetail,
   HostGpuSnapshot,
   HostSnapshot,
@@ -52,7 +54,7 @@ const PROGRESS_UNITS = ['step', 'epoch', 'token', 'sample', 'percent', 'complete
 const LIFECYCLES = ['running', 'queued', 'ready_not_training', 'completed', 'failed', 'stopped_unconfirmed', 'unconfirmed', 'not_observed', 'unknown'] as const;
 const ATTRIBUTION_CONFIDENCES = ['confirmed_process', 'inferred_tree', 'log_only', 'none'] as const;
 const LOG_FORMATS = ['generic', 'legacy_flow', 'legacy_score', 'legacy_reflow', 'flow', 'score', 'reflow', 'raw'] as const;
-const ALERT_KINDS: readonly AlertEventKind[] = [
+const ALERT_RULE_KINDS: readonly AlertRuleKind[] = [
   'cuda_oom',
   'process_crashed',
   'loss_nan_inf',
@@ -60,6 +62,8 @@ const ALERT_KINDS: readonly AlertEventKind[] = [
   'training_completed',
   'host_disconnected',
 ];
+const ALERT_EVENT_KINDS = [...ALERT_RULE_KINDS, 'group_completed'];
+const GROUP_PROGRESS_MODES = ['auto', 'sum', 'max', 'tasks'] as const;
 
 /**
  * Guards user-supplied regexes against excessive length, control characters,
@@ -114,6 +118,20 @@ function validTime(value: unknown): value is string | null {
   return year > 0 && month >= 1 && month <= 12 && day >= 1 && day <= monthDays[month - 1]! && hour <= 23 && minute <= 59 && second <= 59 && zoneHour <= 23 && zoneMinute <= 59;
 }
 function enumIs(value: unknown, allowed: readonly string[]): boolean { return typeof value === 'string' && allowed.includes(value); }
+
+function normalizeGroupId(value: unknown, code: string): string | undefined {
+  if (typeof value !== 'string' || CONTROL_CHARS.test(value)) throw new TypeError(code);
+  const trimmed = value.trim();
+  if (trimmed.length > 128 || /[\uD800-\uDFFF]/u.test(trimmed)) throw new TypeError(code);
+  return trimmed || undefined;
+}
+
+export function validateGroupId(value: unknown, code = 'INVALID_GROUP_ID'): string {
+  const groupId = normalizeGroupId(value, code);
+  if (groupId === undefined) throw new TypeError(code);
+  return groupId;
+}
+
 function isBoundedPreview(value: unknown): value is string | null {
   return value === null || (typeof value === 'string' && new TextEncoder().encode(value).byteLength <= EVENT_PREVIEW_BYTES);
 }
@@ -303,7 +321,7 @@ export function validateRegistry(value: unknown): Registry {
   const tasks = root.tasks.map((entry) => {
     const task = object(entry, 'INVALID_REGISTRY');
     exact(task, [
-      'taskId', 'hostId', 'label', 'enabled', 'algorithm', 'logFormat',
+      'taskId', 'hostId', 'label', 'enabled', 'group', 'algorithm', 'logFormat',
       'customPatterns', 'attributionMode', 'allowCrossUidScan', 'autoStart',
       'allowedDirectories', 'entryPaths', 'sources', 'checkpointDirectories',
     ], 'INVALID_REGISTRY');
@@ -346,7 +364,9 @@ export function validateRegistry(value: unknown): Registry {
       const autoStart = validateAutoStartConfig(task.autoStart, task as unknown as Registry['tasks'][number]);
       if (autoStart.enabled && autoStart.execution === 'server_tmux' && parentHost.target.kind !== 'ssh') throw new TypeError('AUTO_START_SSH_ONLY');
     }
-    return task;
+    const { group, ...registration } = task;
+    const normalizedGroup = group == null ? group : normalizeGroupId(group, 'INVALID_REGISTRY');
+    return normalizedGroup === undefined ? registration : { ...registration, group: normalizedGroup };
   });
   return { version: 2, revision: root.revision as number, hosts: hosts as unknown as Registry['hosts'], tasks: tasks as unknown as Registry['tasks'] };
 }
@@ -731,12 +751,18 @@ export function validateLogSearchPage(value: unknown): LogSearchPage {
 
 export function validateAlertEvent(value: unknown): AlertEvent {
   const a = object(value, 'INVALID_ALERT');
-  exact(a, ['alertId', 'kind', 'taskId', 'hostId', 'severity', 'title', 'message', 'observedAt', 'details'], 'INVALID_ALERT');
+  exact(a, ['alertId', 'kind', 'taskId', 'hostId', 'groupId', 'hostIds', 'severity', 'title', 'message', 'observedAt', 'details'], 'INVALID_ALERT');
   if (
-    !string(a.alertId) || !enumIs(a.kind, ALERT_KINDS) || !nullableString(a.taskId) ||
+    !string(a.alertId) || !enumIs(a.kind, ALERT_EVENT_KINDS) || !nullableString(a.taskId) ||
     !string(a.hostId) || !enumIs(a.severity, ['info', 'warning', 'critical']) ||
     !string(a.title) || !string(a.message) || !validTime(a.observedAt) || a.observedAt === null
   ) {
+    throw new TypeError('INVALID_ALERT');
+  }
+  if (a.hostIds !== undefined && (
+    !Array.isArray(a.hostIds) || a.hostIds.length === 0 ||
+    [...a.hostIds].some((id) => !string(id) || id.length > 256 || CONTROL_CHARS.test(id))
+  )) {
     throw new TypeError('INVALID_ALERT');
   }
   if (a.details !== undefined) {
@@ -747,7 +773,13 @@ export function validateAlertEvent(value: unknown): AlertEvent {
       }
     }
   }
-  return a as unknown as AlertEvent;
+  const alert = a as unknown as AlertEvent;
+  return a.groupId === undefined ? alert : { ...alert, groupId: validateGroupId(a.groupId, 'INVALID_ALERT') };
+}
+
+export function validateRecentAlerts(value: unknown): AlertEvent[] {
+  if (!Array.isArray(value) || value.length > RECENT_ALERT_LIMIT) throw new TypeError('INVALID_ALERTS');
+  return Array.from(value, validateAlertEvent);
 }
 
 export function validateMonitorUpdate(value: unknown): MonitorUpdate {
@@ -785,7 +817,7 @@ export function validateWebhookChannelConfig(value: unknown, code = 'INVALID_PRE
 
 function validateAlertPreferences(value: unknown): AlertPreferences {
   const a = object(value, 'INVALID_PREFERENCES');
-  exact(a, ['desktopNotifications', 'stallThresholdMinutes', 'hostDisconnectThresholdSeconds', 'cooldownSeconds', 'enabledKinds', 'webhooks'], 'INVALID_PREFERENCES');
+  exact(a, ['desktopNotifications', 'stallThresholdMinutes', 'hostDisconnectThresholdSeconds', 'cooldownSeconds', 'enabledKinds', 'groupCompletedNotification', 'webhooks'], 'INVALID_PREFERENCES');
   const result: AlertPreferences = {};
   if (a.desktopNotifications !== undefined) {
     if (typeof a.desktopNotifications !== 'boolean') throw new TypeError('INVALID_PREFERENCES');
@@ -810,10 +842,14 @@ function validateAlertPreferences(value: unknown): AlertPreferences {
     result.cooldownSeconds = a.cooldownSeconds;
   }
   if (a.enabledKinds !== undefined) {
-    if (!Array.isArray(a.enabledKinds) || a.enabledKinds.some((k) => !enumIs(k, ALERT_KINDS))) {
+    if (!Array.isArray(a.enabledKinds) || a.enabledKinds.some((k) => !enumIs(k, ALERT_RULE_KINDS))) {
       throw new TypeError('INVALID_PREFERENCES');
     }
-    result.enabledKinds = [...new Set(a.enabledKinds as AlertEventKind[])];
+    result.enabledKinds = [...new Set(a.enabledKinds as AlertRuleKind[])];
+  }
+  if (a.groupCompletedNotification !== undefined) {
+    if (typeof a.groupCompletedNotification !== 'boolean') throw new TypeError('INVALID_PREFERENCES');
+    result.groupCompletedNotification = a.groupCompletedNotification;
   }
   if (a.webhooks !== undefined) {
     if (!Array.isArray(a.webhooks) || a.webhooks.length > 16) throw new TypeError('INVALID_PREFERENCES');
@@ -845,21 +881,37 @@ function validateWindowBounds(value: unknown): WindowBounds {
 
 export function validatePreferences(value: unknown): Preferences {
   const p = object(value, 'INVALID_PREFERENCES');
-  exact(p, ['theme', 'locale', 'minimizeToTrayOnClose', 'launchAtLogin', 'windowBounds', 'alerts'], 'INVALID_PREFERENCES');
+  exact(p, ['theme', 'locale', 'minimizeToTrayOnClose', 'launchAtLogin', 'windowBounds', 'sidebarViewMode', 'groupProgressModes', 'alerts'], 'INVALID_PREFERENCES');
   if (!enumIs(p.theme, ['system', 'light', 'dark'])) throw new TypeError('INVALID_PREFERENCES');
   if (p.locale !== undefined && !enumIs(p.locale, ['zh-CN', 'en-US'])) throw new TypeError('INVALID_PREFERENCES');
   if (p.minimizeToTrayOnClose !== undefined && typeof p.minimizeToTrayOnClose !== 'boolean') throw new TypeError('INVALID_PREFERENCES');
   if (p.launchAtLogin !== undefined && typeof p.launchAtLogin !== 'boolean') throw new TypeError('INVALID_PREFERENCES');
+  if (p.sidebarViewMode !== undefined && p.sidebarViewMode !== 'host' && p.sidebarViewMode !== 'group') throw new TypeError('INVALID_PREFERENCES');
   const result: Preferences = { theme: p.theme as Preferences['theme'] };
   if (p.locale !== undefined) result.locale = p.locale as Preferences['locale'];
   if (p.minimizeToTrayOnClose !== undefined) result.minimizeToTrayOnClose = p.minimizeToTrayOnClose;
   if (p.launchAtLogin !== undefined) result.launchAtLogin = p.launchAtLogin;
+  if (p.sidebarViewMode !== undefined) result.sidebarViewMode = p.sidebarViewMode;
+  if (p.groupProgressModes !== undefined) {
+    const modes = object(p.groupProgressModes, 'INVALID_PREFERENCES');
+    const prototype = Object.getPrototypeOf(modes);
+    if (prototype !== null && prototype !== Object.prototype) throw new TypeError('INVALID_PREFERENCES');
+    const validated: Record<string, GroupProgressMode> = Object.create(null);
+    for (const [groupId, mode] of Object.entries(modes)) {
+      if (validateGroupId(groupId, 'INVALID_PREFERENCES') !== groupId || !enumIs(mode, GROUP_PROGRESS_MODES)) {
+        throw new TypeError('INVALID_PREFERENCES');
+      }
+      validated[groupId] = mode as GroupProgressMode;
+    }
+    result.groupProgressModes = validated;
+  }
   if (p.windowBounds !== undefined) {
     const bounds = object(p.windowBounds, 'INVALID_PREFERENCES');
-    exact(bounds, ['main', 'gpu'], 'INVALID_PREFERENCES');
+    exact(bounds, ['main', 'gpu', 'group'], 'INVALID_PREFERENCES');
     result.windowBounds = {
       ...(bounds.main === undefined ? {} : { main: validateWindowBounds(bounds.main) }),
       ...(bounds.gpu === undefined ? {} : { gpu: validateWindowBounds(bounds.gpu) }),
+      ...(bounds.group === undefined ? {} : { group: validateWindowBounds(bounds.group) }),
     };
   }
   if (p.alerts !== undefined) result.alerts = validateAlertPreferences(p.alerts);

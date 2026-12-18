@@ -32,7 +32,7 @@ test('opens a local demo window with only the frozen preload API', async () => {
   expect(await page.evaluate(() => 'ipcRenderer' in window)).toBe(false);
   expect(await page.evaluate(() => Object.keys(window.monitor).sort())).toEqual([
     'cancelRequest', 'controlTask', 'copyRegisteredPath', 'discoverProcesses', 'exportLogs',
-    'getGpuSeries', 'getLogs', 'getMetricSeries', 'getPreferences', 'getRegistry', 'getSnapshot',
+    'getGpuSeries', 'getLogs', 'getMetricSeries', 'getPreferences', 'getRecentAlerts', 'getRegistry', 'getSnapshot',
     'requestRefresh', 'savePreferences', 'saveRegistry', 'searchLogs', 'subscribe', 'testWebhook',
   ]);
   expect(await page.evaluate(() => window.monitor.getSnapshot().then((s) => s.demo))).toBe(true);

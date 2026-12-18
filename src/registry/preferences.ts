@@ -10,7 +10,7 @@ export type PreferencesStoreOptions = ConfigRecoveryOptions;
 export interface PreferencesStore {
   load(): Promise<Preferences>;
   save(value: Preferences): Promise<Preferences>;
-  saveWindowBounds(kind: 'main' | 'gpu', bounds: WindowBounds): Promise<void>;
+  saveWindowBounds(kind: keyof NonNullable<Preferences['windowBounds']>, bounds: WindowBounds): Promise<void>;
   flush(): Promise<void>;
   getRecoveryNotice(): ConfigRecoveryNotice | null;
 }
@@ -60,11 +60,25 @@ export function migratePreferences(raw: unknown): Preferences {
   if (typeof row.launchAtLogin === 'boolean') {
     migrated.launchAtLogin = row.launchAtLogin;
   }
+  if (row.sidebarViewMode === 'host' || row.sidebarViewMode === 'group') {
+    migrated.sidebarViewMode = row.sidebarViewMode;
+  }
+  if (row.groupProgressModes !== undefined) {
+    try {
+      const { groupProgressModes } = validatePreferences({ theme, groupProgressModes: row.groupProgressModes });
+      if (groupProgressModes) migrated.groupProgressModes = groupProgressModes;
+    } catch {
+      // Retain other preferences if the group's display settings are malformed.
+    }
+  }
   if (row.windowBounds && typeof row.windowBounds === 'object' && !Array.isArray(row.windowBounds)) {
     const nested = row.windowBounds as Record<string, unknown>;
     const main = parseWindowBounds(nested.main) ?? parseWindowBounds(nested);
     const gpu = parseWindowBounds(nested.gpu);
-    if (main || gpu) migrated.windowBounds = { ...(main ? { main } : {}), ...(gpu ? { gpu } : {}) };
+    const group = parseWindowBounds(nested.group);
+    if (main || gpu || group) {
+      migrated.windowBounds = { ...(main ? { main } : {}), ...(gpu ? { gpu } : {}), ...(group ? { group } : {}) };
+    }
   }
   if (row.alerts && typeof row.alerts === 'object' && !Array.isArray(row.alerts)) {
     try {

@@ -2,8 +2,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { launchConfigHash } from '../../src/launch/controller';
 import { cancelChangedServerWaits } from '../../src/launch/reconcile';
 import { autoRegistry } from './auto-start.test';
-import type { Registry } from '../../src/shared/contracts';
-import type { ServerWaitResult, Transport } from '../../src/transport/types';
+import type { Registry, TaskRegistration } from '../../src/shared/contracts';
+import type { ServerWaitCancelItem, ServerWaitResult, Transport } from '../../src/transport/types';
 
 const controllerSignal = new AbortController().signal;
 
@@ -43,6 +43,64 @@ async function reconcile(current: Registry, next: Registry) {
 afterEach(() => { vi.restoreAllMocks(); });
 
 describe('changed server wait reconciliation', () => {
+  it('batches each host in parallel and reports or queues every unconfirmed task', async () => {
+    const current = serverRegistry();
+    const baseTask = current.tasks[0]!;
+    const baseHost = current.hosts[0]!;
+    current.hosts = Array.from({ length: 3 }, (_, index) => ({
+      ...baseHost, hostId: `host-${index}`, target: { kind: 'ssh' as const, alias: `remote-${index}` },
+    }));
+    current.tasks = current.hosts.flatMap((host, hostIndex) =>
+      Array.from({ length: [4, 2, 1][hostIndex]! }, (_, index) => ({
+        ...baseTask, hostId: host.hostId, taskId: `worker-${hostIndex}-${index}`,
+      })));
+    const next = { ...current, tasks: [] };
+    const calls: string[] = [];
+    let unblock: () => void;
+    const concurrentHosts = new Promise<void>(resolve => { unblock = resolve; });
+    const provider = async (host: Registry['hosts'][number]): Promise<Transport> => ({
+      cancelServerWaits: async (items: ServerWaitCancelItem[]) => {
+        calls.push(host.hostId);
+        if (calls.length >= 3) unblock();
+        await concurrentHosts;
+        if (host.hostId !== 'host-0') throw new Error('HOST_OFFLINE');
+        expect(items.map(item => item.task.taskId)).toEqual(['worker-0-0', 'worker-0-1', 'worker-0-2', 'worker-0-3']);
+        return new Map(items.map(({ task, configHash }) => [task.taskId, cancelled(task.taskId, task.autoStart!.armId, configHash)]));
+      },
+    } as unknown as Transport);
+    const affectedIds = ['worker-1-0', 'worker-1-1', 'worker-2-0'];
+    await expect(cancelChangedServerWaits(current, next, provider, controllerSignal)).rejects.toMatchObject({
+      code: 'HOST_UNREACHABLE_RECONCILE',
+      errorParams: { taskCount: 3 },
+      affectedTasks: affectedIds.map(taskId => expect.objectContaining({ taskId })),
+    });
+    expect(calls).toEqual(['host-0', 'host-1', 'host-2']);
+    const queued = vi.fn();
+    const result = await cancelChangedServerWaits(current, next, provider, controllerSignal, { forceLocal: true, onPendingCancel: queued });
+    expect(result.pendingCancels.map(item => item.taskId)).toEqual(affectedIds);
+    expect(queued.mock.calls.map(([item]) => item.taskId)).toEqual(affectedIds);
+  });
+
+  it('uses two fallback workers per host and preserves individual confirmations', async () => {
+    const current = serverRegistry();
+    current.tasks = Array.from({ length: 5 }, (_, index) => ({ ...current.tasks[0]!, taskId: `worker-${index}` }));
+    const next = { ...current, tasks: [] };
+    let active = 0;
+    let peak = 0;
+    const transport = {
+      cancelServerWait: async (task: TaskRegistration, hash: string) => {
+        peak = Math.max(peak, ++active);
+        await Promise.resolve();
+        active--;
+        if (task.taskId === 'worker-1') throw new Error('CANCEL_FAILED');
+        return cancelled(task.taskId, task.autoStart!.armId, hash);
+      },
+    } as unknown as Transport;
+    const result = await cancelChangedServerWaits(current, next, () => transport, controllerSignal, { forceLocal: true });
+    expect(peak).toBe(2);
+    expect(result.pendingCancels.map(item => item.taskId)).toEqual(['worker-1']);
+  });
+
   it('cancels once when a server wait task is disabled', async () => {
     const current = serverRegistry();
     const next = structuredClone(current);

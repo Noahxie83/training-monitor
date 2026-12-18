@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import type {
-  AlertEventKind,
   AlertPreferences,
+  AlertRuleKind,
   DiscoveredSshHost,
   DiscoveredWslDistro,
   HostKind,
@@ -57,7 +57,7 @@ const EMPTY_TARGET_FORM: TargetFormState = {
   pythonPath: '',
 };
 
-const ALL_ALERT_KINDS: AlertEventKind[] = [
+const ALL_ALERT_KINDS: AlertRuleKind[] = [
   'cuda_oom',
   'process_crashed',
   'loss_nan_inf',
@@ -1016,7 +1016,7 @@ export function SettingsModal({
   const displayError = validationError || internalError || externalError || themeError;
   const activeLocale: Locale = preferences.locale === 'en-US' ? 'en-US' : 'zh-CN';
 
-  const alertRuleLabels: Record<AlertEventKind, string> = {
+  const alertRuleLabels: Record<AlertRuleKind, string> = {
     cuda_oom: t('settings.alertRuleCudaOom'),
     process_crashed: t('settings.alertRuleCrash'),
     loss_nan_inf: t('settings.alertRuleNan'),

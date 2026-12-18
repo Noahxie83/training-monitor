@@ -92,11 +92,16 @@ export interface ProductionMonitorOptions {
 }
 
 export interface ProductionMonitorApi extends MonitorApi {
+  getRecentAlerts(): Promise<AlertEvent[]>;
   start(): Promise<void>;
   stop(): Promise<void>;
   setCollectionPaused(paused: boolean): void;
   /** Diagnostic helper for verifying host epoch rotation on reconnect/reboot. */
   getHostEpoch?(hostId: string): string | null;
+}
+
+function taskMonitoringPolicy({ group: _group, ...task }: TaskRegistration): TaskRegistration {
+  return task;
 }
 
 const HOST_PROBE_INTERVAL_MS = 5_000;
@@ -535,6 +540,7 @@ class ProductionMonitor implements ProductionMonitorApi {
   private stopped = false;
   private collectionPaused = false;
   private preferences: Preferences = { theme: 'system' };
+  private alertRegistryRevision = -1;
 
   private readonly autoStart: AutoStartController;
   private readonly alertEngine: AlertEngine;
@@ -576,11 +582,13 @@ class ProductionMonitor implements ProductionMonitorApi {
     for (const task of snapshot.tasks) this.previousTasks.set(task.taskId, task);
     for (const task of registry.tasks) {
       this.taskRegistrations.set(task.taskId, {
-        signature: JSON.stringify(task),
+        signature: JSON.stringify(taskMonitoringPolicy(task)),
         sourceIds: task.sources.map((s) => s.sourceId),
       });
     }
     if (this.options.preferencesProvider) this.preferences = await this.options.preferencesProvider();
+    this.alertRegistryRevision = registry.revision;
+    this.alertEngine.evaluateGroups(snapshot, registry);
     this.syncHostSchedules(registry);
     if (!this.collectionPaused) this.scheduler.start();
   }
@@ -671,6 +679,7 @@ class ProductionMonitor implements ProductionMonitorApi {
   }
 
   getLogs(query: LogQuery): Promise<LogPage> { return this.options.store.getLogs(query); }
+  async getRecentAlerts(): Promise<AlertEvent[]> { return this.alertEngine.getRecentAlerts(); }
   searchLogs(query: LogSearchRequest): Promise<LogSearchPage> { return this.options.store.searchLogs(query); }
   cancelRequest(requestId: string): Promise<void> { return this.options.store.cancelRequest(requestId); }
 
@@ -1154,7 +1163,7 @@ class ProductionMonitor implements ProductionMonitorApi {
     const current = new Map(registry.tasks.map((task) => [task.taskId, task]));
     for (const [taskId, meta] of this.taskRegistrations) {
       const task = current.get(taskId);
-      if (!task || JSON.stringify(task) !== meta.signature) {
+      if (!task || JSON.stringify(taskMonitoringPolicy(task)) !== meta.signature) {
         this.taskRegistrations.delete(taskId);
         this.previousTasks.delete(taskId);
         this.previousCheckpoints.delete(taskId);
@@ -1165,7 +1174,7 @@ class ProductionMonitor implements ProductionMonitorApi {
       }
     }
     for (const task of registry.tasks) {
-      const signature = JSON.stringify(task);
+      const signature = JSON.stringify(taskMonitoringPolicy(task));
       if (!this.taskRegistrations.has(task.taskId)) {
         this.taskRegistrations.set(task.taskId, {
           signature,
@@ -1222,7 +1231,7 @@ class ProductionMonitor implements ProductionMonitorApi {
         const bindingState = interruptBindingObservation(this.bindings.get(task.taskId) ?? this.initialBinding(task.taskId));
         this.bindings.set(task.taskId, bindingState);
         const projected = projectTask(prior, {
-          task,
+          task: taskMonitoringPolicy(task),
           taskObservation,
           hostObservation: disconnected,
           observedAt: iso(this.options.clock()),
@@ -1274,7 +1283,7 @@ class ProductionMonitor implements ProductionMonitorApi {
       const taskObservation = batchTaskObservations?.get(task.taskId)
         ?? await transport.probeTask(task, this.abort.signal);
       this.lastTaskObservation.set(task.taskId, taskObservation);
-      await this.collectTask(transport, task, host.target.kind, hostObservation, taskObservation);
+      await this.collectTask(transport, task, host.target.kind, hostObservation, taskObservation, registry);
       if (!pendingCancels.some((item) => item.hostId === host.hostId && item.taskId === task.taskId)) {
         await this.autoStart.evaluate(host, task, hostObservation, transport, this.abort.signal, { force: manual });
       }
@@ -1337,6 +1346,7 @@ class ProductionMonitor implements ProductionMonitorApi {
     hostKind: HostRegistration['target']['kind'],
     hostObservation: HostObservation,
     taskObservation: TaskObservation,
+    registry: Registry,
   ): Promise<void> {
     let observedAt = iso(this.options.clock());
     let bindingState = this.bindings.get(task.taskId) ?? this.initialBinding(task.taskId);
@@ -1380,7 +1390,6 @@ class ProductionMonitor implements ProductionMonitorApi {
       const rotated = cursor.generation !== initialCursor.generation;
       if (rotated) logCache.tails.set(source.sourceId, await this.readLogTail(task.taskId, source.sourceId));
       const sourceEvents = result.batches.flatMap((batch) => batch.events);
-      if (sourceEvents.length > 0) newlyCommittedEvents.push(...sourceEvents);
       await this.publishCommittedLogs(source.sourceId, cursor.generation, sourceEvents);
       sourceGenerations[source.sourceId] = cursor.generation;
       sourceStates[source.sourceId] = {
@@ -1396,14 +1405,12 @@ class ProductionMonitor implements ProductionMonitorApi {
         }
         bindingState = this.applyBindings(task, taskObservation, bindingState, batch.ingestedAt, logCache, batch.events);
         for (const event of batch.events) {
-          bindingState = ingestCompleteRecord(event, bindingState).state;
+          const ingested = ingestCompleteRecord(event, bindingState);
+          bindingState = ingested.state;
+          newlyCommittedEvents.push(ingested.event);
         }
       }
       this.bindings.set(task.taskId, bindingState);
-    }
-
-    if (newlyCommittedEvents.length > 0) {
-      this.alertEngine.inspectLogEvents(task.hostId, task.taskId, newlyCommittedEvents);
     }
 
     observedAt = iso(this.options.clock());
@@ -1424,7 +1431,7 @@ class ProductionMonitor implements ProductionMonitorApi {
           { sourceId: source.sourceId, generation, fileIdentity: { ...observed.fileIdentity },
             eofBytes: observed.eofBytes, observedAt: observed.observedAt },
         ] };
-        bindingState = ingestStructuredBaselineRead(bindingState, task, { ...taskObservation, observedAt }, {
+        bindingState = ingestStructuredBaselineRead(bindingState, taskMonitoringPolicy(task), { ...taskObservation, observedAt }, {
           evidenceId: 'status-read:' + source.sourceId + ':' + observed.observedAt,
           sourceId: source.sourceId, generation, fileIdentity: { ...observed.fileIdentity },
           observedAt: observed.observedAt, startOffset: '0', endOffset: observed.eofBytes,
@@ -1471,7 +1478,7 @@ class ProductionMonitor implements ProductionMonitorApi {
     const procMetrics = processCpuRssMetrics(task, taskObservation, observedAt);
 
     let projected = projectTask(prior, {
-      task,
+      task: taskMonitoringPolicy(task),
       taskObservation,
       hostObservation,
       observedAt,
@@ -1487,12 +1494,15 @@ class ProductionMonitor implements ProductionMonitorApi {
     projected = projectStatusRecord(projected, task, hostObservation, taskObservation, prior);
     projected = withTaskGpu(projected, prior, task, taskObservation, observedAt);
     const snapshot = this.storeSnapshotFor(projected, task);
+    if (newlyCommittedEvents.length > 0) {
+      this.alertEngine.inspectLogEvents(task.hostId, task.taskId, newlyCommittedEvents, snapshot);
+    }
     await this.save(task, hostKind, hostObservation, taskObservation, snapshot, sourceGenerations, sourceStates);
     const metricRows = extractMetricSampleRows(snapshot, observedAt);
     if (metricRows.length > 0) {
       await this.options.store.saveMetricSamples?.(metricRows).catch(() => undefined);
     }
-    this.alertEngine.inspectTaskSnapshot(prior, snapshot, tailLogLines.length > 0 ? tailLogLines : undefined);
+    this.alertEngine.inspectTaskSnapshot(prior, snapshot, tailLogLines.length > 0 ? tailLogLines : undefined, registry);
   }
 
   private applyBindings(
@@ -1518,7 +1528,7 @@ class ProductionMonitor implements ProductionMonitorApi {
     if (!observerEpoch) return state;
     const { outputSamples } = this.sampleLogOutputs(task, taskObservation, logCache, committedEvents, state.completeRecords);
     return updateBindings(state, {
-      task,
+      task: taskMonitoringPolicy(task),
       taskId: task.taskId,
       hostId: task.hostId,
       observerEpoch,
@@ -1860,8 +1870,13 @@ class ProductionMonitor implements ProductionMonitorApi {
   }
 
   private async publishSnapshot(registry: Registry): Promise<void> {
-    if (this.listeners.size === 0 || this.stopped) return;
+    if (this.stopped) return;
     const snapshot = this.snapshotWithHostStates(projectRegistrySnapshot(await this.options.store.getSnapshot(), registry), registry);
+    if (this.stopped) return;
+    if (this.alertRegistryRevision <= registry.revision) {
+      this.alertRegistryRevision = registry.revision;
+      this.alertEngine.evaluateGroups(snapshot, registry);
+    }
     const update: MonitorUpdate = { kind: 'snapshot', snapshot };
     for (const listener of [...this.listeners]) listener(structuredClone(update));
   }

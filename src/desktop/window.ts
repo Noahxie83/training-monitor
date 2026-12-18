@@ -3,6 +3,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { dirname } from 'node:path';
 import type { Preferences, WindowBounds } from '../shared/contracts';
+import { validateGroupId } from '../shared/validate';
 import { CHANNELS } from './channels';
 
 const __dirname = dirname(__filename);
@@ -45,7 +46,7 @@ export function desktopIconPath(filename: string): string {
   return path.join(__dirname, 'assets', 'icons', filename);
 }
 
-type Surface = 'main' | 'gpu';
+export type Surface = 'main' | 'gpu' | 'group';
 
 function sameBounds(a: WindowBounds | undefined, b: WindowBounds): boolean {
   return !!a && a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height &&
@@ -117,8 +118,10 @@ function initialGeometry(kind: Surface, saved?: WindowBounds): BrowserWindowCons
   const workArea = display ? display.workArea : primary;
   const minWidth = Math.min(gpu ? 640 : 960, workArea.width);
   const minHeight = Math.min(gpu ? 480 : 600, workArea.height);
-  const width = Math.min(workArea.width, Math.max(minWidth, saved?.width ?? (gpu ? 980 : 1280)));
-  const height = Math.min(workArea.height, Math.max(minHeight, saved?.height ?? (gpu ? 720 : 800)));
+  const defaultWidth = kind === 'group' ? 1120 : gpu ? 980 : 1280;
+  const defaultHeight = kind === 'group' ? 760 : gpu ? 720 : 800;
+  const width = Math.min(workArea.width, Math.max(minWidth, saved?.width ?? defaultWidth));
+  const height = Math.min(workArea.height, Math.max(minHeight, saved?.height ?? defaultHeight));
   const x = display && saved
     ? Math.max(workArea.x, Math.min(saved.x, workArea.x + workArea.width - width))
     : workArea.x + Math.floor((workArea.width - width) / 2);
@@ -193,14 +196,15 @@ export function createWindow(
 function createSurfaceWindow(
   kind: Surface,
   geometry?: WindowGeometry,
-  hostId?: string,
+  selectionId?: string,
   observeLoad?: WindowLoadObserver,
 ): BrowserWindow {
   ensureNativeThemeListener();
 
   const gpu = kind === 'gpu';
   const allowed = rendererEntryUrl();
-  if (gpu) allowed.search = new URLSearchParams({ view: 'gpu', ...(hostId ? { hostId } : {}) }).toString();
+  if (gpu) allowed.search = new URLSearchParams({ view: 'gpu', ...(selectionId ? { hostId: selectionId } : {}) }).toString();
+  if (kind === 'group') allowed.search = new URLSearchParams({ view: 'group', groupId: validateGroupId(selectionId) }).toString();
   const allowedUrl = allowed.href;
   const saved = geometry?.get(kind);
   const resolved = resolveChromeTheme();
@@ -226,7 +230,7 @@ function createSurfaceWindow(
   const window = new BrowserWindow({
     ...initialGeometry(kind, saved),
     show: false,
-    title: gpu ? 'GPU 实时监控' : '训练监控器',
+    title: kind === 'group' ? '训练组监控' : gpu ? 'GPU 实时监控' : '训练监控器',
     icon: desktopIconPath(process.platform === 'win32' ? 'icon.ico' : 'icon.png'),
     backgroundColor: palette.backgroundColor,
     autoHideMenuBar: true,
@@ -273,6 +277,32 @@ export function createGpuWindowManager(geometry?: WindowGeometry) {
       } else if (hostId) {
         window.webContents.send(CHANNELS.gpuHost, hostId);
       }
+      if (window.isMinimized()) window.restore();
+      window.show();
+      window.focus();
+    },
+  };
+}
+
+/** Shares the collector and switches campaign selection in a single window. */
+export function createGroupWindowManager(geometry?: WindowGeometry) {
+  let window: BrowserWindow | null = null;
+  let selectedGroupId: string;
+  return {
+    open(value: string) {
+      const groupId = validateGroupId(value);
+      const selectionChanged = selectedGroupId !== groupId;
+      selectedGroupId = groupId;
+      if (!window || window.isDestroyed()) {
+        const created = createSurfaceWindow('group', geometry, groupId);
+        window = created;
+        created.webContents.on('did-finish-load', () => {
+          if (window === created && !created.isDestroyed()) created.webContents.send(CHANNELS.groupSelected, selectedGroupId);
+        });
+        created.once('closed', () => { if (window === created) window = null; });
+        return;
+      }
+      if (selectionChanged && !window.webContents.isLoadingMainFrame()) window.webContents.send(CHANNELS.groupSelected, groupId);
       if (window.isMinimized()) window.restore();
       window.show();
       window.focus();

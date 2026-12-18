@@ -167,9 +167,16 @@ function toProcessInstance(
   };
 }
 
+function staleProgress(progress: Progress): Progress {
+  return { ...progress, freshness: "stale", progressFreshness: "stale", iterationsPerSecond: null, etaSeconds: null };
+}
+
 export function projectTask(previous: TaskSnapshot | null, input: TaskEvidence): TaskSnapshot {
   const { task, taskObservation, hostObservation, observedAt } = input;
   const procs = taskObservation.scanComplete ? (taskObservation.processes || []) : [];
+  const usesLogLifecycle = !task.sources.some(source => source.kind === "status_json");
+  const terminalPrevious = usesLogLifecycle && previous?.taskId === task.taskId && previous.hostId === task.hostId &&
+    (previous.lifecycle === "completed" || previous.lifecycle === "failed") ? previous : null;
 
   const obsTime = parseIsoMs(observedAt);
 
@@ -206,6 +213,14 @@ export function projectTask(previous: TaskSnapshot | null, input: TaskEvidence):
       ));
     if (previous && !priorContextValid) {
       return projectTask(null, input);
+    }
+    if (terminalPrevious) {
+      return {
+        ...terminalPrevious,
+        freshness: "stale",
+        resources: input.resources ?? terminalPrevious.resources,
+        progress: staleProgress(terminalPrevious.progress),
+      };
     }
     if (previous) {
       const retainedContext = input.bindingState && input.bindingState.taskId === task.taskId &&
@@ -359,7 +374,14 @@ export function projectTask(previous: TaskSnapshot | null, input: TaskEvidence):
     },
   );
   const mainCandidate = attributed.primary;
-  const attributionConfidence: AttributionConfidence = attributed.attributionConfidence;
+  const bindingState = input.bindingState;
+  const canonicalBindingState = bindingState && bindingState.taskId === task.taskId && bindingState.registeredTask &&
+    JSON.stringify(bindingState.registeredTask) === JSON.stringify(task) ? bindingState : null;
+  const logRunId = canonicalBindingState?.activeRunId;
+  // A lingering log tail from the finished run can still be visible on the next poll.
+  const sameTerminalLogRun = attributed.attributionConfidence === "log_only" && terminalPrevious &&
+    (!logRunId || logRunId === terminalPrevious.progress.runId);
+  const attributionConfidence: AttributionConfidence = sameTerminalLogRun ? "none" : attributed.attributionConfidence;
 
   const mainInstance: ProcessInstance | null =
     mainCandidate && isStrongProcessKey(mainCandidate.key)
@@ -401,6 +423,7 @@ export function projectTask(previous: TaskSnapshot | null, input: TaskEvidence):
   let reason = "";
   let exitCode: number | null = null;
   let terminalSummary: string | null = null;
+  let preservingTerminal = false;
 
   if (mainInstance) {
     lifecycle = "running";
@@ -421,6 +444,13 @@ export function projectTask(previous: TaskSnapshot | null, input: TaskEvidence):
     lifecycle = "unconfirmed";
     confidence = "low";
     reason = "Previously queued process remains visible, but its linked waiting record is stale; preserving prior status time as stale";
+  } else if (terminalPrevious) {
+    preservingTerminal = true;
+    lifecycle = terminalPrevious.lifecycle;
+    confidence = terminalPrevious.confidence;
+    reason = terminalPrevious.reason;
+    exitCode = terminalPrevious.exitCode ?? null;
+    terminalSummary = terminalPrevious.terminalSummary ?? null;
   } else if (previous && (previous.lifecycle === "running" || previous.lifecycle === "unconfirmed" || previous.lifecycle === "stopped_unconfirmed")) {
     const inferred = inferTerminalStateFromExit(previous, input.managedExitCode, input.tailLogLines);
     lifecycle = inferred.lifecycle;
@@ -463,12 +493,6 @@ export function projectTask(previous: TaskSnapshot | null, input: TaskEvidence):
   const resources: ResourceMetric[] = input.resources ?? previous?.resources ?? [];
 
   // Progress: validate against currentRun and canonical bindingState
-  const bindingState = input.bindingState;
-  const canonicalBindingState = bindingState && bindingState.taskId === task.taskId &&
-    bindingState.registeredTask?.taskId === task.taskId && bindingState.registeredTask.hostId === task.hostId &&
-    JSON.stringify(bindingState.registeredTask) === JSON.stringify(task)
-    ? bindingState
-    : null;
   const progressRun = currentRun ?? (attributionConfidence === "log_only" && canonicalBindingState?.activeRunId
     ? { runId: canonicalBindingState.activeRunId, mainProcessKey: null }
     : null);
@@ -494,13 +518,14 @@ export function projectTask(previous: TaskSnapshot | null, input: TaskEvidence):
     progress.runId === null &&
     previous?.progress.runId === currentRun.runId
   ) {
-    progress = {
-      ...previous.progress,
-      freshness: "stale",
-      progressFreshness: "stale",
-      iterationsPerSecond: null,
-      etaSeconds: null,
-    };
+    progress = staleProgress(previous.progress);
+  }
+
+  if (usesLogLifecycle && (lifecycle === "completed" || lifecycle === "failed")) {
+    const previousProgress = previous?.taskId === task.taskId && previous.hostId === task.hostId
+      ? previous.progress : null;
+    progress = staleProgress(previousProgress && (previousProgress.global.completedCount !== null || previousProgress.lastStepIndex !== null)
+      ? previousProgress : progress);
   }
 
   const projectedFreshness = stalePriorQueueEvidence ? "stale" : taskObservation.freshness;
@@ -511,13 +536,13 @@ export function projectTask(previous: TaskSnapshot | null, input: TaskEvidence):
     hostId: task.hostId,
     lifecycle,
     freshness: projectedFreshness,
-    statusObservedAt: stalePriorQueueEvidence ? previous!.statusObservedAt : observedAt,
+    statusObservedAt: stalePriorQueueEvidence || preservingTerminal ? previous!.statusObservedAt : observedAt,
     confidence,
     attributionConfidence,
     ...(exitCode !== null ? { exitCode } : {}),
     ...(terminalSummary !== null ? { terminalSummary } : {}),
     reason,
-    evidence: [
+    evidence: preservingTerminal ? previous!.evidence : [
       {
         kind: lifecycle,
         sourceId: null,
@@ -533,7 +558,7 @@ export function projectTask(previous: TaskSnapshot | null, input: TaskEvidence):
       workers: workerInstances,
     },
     queueLock,
-    progress: stalePriorQueueEvidence ? { ...progress, freshness: "stale", progressFreshness: "stale", iterationsPerSecond: null, etaSeconds: null } : progress,
+    progress: stalePriorQueueEvidence ? staleProgress(progress) : progress,
     checkpoint,
     resources,
   };

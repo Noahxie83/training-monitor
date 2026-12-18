@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { parseBytes, validateMetric, validateRegistry, validateMonitorSnapshot, validateTaskSnapshot, validateLogEvent, validatePreferences, validateLogQuery, validateLogPage, validateMonitorUpdate, validateLogSearchRequest, validateLogSearchPage, validateMetricSeriesQuery } from '../../src/shared/validate';
+import { parseBytes, validateAlertEvent, validateMetric, validateRegistry, validateMonitorSnapshot, validateTaskSnapshot, validateLogEvent, validatePreferences, validateLogQuery, validateLogPage, validateMonitorUpdate, validateLogSearchRequest, validateLogSearchPage, validateMetricSeriesQuery } from '../../src/shared/validate';
+import { launchConfigHash } from '../../src/launch/controller';
 import { demoTask } from '../../src/mocks/fixtures';
 
 const metric = {
@@ -15,6 +16,54 @@ const registry = {
 };
 
 describe('shared contracts', () => {
+  it('round-trips explicit and disbanded task groups without changing the launch hash', () => {
+    const [task] = registry.tasks;
+    const withGroup = (group: unknown) => validateRegistry({ ...registry, tasks: [{ ...task, group }] });
+    const base = validateRegistry(registry);
+    const hash = launchConfigHash(base.hosts[0]!, base.tasks[0]!);
+    for (const [input, expected] of [[undefined, undefined], [' FLAIR & FlowLPS ', 'FLAIR & FlowLPS'], [null, null], ['   ', undefined]]) {
+      const normalized = withGroup(input);
+      expect(validateRegistry(JSON.parse(JSON.stringify(normalized))).tasks[0]!.group).toBe(expected);
+      expect(launchConfigHash(normalized.hosts[0]!, normalized.tasks[0]!)).toBe(hash);
+    }
+    for (const invalid of [42, {}, 'a'.repeat(129), 'group\n', 'group\u007f']) {
+      expect(() => withGroup(invalid)).toThrow('INVALID_REGISTRY');
+    }
+  });
+
+  it('preserves legacy alert rules and validates independent group preferences', () => {
+    const legacy = { theme: 'light', alerts: { enabledKinds: [
+      'cuda_oom', 'process_crashed', 'loss_nan_inf', 'training_stalled', 'training_completed', 'host_disconnected',
+    ] } };
+    expect(validatePreferences(legacy)).toEqual(legacy);
+    const groupModes = JSON.parse('{"Paper Table 1":"sum","__proto__":"max","constructor":"tasks","prototype":"auto"}');
+    const extended = {
+      ...legacy,
+      alerts: { ...legacy.alerts, groupCompletedNotification: false },
+      sidebarViewMode: 'group',
+      windowBounds: { group: { x: 100, y: 100, width: 1120, height: 760, isMaximized: true } },
+      groupProgressModes: groupModes,
+    };
+    const preferences = validatePreferences(extended);
+    expect(JSON.parse(JSON.stringify(preferences))).toEqual(extended);
+    expect(Object.getPrototypeOf(preferences.groupProgressModes)).toBeNull();
+    expect(() => validatePreferences({ ...extended, groupProgressModes: { ' ': 'sum' } })).toThrow('INVALID_PREFERENCES');
+    expect(() => validatePreferences({ ...extended, groupProgressModes: { campaign: 'median' } })).toThrow('INVALID_PREFERENCES');
+    expect(() => validatePreferences({ ...extended, alerts: { groupCompletedNotification: 'false' } })).toThrow('INVALID_PREFERENCES');
+  });
+
+  it('validates a group completion alert and still requires a primary host', () => {
+    const alert = {
+      alertId: 'group-done', kind: 'group_completed', taskId: null, groupId: 'Paper Table 1',
+      hostId: 'lab-campus', hostIds: ['lab-campus', 'xjtu-a100'],
+      severity: 'info', title: 'Group completed', message: 'All 16 workers finished', observedAt: metric.observedAt,
+    };
+    expect(validateAlertEvent(alert)).toEqual(alert);
+    expect(() => validateAlertEvent({ ...alert, hostId: '' })).toThrow('INVALID_ALERT');
+    expect(() => validateAlertEvent({ ...alert, hostIds: ['lab-campus', ''] })).toThrow('INVALID_ALERT');
+    expect(() => validateAlertEvent({ ...alert, groupId: '   ' })).toThrow('INVALID_ALERT');
+  });
+
   it('accepts only safe integer host probe timeouts from 5000 through 60000 ms', () => {
     const withTimeout = (probeTimeoutMs: unknown) => ({ ...registry, hosts: [{ ...registry.hosts[0], probeTimeoutMs }] });
     for (const ms of [5_000, 12_345, 60_000]) {

@@ -1,5 +1,6 @@
 export const CHANNELS = Object.freeze({
   snapshot: 'monitor:get-snapshot',
+  recentAlerts: 'monitor:get-recent-alerts',
   subscribe: 'monitor:subscribe',
   unsubscribe: 'monitor:unsubscribe',
   refresh: 'monitor:refresh',
@@ -18,11 +19,13 @@ export const CHANNELS = Object.freeze({
   controlTask: 'monitor:control-task',
   testWebhook: 'monitor:test-webhook',
   openGpu: 'desktop:open-gpu',
+  openGroup: 'desktop:open-group',
   activeTask: 'desktop:active-task',
   clearAlerts: 'desktop:clear-alerts',
   copyDiagnostic: 'desktop:copy-diagnostic',
   update: 'monitor:update',
   gpuHost: 'desktop:gpu-host',
+  groupSelected: 'desktop:group-selected',
   preferencesChanged: 'desktop:preferences-changed',
   registryChanged: 'desktop:registry-changed',
   discoverSsh: 'desktop:discover-ssh-hosts',
@@ -30,4 +33,5 @@ export const CHANNELS = Object.freeze({
   openSshTerminal: 'desktop:open-ssh-terminal',
   copyCommand: 'desktop:copy-command',
   focusTask: 'desktop:focus-task',
+  focusGroup: 'desktop:focus-group',
 });

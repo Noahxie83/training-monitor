@@ -118,7 +118,12 @@ async function setup(wsl = false, requireWorkerUploadOnFirstEnsure = false) {
             selectedDeviceId: null,
           };
       const body = encodeFrame(Buffer.from(JSON.stringify({
-        version: 1, requestId: request.requestId, sourceId: null, payload: { ...payload, ...statusPatch },
+        version: 1, requestId: request.requestId, sourceId: null, payload: request.op === 'cancel_server_waits'
+          ? { ok: true, results: request.items.map((item: any) => ({
+              ...payload, state: 'cancelled', taskId: item.taskId, armId: item.armId, configHash: item.configHash,
+              ...(item.taskId === 'bad-result' ? { configHash: 'wrong' } : {}),
+            })) }
+          : { ...payload, ...statusPatch },
       })));
       child.stdout.end(body);
       child.stderr.end();
@@ -143,6 +148,23 @@ async function setup(wsl = false, requireWorkerUploadOnFirstEnsure = false) {
 const signal = new AbortController().signal;
 
 describe('SSH-only tmux wait transport', () => {
+  it('cancels multiple registered waits over one SSH call and isolates invalid results', async () => {
+    const f = await setup();
+    const task = f.registry.tasks[0]!;
+    const badResult = { ...task, taskId: 'bad-result' };
+    const other = { ...task, taskId: 'other' };
+    f.registry.tasks.push(badResult, other);
+    const items = f.registry.tasks.map((task, index) => ({ task, configHash: ['a', 'b', 'c'][index]!.repeat(64) }));
+    const results = await f.transport.cancelServerWaits!(items, signal);
+    expect(f.calls.map(({ command, args }) => [command, args.at(-1)])).toEqual([['ssh', expect.any(String)]]);
+    expect(f.requests[0]).toMatchObject({ op: 'cancel_server_waits', items: items.map(({ task, configHash }) => ({
+      op: 'cancel_server_wait', taskId: task.taskId, armId: task.autoStart!.armId, configHash,
+      hostAllowedRoots: ['/allowed'], taskAllowedDirectories: ['/allowed/run'],
+    })) });
+    expect([...results.keys()]).toEqual(['t', 'other']);
+    expect(results.get('other')).toMatchObject({ state: 'cancelled', configHash: 'c'.repeat(64) });
+  });
+
   it('sends persistent retry intent while leaving GPU selection open', async () => {
     const f = await setup();
     const task = f.registry.tasks[0]!;

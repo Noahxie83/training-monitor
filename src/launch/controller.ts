@@ -3,6 +3,7 @@ import type { AutoStartStatus, HostRegistration, Registry, TaskRegistration } fr
 import type { HostObservation, ServerWaitResult, Transport } from '../transport/types';
 
 export function launchConfigHash(host: HostRegistration, task: TaskRegistration): string {
+  // Hash only launch inputs so campaign group edits preserve existing remote waiters.
   return createHash('sha256').update(JSON.stringify({
     hostId: host.hostId,
     target: host.target,

@@ -31,12 +31,14 @@ import {
   validateProbeEnvelope,
 } from './protocol';
 import { isRegisteredLauncherPath } from '../domain/identity';
+import { SERVER_WAIT_CANCEL_BATCH_LIMIT } from './types';
 import type {
   ArchiveCandidateScan,
   BatchProbeObservation,
   HostObservation,
   LaunchResult,
   ReadRequest,
+  ServerWaitCancelItem,
   ServerWaitCancelScope,
   ServerWaitResult,
   SpawnLike,
@@ -513,7 +515,7 @@ function sourceFor(registry: Registry, taskId: string, sourceId: string): { task
 function encodeOneShotScript(source: string, request: Record<string, unknown>): Buffer {
   if (!source.includes('__MONITOR_REQUEST_B64__')) throw coded('PROBE_TEMPLATE_INVALID');
   const encoded = Buffer.from(JSON.stringify(request), 'utf8').toString('base64');
-  if (request.op === 'get_server_wait' || request.op === 'ensure_server_wait' || request.op === 'cancel_server_wait') {
+  if (request.op === 'get_server_wait' || request.op === 'ensure_server_wait' || request.op === 'cancel_server_wait' || request.op === 'cancel_server_waits') {
     const packed = deflateSync(source).toString('base64');
     return Buffer.from(`import base64, zlib\nREQUEST_B64 = "${encoded}"\n` +
       `AGENT_ZLIB_B64 = "${packed}"\n` +
@@ -1136,10 +1138,11 @@ export function createTransport(context: TransportHostContext, options: CreateTr
     const optionalKeys = ['errorParams', 'selectedDeviceIds', 'retryCount', 'maxRetries', 'exitCode', 'backend', 'unconfirmed'];
     const allowedKeys = new Set([...requiredKeys, ...optionalKeys]);
     if (
-      !data ||
+      !data || typeof data !== 'object' || Array.isArray(data) ||
       requiredKeys.some(key => !(key in data)) ||
       Object.keys(data).some(key => !allowedKeys.has(key)) ||
-      !['missing', 'waiting', 'countdown', 'blocked', 'starting', 'started', 'failed', 'cancelled'].includes(String(data.state)) ||
+      typeof data.state !== 'string' ||
+      !['missing', 'waiting', 'countdown', 'blocked', 'starting', 'started', 'failed', 'cancelled'].includes(data.state) ||
       data.armId !== armId ||
       data.configHash !== configHash ||
       !Number.isSafeInteger(data.idleElapsedSeconds) || Number(data.idleElapsedSeconds) < 0 || Number(data.idleElapsedSeconds) > 86400 ||
@@ -1160,17 +1163,17 @@ export function createTransport(context: TransportHostContext, options: CreateTr
     return data as unknown as ServerWaitResult;
   };
 
-  const serverWait = async (
-    op: 'ensure_server_wait' | 'get_server_wait' | 'cancel_server_wait',
+  type WaitOperation = 'ensure_server_wait' | 'get_server_wait' | 'cancel_server_wait';
+  function serverWaitTarget(
+    op: WaitOperation,
+    host: HostRegistration,
     task: TaskRegistration,
+    liveRegistration: TaskRegistration | undefined,
     configHash: string,
-    signal: AbortSignal,
     originalScope?: ServerWaitCancelScope,
-  ): Promise<ServerWaitResult> => {
-    if (context.host.target.kind !== 'ssh') throw coded('SERVER_WAIT_SSH_ONLY');
-    const { registry, host } = await currentContext();
+  ) {
     const originalCancel = op === 'cancel_server_wait' && originalScope !== undefined;
-    const registered = originalCancel ? task : registry.tasks.find(item => item.taskId === task.taskId);
+    const registered = originalCancel ? task : liveRegistration;
     if (!registered?.autoStart || registered.hostId !== host.hostId ||
         (!originalCancel && fingerprint(task, host) !== fingerprint(registered, host)) || !/^[a-f0-9]{64}$/.test(configHash)) {
       throw coded('REGISTRY_CHANGED');
@@ -1181,7 +1184,22 @@ export function createTransport(context: TransportHostContext, options: CreateTr
     const scopes = pathScopes(originalScope?.hostAllowedRoots ? { ...host, allowedRoots: originalScope.hostAllowedRoots } : host, registered);
     const stateDir = originalCancel ? originalScope.stateDir : host.stateDir;
     if (!scopes.taskAllowedDirectories.length || !options.launcherSource || !options.serverAgentSource) throw coded('SERVER_WAIT_UNAVAILABLE');
+    return { registered, config, scopes, stateDir };
+  }
 
+  const serverWait = async (
+    op: WaitOperation,
+    task: TaskRegistration,
+    configHash: string,
+    signal: AbortSignal,
+    originalScope?: ServerWaitCancelScope,
+  ): Promise<ServerWaitResult> => {
+    if (context.host.target.kind !== 'ssh') throw coded('SERVER_WAIT_SSH_ONLY');
+    const { registry, host } = await currentContext();
+    const { registered, config, scopes, stateDir } = serverWaitTarget(
+      op, host, task, registry.tasks.find(item => item.taskId === task.taskId), configHash, originalScope,
+    );
+    const agent = options.serverAgentSource!;
     const baseRequest = (requestId: string): Record<string, unknown> => {
       const req: Record<string, unknown> = {
         version: PROTOCOL_VERSION,
@@ -1235,7 +1253,7 @@ export function createTransport(context: TransportHostContext, options: CreateTr
     // Never re-upload the 465 KB nested worker bundle for read-only or cancel operations!
     if (op === 'get_server_wait' || op === 'cancel_server_wait') {
       const request = baseRequest(randomUUID());
-      const data = await invokeOneShotScript({ ...context, host, registry }, options.serverAgentSource, request, signal, spawnChild, { timeoutMs: 20_000 }) as Record<string, unknown>;
+      const data = await invokeOneShotScript({ ...context, host, registry }, agent, request, signal, spawnChild, { timeoutMs: 20_000 }) as Record<string, unknown>;
       return parseServerWaitPayload(data, config.armId, configHash);
     }
 
@@ -1244,7 +1262,7 @@ export function createTransport(context: TransportHostContext, options: CreateTr
     const bundle = getWorkerBundle();
     if (!bundle) throw coded('SERVER_WAIT_UNAVAILABLE');
     const probeReq = { ...baseRequest(randomUUID()), workerSha256: bundle.sha256 };
-    const first = await invokeOneShotScript({ ...context, host, registry }, options.serverAgentSource, probeReq, signal, spawnChild, { timeoutMs: 20_000 }) as Record<string, unknown>;
+    const first = await invokeOneShotScript({ ...context, host, registry }, agent, probeReq, signal, spawnChild, { timeoutMs: 20_000 }) as Record<string, unknown>;
     const firstResult = parseServerWaitPayload(first, config.armId, configHash);
     if (firstResult.errorCode === 'WORKER_SOURCE_REQUIRED' && !firstResult.unconfirmed) {
       const fullScript = bundle.template.replace('__SERVER_AGENT_SOURCE_B64__', Buffer.from(bundle.template).toString('base64'));
@@ -1253,6 +1271,58 @@ export function createTransport(context: TransportHostContext, options: CreateTr
       return parseServerWaitPayload(deployed, config.armId, configHash);
     }
     return firstResult;
+  };
+
+  const cancelServerWaits = async (items: ServerWaitCancelItem[], signal: AbortSignal): Promise<Map<string, ServerWaitResult>> => {
+    if (context.host.target.kind !== 'ssh') throw coded('SERVER_WAIT_SSH_ONLY');
+    if (items.length < 1 || items.length > SERVER_WAIT_CANCEL_BATCH_LIMIT ||
+        new Set(items.map(item => item.task.taskId)).size !== items.length) throw coded('SERVER_WAIT_BATCH_INVALID');
+    const agent = options.serverAgentSource;
+    if (!agent || !options.launcherSource) throw coded('SERVER_WAIT_UNAVAILABLE');
+    const { registry, host } = await currentContext();
+    const registrations = new Map(registry.tasks.map(task => [task.taskId, task]));
+    const header = { version: PROTOCOL_VERSION, requestId: randomUUID(), sourceId: null };
+    const requests = new Map<string, {
+      taskId: string; armId: string; configHash: string; op: 'cancel_server_wait';
+      version: number; requestId: string; sourceId: null; hostAllowedRoots: string[]; taskAllowedDirectories: string[]; stateDir?: string;
+    }>();
+    for (const { task, configHash } of items) {
+      try {
+        const { config, scopes, stateDir } = serverWaitTarget('cancel_server_wait', host, task, registrations.get(task.taskId), configHash);
+        requests.set(task.taskId, {
+          ...header, op: 'cancel_server_wait', taskId: task.taskId, armId: config.armId, configHash,
+          ...scopes, ...(stateDir ? { stateDir } : {}),
+        });
+      } catch {
+        // Reconciliation treats tasks omitted from the result map as unconfirmed.
+      }
+    }
+    const results = new Map<string, ServerWaitResult>();
+    if (requests.size === 0) return results;
+    const data = await invokeOneShotScript({ ...context, host, registry }, agent, {
+      ...header, op: 'cancel_server_waits', items: [...requests.values()],
+    }, signal, spawnChild, { timeoutMs: Math.min(30_000, 20_000 + requests.size * 400) }) as { ok?: unknown; results?: unknown };
+    if (data?.ok !== true || !Array.isArray(data.results) || data.results.length > SERVER_WAIT_CANCEL_BATCH_LIMIT) {
+      throw coded('SERVER_WAIT_PROTOCOL_INVALID');
+    }
+    const seen = new Set<string>();
+    for (const row of data.results) {
+      if (!row || typeof row !== 'object' || typeof row.taskId !== 'string') continue;
+      const { taskId, ...status } = row;
+      const request = requests.get(taskId);
+      if (!request) continue;
+      if (seen.has(taskId)) {
+        results.delete(taskId);
+        continue;
+      }
+      seen.add(taskId);
+      try {
+        results.set(taskId, parseServerWaitPayload(status, request.armId, request.configHash));
+      } catch {
+        // One malformed status cannot invalidate confirmations for other tasks.
+      }
+    }
+    return results;
   };
 
   const projectHostData = async (
@@ -1393,6 +1463,7 @@ export function createTransport(context: TransportHostContext, options: CreateTr
     ensureServerWait: (task, hash, signal) => serverWait('ensure_server_wait', task, hash, signal),
     getServerWait: (task, hash, signal) => serverWait('get_server_wait', task, hash, signal),
     cancelServerWait: (task, hash, signal, originalScope) => serverWait('cancel_server_wait', task, hash, signal, originalScope),
+    cancelServerWaits,
     async close() {
       if (ownsPool) await sessionPool.closeAll();
       else await sessionPool.invalidate(context.hostId);

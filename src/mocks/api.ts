@@ -61,6 +61,7 @@ export function createMockApi(options: { demo?: boolean; writeExport?: (file: st
   };
   return {
     async getSnapshot() { return snapshot(); },
+    async getRecentAlerts() { return []; },
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
     async requestRefresh() { publishSnapshot(); if (options.demo === true) publishDemoRedraw(); },
     async getLogs(query) {

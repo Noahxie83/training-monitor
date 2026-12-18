@@ -209,10 +209,18 @@ export interface ServerWaitCancelScope {
   hostAllowedRoots?: string[];
 }
 
+export interface ServerWaitCancelItem {
+  task: TaskRegistration;
+  configHash: string;
+}
+
+export const SERVER_WAIT_CANCEL_BATCH_LIMIT = 128;
+
 export interface Transport {
   ensureServerWait?(task: TaskRegistration, configHash: string, signal: AbortSignal): Promise<ServerWaitResult>;
   getServerWait?(task: TaskRegistration, configHash: string, signal: AbortSignal): Promise<ServerWaitResult>;
   cancelServerWait?(task: TaskRegistration, configHash: string, signal: AbortSignal, originalScope?: ServerWaitCancelScope): Promise<ServerWaitResult>;
+  cancelServerWaits?(items: ServerWaitCancelItem[], signal: AbortSignal): Promise<Map<string, ServerWaitResult>>;
   checkTaskStopped?(task: TaskRegistration, signal: AbortSignal): Promise<{ scanComplete: boolean; running: boolean; errorCode: string | null }>;
   launchTask?(task: TaskRegistration, armId: string, configHash: string, signal: AbortSignal, options?: { restart?: boolean }): Promise<LaunchResult>;
   discoverProcesses?(signal: AbortSignal): Promise<DiscoveredProcess[]>;

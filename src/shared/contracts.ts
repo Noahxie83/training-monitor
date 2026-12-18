@@ -392,6 +392,8 @@ export interface TaskRegistration {
   hostId: string;
   label: string;
   enabled: boolean;
+  /** Omitted groups inherit the GPU sharing group. Null explicitly ungroups the task. */
+  group?: string | null;
   algorithm: string;
   logFormat?: LogFormat;
   customPatterns?: CustomPatternConfig;
@@ -419,7 +421,7 @@ export interface WindowBounds {
   isMaximized?: boolean;
 }
 
-export type AlertEventKind =
+export type AlertRuleKind =
   | 'cuda_oom'
   | 'process_crashed'
   | 'loss_nan_inf'
@@ -427,11 +429,15 @@ export type AlertEventKind =
   | 'training_completed'
   | 'host_disconnected';
 
+export type AlertEventKind = AlertRuleKind | 'group_completed';
+
 export interface AlertEvent {
   alertId: string;
   kind: AlertEventKind;
   taskId: string | null;
   hostId: string;
+  groupId?: string;
+  hostIds?: string[];
   severity: 'info' | 'warning' | 'critical';
   title: string;
   message: string;
@@ -451,16 +457,22 @@ export interface AlertPreferences {
   stallThresholdMinutes?: number;
   hostDisconnectThresholdSeconds?: number;
   cooldownSeconds?: number;
-  enabledKinds?: AlertEventKind[];
+  enabledKinds?: AlertRuleKind[];
+  groupCompletedNotification?: boolean;
   webhooks?: WebhookChannelConfig[];
 }
+
+export type SidebarViewMode = 'host' | 'group';
+export type GroupProgressMode = 'auto' | 'sum' | 'max' | 'tasks';
 
 export interface Preferences {
   theme: 'system' | 'light' | 'dark';
   locale?: 'zh-CN' | 'en-US';
   minimizeToTrayOnClose?: boolean;
   launchAtLogin?: boolean;
-  windowBounds?: Partial<Record<'main' | 'gpu', WindowBounds>>;
+  windowBounds?: Partial<Record<'main' | 'gpu' | 'group', WindowBounds>>;
+  sidebarViewMode?: SidebarViewMode;
+  groupProgressModes?: Record<string, GroupProgressMode>;
   alerts?: AlertPreferences;
 }
 

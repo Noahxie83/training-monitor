@@ -9,6 +9,7 @@ import {
   validateDiscoveredWslDistros,
   validateExportLogsQuery,
   validateGpuSeriesQuery,
+  validateGroupId,
   validateLogPage,
   validateLogQuery,
   validateLogSearchPage,
@@ -17,6 +18,7 @@ import {
   validateMonitorSnapshot,
   validateMonitorUpdate,
   validatePreferences,
+  validateRecentAlerts,
   validateRefreshScope,
   validateRegistry,
   validateWebhookChannelConfig,
@@ -44,6 +46,7 @@ ipcRenderer.on(c.update, (_event, payload: unknown) => {
 
 const api: MonitorApi = {
   async getSnapshot() { return validateMonitorSnapshot(await ipcRenderer.invoke(c.snapshot)); },
+  async getRecentAlerts() { return validateRecentAlerts(await ipcRenderer.invoke(c.recentAlerts)); },
   subscribe(listener) {
     const subscriptionId = `sub-${++sequence}`;
     let registered = false;
@@ -112,12 +115,49 @@ ipcRenderer.on(c.focusTask, (_event, payload: unknown) => {
   if (!focusTaskListeners.size) pendingFocusTask = target;
   else for (const listener of focusTaskListeners) listener(target.taskId, target.hostId);
 });
+
+function listenForGroup(channel: string, groupValue: (payload: unknown) => unknown) {
+  const listeners = new Set<(groupId: string) => void>();
+  let pending: string | undefined;
+  ipcRenderer.on(channel, (_event, payload: unknown) => {
+    let groupId: string;
+    try { groupId = validateGroupId(groupValue(payload)); } catch { return; }
+    if (listeners.size === 0) {
+      pending = groupId;
+      return;
+    }
+    pending = undefined;
+    for (const listener of listeners) listener(groupId);
+  });
+  return (listener: (groupId: string) => void) => {
+    listeners.add(listener);
+    const buffered = pending;
+    if (buffered !== undefined) {
+      queueMicrotask(() => {
+        if (listeners.has(listener) && pending === buffered) {
+          pending = undefined;
+          listener(buffered);
+        }
+      });
+    }
+    return () => { listeners.delete(listener); };
+  };
+}
+
 const desktop: DesktopApi = {
   platform: process.platform,
   async openGpuWindow(hostId) {
     if (hostId !== undefined && (typeof hostId !== 'string' || !hostId || hostId.length > 256)) throw new TypeError('INVALID_HOST_ID');
     await ipcRenderer.invoke(c.openGpu, hostId);
   },
+  async openGroupWindow(groupId) { await ipcRenderer.invoke(c.openGroup, validateGroupId(groupId)); },
+  onGroupSelected: listenForGroup(c.groupSelected, value => value),
+  onFocusGroup: listenForGroup(c.focusGroup, value => {
+    if (value && typeof value === 'object' && Object.keys(value).length === 1 && Object.hasOwn(value, 'groupId')) {
+      return (value as { groupId: unknown }).groupId;
+    }
+    return undefined;
+  }),
   async clearAlerts() { await ipcRenderer.invoke(c.clearAlerts); },
   async setActiveTask(taskId) { await ipcRenderer.invoke(c.activeTask, taskId); },
   async copyDiagnosticText(text) { await ipcRenderer.invoke(c.copyDiagnostic, text); },

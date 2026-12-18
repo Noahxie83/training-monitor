@@ -3,11 +3,16 @@ import type {
   AlertEvent,
   AlertEventKind,
   AlertPreferences,
+  AlertRuleKind,
   HostSnapshot,
   LogEvent,
+  Registry,
+  TaskRegistration,
   TaskSnapshot,
   WebhookChannelConfig,
 } from '../shared/contracts';
+import { RECENT_ALERT_LIMIT, type MonitorSnapshot } from '../shared/api';
+import { resolveTaskGroup } from '../shared/groups';
 import { stripAnsi } from '../parsers/ansi';
 
 export type FetchLike = (
@@ -25,7 +30,9 @@ const CRASH_LOG_RE = /Traceback \(most recent call last\):|Segmentation fault|SI
 
 export function buildWebhookPayload(channel: WebhookChannelConfig, alert: AlertEvent): Record<string, unknown> {
   const prefix = `[Training Monitor][${alert.severity.toUpperCase()}]`;
-  const summary = `${prefix} ${alert.title}\n${alert.message}\nHost: ${alert.hostId}${alert.taskId ? ` | Task: ${alert.taskId}` : ''}\nTime: ${alert.observedAt}`;
+  const hosts = alert.hostIds && alert.hostIds.length > 1 ? `Hosts: ${alert.hostIds.join(', ')}` : `Host: ${alert.hostId}`;
+  const subject = alert.groupId ? ` | Group: ${alert.groupId}` : alert.taskId ? ` | Task: ${alert.taskId}` : '';
+  const summary = `${prefix} ${alert.title}\n${alert.message}\n${hosts}${subject}\nTime: ${alert.observedAt}`;
   switch (channel.kind) {
     case 'feishu':
       return { msg_type: 'text', content: { text: summary } };
@@ -40,6 +47,8 @@ export function buildWebhookPayload(channel: WebhookChannelConfig, alert: AlertE
         kind: alert.kind,
         severity: alert.severity,
         hostId: alert.hostId,
+        ...(alert.hostIds ? { hostIds: alert.hostIds } : {}),
+        ...(alert.groupId ? { groupId: alert.groupId } : {}),
         taskId: alert.taskId,
         title: alert.title,
         message: alert.message,
@@ -112,16 +121,45 @@ export interface AlertEngineOptions {
   fetchImpl?: FetchLike;
 }
 
+export function isGroupCompletedEnabled(preferences?: AlertPreferences): boolean {
+  return preferences?.groupCompletedNotification ?? (preferences?.enabledKinds?.includes('training_completed') ?? true);
+}
+
+function enabledGroupMembers(registry: Registry): Map<string, TaskRegistration[]> {
+  const enabledHosts = new Set(registry.hosts.filter(host => host.enabled).map(host => host.hostId));
+  const groups = new Map<string, TaskRegistration[]>();
+  for (const task of registry.tasks) {
+    if (!task.enabled || !enabledHosts.has(task.hostId)) continue;
+    const { groupKey } = resolveTaskGroup(task);
+    if (groupKey === null) continue;
+    const members = groups.get(groupKey) ?? [];
+    members.push(task);
+    groups.set(groupKey, members);
+  }
+  return groups;
+}
+
+function taskRunDetails(runId: string | null, snapshot?: TaskSnapshot): AlertEvent['details'] {
+  if (!runId) return undefined;
+  return {
+    runId,
+    ...(snapshot?.progress.runId === runId ? {
+      completedCount: snapshot.progress.global.completedCount, lastStepIndex: snapshot.progress.lastStepIndex,
+    } : {}),
+  };
+}
+
 export class AlertEngine {
-  private readonly cooldowns = new Map<string, number>();
+  private readonly cooldowns = new Map<string, { sentAt: number; runId: string | null }>();
   private readonly stallTrackers = new Map<string, StallTracker>();
   private readonly disconnectSince = new Map<string, number>();
   private readonly recentAlerts: AlertEvent[] = [];
+  private readonly groupCompletion = new Map<string, { membersKey: string; completed: boolean }>();
 
   constructor(private readonly options: AlertEngineOptions) {}
 
   private config(): Required<Pick<AlertPreferences, 'cooldownSeconds' | 'stallThresholdMinutes' | 'hostDisconnectThresholdSeconds' | 'desktopNotifications'>> & {
-    enabledKinds: AlertEventKind[] | null;
+    enabledKinds: AlertRuleKind[] | null;
     webhooks: WebhookChannelConfig[];
   } {
     const raw = this.options.getPreferences();
@@ -142,17 +180,18 @@ export class AlertEngine {
     taskId: string | null,
     title: string,
     message: string,
+    metadata: Pick<AlertEvent, 'groupId' | 'hostIds' | 'details'> = {},
   ): AlertEvent | null {
     const cfg = this.config();
-    if (cfg.enabledKinds !== null && !cfg.enabledKinds.includes(kind)) return null;
-
     const nowMs = this.options.clock();
-    const dedupKey = `${hostId}\0${taskId ?? '*'}\0${kind}`;
-    const lastSent = this.cooldowns.get(dedupKey);
-    if (lastSent !== undefined && nowMs - lastSent < cfg.cooldownSeconds * 1000) {
-      return null;
+    if (kind !== 'group_completed') {
+      if (cfg.enabledKinds !== null && !cfg.enabledKinds.includes(kind)) return null;
+      const dedupKey = JSON.stringify([hostId, taskId, kind]);
+      const lastSent = this.cooldowns.get(dedupKey);
+      const runId = typeof metadata.details?.runId === 'string' ? metadata.details.runId : null;
+      if (lastSent && lastSent.runId === runId && nowMs - lastSent.sentAt < cfg.cooldownSeconds * 1000) return null;
+      this.cooldowns.set(dedupKey, { sentAt: nowMs, runId });
     }
-    this.cooldowns.set(dedupKey, nowMs);
 
     const alert: AlertEvent = {
       alertId: randomUUID(),
@@ -163,9 +202,10 @@ export class AlertEngine {
       title,
       message: message.slice(0, 500),
       observedAt: new Date(nowMs).toISOString(),
+      ...metadata,
     };
     this.recentAlerts.push(alert);
-    if (this.recentAlerts.length > 200) this.recentAlerts.shift();
+    if (this.recentAlerts.length > RECENT_ALERT_LIMIT) this.recentAlerts.shift();
 
     void Promise.resolve(this.options.onAlert?.(alert)).catch(() => undefined);
 
@@ -185,12 +225,45 @@ export class AlertEngine {
     this.stallTrackers.delete(taskId);
   }
 
+  evaluateGroups(snapshot: MonitorSnapshot, registry: Registry): AlertEvent[] {
+    const byTask = new Map(snapshot.tasks.map(task => [task.taskId, task]));
+    const enabled = isGroupCompletedEnabled(this.options.getPreferences());
+    const eligible = enabledGroupMembers(registry);
+    const emitted: AlertEvent[] = [];
+    for (const [groupId, members] of eligible) {
+      if (members.length < 2) continue;
+      const membersKey = JSON.stringify(members.map(task => [task.taskId, task.hostId]).sort(([a], [b]) => a!.localeCompare(b!)));
+      const previous = this.groupCompletion.get(groupId);
+      if (previous && previous.membersKey !== membersKey) this.groupCompletion.delete(groupId);
+      const states = members.map(member => {
+        const task = byTask.get(member.taskId);
+        return task?.hostId === member.hostId ? task : undefined;
+      });
+      const completed = states.every(task => task?.lifecycle === 'completed');
+      const anyIncomplete = states.some(task => task && task.lifecycle !== 'completed' && task.freshness === 'fresh');
+      if (!completed && !anyIncomplete) continue;
+      this.groupCompletion.set(groupId, { membersKey, completed });
+      if (!enabled || !completed || previous?.membersKey !== membersKey || previous.completed) continue;
+
+      const hostIds = [...new Set(members.map(member => member.hostId))].sort();
+      const alert = this.emit('group_completed', 'info', hostIds[0]!, null, '训练组已完成',
+        `${groupId}：${members.length}/${members.length} 个任务已完成（${hostIds.join(', ')}）`, { groupId, hostIds });
+      if (alert) emitted.push(alert);
+    }
+    for (const groupId of this.groupCompletion.keys()) {
+      if ((eligible.get(groupId)?.length ?? 0) < 2) this.groupCompletion.delete(groupId);
+    }
+    return emitted;
+  }
+
   /** Inspect newly ingested log events for CUDA OOM or NaN/Inf loss. */
-  inspectLogEvents(hostId: string, taskId: string, events: LogEvent[]): AlertEvent[] {
+  inspectLogEvents(hostId: string, taskId: string, events: LogEvent[], snapshot?: TaskSnapshot): AlertEvent[] {
     const emitted: AlertEvent[] = [];
     for (const event of events) {
       if (!event.text) continue;
       const clean = stripAnsi(event.text);
+      const details = taskRunDetails(event.runId, snapshot);
+      const metadata = details ? { details } : undefined;
       if (CUDA_OOM_RE.test(clean)) {
         const alert = this.emit(
           'cuda_oom',
@@ -199,6 +272,7 @@ export class AlertEngine {
           taskId,
           `CUDA OOM (${taskId})`,
           clean.trim(),
+          metadata,
         );
         if (alert) emitted.push(alert);
       }
@@ -210,6 +284,7 @@ export class AlertEngine {
           taskId,
           `Loss 出现 NaN/Inf (${taskId})`,
           clean.trim(),
+          metadata,
         );
         if (alert) emitted.push(alert);
       }
@@ -218,7 +293,7 @@ export class AlertEngine {
   }
 
   /** Inspect task snapshot transition and stall conditions. */
-  inspectTaskSnapshot(previous: TaskSnapshot | null, current: TaskSnapshot, tailLines?: string[]): AlertEvent[] {
+  inspectTaskSnapshot(previous: TaskSnapshot | null, current: TaskSnapshot, tailLines?: string[], registry?: Registry): AlertEvent[] {
     const emitted: AlertEvent[] = [];
     const nowMs = this.options.clock();
     const cfg = this.config();
@@ -253,15 +328,14 @@ export class AlertEngine {
 
     // 2. Completion detection
     if (previous?.lifecycle === 'running' && current.lifecycle === 'completed') {
-      const alert = this.emit(
-        'training_completed',
-        'info',
-        current.hostId,
-        current.taskId,
-        `训练任务已完成 (${current.taskId})`,
-        current.terminalSummary || current.reason || 'Training completed',
-      );
-      if (alert) emitted.push(alert);
+      const coveredByGroup = registry && isGroupCompletedEnabled(this.options.getPreferences()) &&
+        [...enabledGroupMembers(registry).values()].some(members => members.length >= 2 &&
+          members.some(member => member.taskId === current.taskId && member.hostId === current.hostId));
+      if (!coveredByGroup) {
+        const alert = this.emit('training_completed', 'info', current.hostId, current.taskId,
+          `训练任务已完成 (${current.taskId})`, current.terminalSummary || current.reason || 'Training completed');
+        if (alert) emitted.push(alert);
+      }
       this.stallTrackers.delete(current.taskId);
     }
 
@@ -316,6 +390,7 @@ export class AlertEngine {
               current.taskId,
               `训练疑似卡死 (${current.taskId})`,
               `已连续 ${mins} 分钟无步数推进且 GPU 利用率低于 2%`,
+              { details: taskRunDetails(current.currentRun.runId, current) },
             );
             if (alert) emitted.push(alert);
           }
