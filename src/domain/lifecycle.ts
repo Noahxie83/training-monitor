@@ -16,6 +16,7 @@ import { parseIsoMs, isTimestampValid, findLiveAttributedProcess, isValidDecimal
 import { createEmptyProgress, deriveProgress, type ProgressEvidence } from "./progress";
 import { areProcessKeysEqual, isRegisteredProcessEntry, isStrongProcessKey, makeRunId, processEntry } from "./identity";
 import { stripAnsi } from "../parsers/ansi";
+import { resolveTaskDisplayProgress } from "../shared/groups";
 
 export interface TaskEvidence {
   task: TaskRegistration;
@@ -33,8 +34,11 @@ export interface TaskEvidence {
   tailLogLines?: string[];
   /** Real exit code recorded by managed auto-start supervisor when available. */
   managedExitCode?: number | null;
+  /** A managed attempt has disappeared and its exit receipt may still arrive. */
+  managedExitPending?: boolean;
   /** Whether log-only tracking observed active log growth or recent training records. */
   logOnlyActive?: boolean;
+  logRunRestarted?: boolean;
 }
 
 const TERMINAL_ERROR_PATTERNS: { re: RegExp; label: string }[] = [
@@ -115,15 +119,15 @@ function inferTerminalStateFromExit(
     }
 
     // Check if progress reached its known target count
-    const cur = previous.progress.current ?? previous.progress.global.completedCount ?? previous.progress.session.completedCount;
-    const tot = previous.progress.total ?? previous.progress.global.targetCount ?? previous.progress.session.targetCount;
-    if (cur !== null && tot !== null && tot > 0 && cur >= tot) {
+    const display = resolveTaskDisplayProgress(previous.progress);
+    if (display?.ratio === 1) {
+      const reached = `${display.rawCurrent}/${display.total}`;
       return {
         lifecycle: "completed",
         confidence: "medium",
-        reason: `Process exited after reaching target progress (${cur}/${tot})`,
+        reason: `Process exited after reaching target progress (${reached})`,
         exitCode: null,
-        terminalSummary: `Reached ${cur}/${tot}`,
+        terminalSummary: `Reached ${reached}`,
       };
     }
 
@@ -174,8 +178,8 @@ function staleProgress(progress: Progress): Progress {
 export function projectTask(previous: TaskSnapshot | null, input: TaskEvidence): TaskSnapshot {
   const { task, taskObservation, hostObservation, observedAt } = input;
   const procs = taskObservation.scanComplete ? (taskObservation.processes || []) : [];
-  const usesLogLifecycle = !task.sources.some(source => source.kind === "status_json");
-  const terminalPrevious = usesLogLifecycle && previous?.taskId === task.taskId && previous.hostId === task.hostId &&
+  const sameTask = previous?.taskId === task.taskId && previous.hostId === task.hostId;
+  const terminalPrevious = sameTask &&
     (previous.lifecycle === "completed" || previous.lifecycle === "failed") ? previous : null;
 
   const obsTime = parseIsoMs(observedAt);
@@ -200,7 +204,10 @@ export function projectTask(previous: TaskSnapshot | null, input: TaskEvidence):
     (taskObservation.errorCode === null || taskObservation.errorScope === "source") &&
     taskTimeValid;
 
-  const logOnlyObserved = task.attributionMode === "log_only" && input.logOnlyActive === true &&
+  const logOnlyObserved = task.attributionMode === "log_only" &&
+    (input.logOnlyActive === true || terminalPrevious || taskObservation.sources.some(source =>
+      source.permission === "readable" && source.evidenceComplete && task.sources.some(registered =>
+        registered.sourceId === source.sourceId && registered.kind === "log"))) &&
     taskObservation.taskId === task.taskId && taskObservation.hostId === task.hostId &&
     taskObservation.freshness === "fresh" && taskTimeValid;
   if (!hostSuccess || (!taskProcessScanComplete && !logOnlyObserved)) {
@@ -377,11 +384,11 @@ export function projectTask(previous: TaskSnapshot | null, input: TaskEvidence):
   const bindingState = input.bindingState;
   const canonicalBindingState = bindingState && bindingState.taskId === task.taskId && bindingState.registeredTask &&
     JSON.stringify(bindingState.registeredTask) === JSON.stringify(task) ? bindingState : null;
-  const logRunId = canonicalBindingState?.activeRunId;
-  // A lingering log tail from the finished run can still be visible on the next poll.
-  const sameTerminalLogRun = attributed.attributionConfidence === "log_only" && terminalPrevious &&
-    (!logRunId || logRunId === terminalPrevious.progress.runId);
-  const attributionConfidence: AttributionConfidence = sameTerminalLogRun ? "none" : attributed.attributionConfidence;
+  const authoritativeExit = typeof input.managedExitCode === "number" && Number.isSafeInteger(input.managedExitCode);
+  // A finished or disappeared attempt can leave recent output in the log tail.
+  const previousLogRun = attributed.attributionConfidence === "log_only" && !input.logRunRestarted &&
+    (terminalPrevious || authoritativeExit || input.managedExitPending);
+  const attributionConfidence: AttributionConfidence = previousLogRun ? "none" : attributed.attributionConfidence;
 
   const mainInstance: ProcessInstance | null =
     mainCandidate && isStrongProcessKey(mainCandidate.key)
@@ -424,6 +431,8 @@ export function projectTask(previous: TaskSnapshot | null, input: TaskEvidence):
   let exitCode: number | null = null;
   let terminalSummary: string | null = null;
   let preservingTerminal = false;
+  const previousRunExited = sameTask && (terminalPrevious || (authoritativeExit && previous.currentRun) || previous.lifecycle === "running" ||
+    previous.lifecycle === "unconfirmed" || previous.lifecycle === "stopped_unconfirmed");
 
   if (mainInstance) {
     lifecycle = "running";
@@ -444,6 +453,8 @@ export function projectTask(previous: TaskSnapshot | null, input: TaskEvidence):
     lifecycle = "unconfirmed";
     confidence = "low";
     reason = "Previously queued process remains visible, but its linked waiting record is stale; preserving prior status time as stale";
+  } else if (previousRunExited && authoritativeExit && (!terminalPrevious || terminalPrevious.exitCode !== input.managedExitCode)) {
+    ({ lifecycle, confidence, reason, exitCode, terminalSummary } = inferTerminalStateFromExit(previous!, input.managedExitCode, input.tailLogLines));
   } else if (terminalPrevious) {
     preservingTerminal = true;
     lifecycle = terminalPrevious.lifecycle;
@@ -451,13 +462,12 @@ export function projectTask(previous: TaskSnapshot | null, input: TaskEvidence):
     reason = terminalPrevious.reason;
     exitCode = terminalPrevious.exitCode ?? null;
     terminalSummary = terminalPrevious.terminalSummary ?? null;
-  } else if (previous && (previous.lifecycle === "running" || previous.lifecycle === "unconfirmed" || previous.lifecycle === "stopped_unconfirmed")) {
-    const inferred = inferTerminalStateFromExit(previous, input.managedExitCode, input.tailLogLines);
-    lifecycle = inferred.lifecycle;
-    confidence = inferred.confidence;
-    reason = inferred.reason;
-    exitCode = inferred.exitCode;
-    terminalSummary = inferred.terminalSummary;
+  } else if (previousRunExited && input.managedExitPending) {
+    lifecycle = "stopped_unconfirmed";
+    confidence = "low";
+    reason = "Waiting for the managed training attempt’s exit receipt";
+  } else if (previousRunExited) {
+    ({ lifecycle, confidence, reason, exitCode, terminalSummary } = inferTerminalStateFromExit(previous!, input.managedExitCode, input.tailLogLines));
   } else {
     lifecycle = "not_observed";
     confidence = "high";
@@ -514,18 +524,18 @@ export function projectTask(previous: TaskSnapshot | null, input: TaskEvidence):
   // progress from a previous poll, preserve the last known progress values while marking progressFreshness='stale'.
   if (
     lifecycle === "running" &&
-    currentRun &&
+    progressRun &&
     progress.runId === null &&
-    previous?.progress.runId === currentRun.runId
+    previous?.progress.runId === progressRun.runId
   ) {
     progress = staleProgress(previous.progress);
   }
 
-  if (usesLogLifecycle && (lifecycle === "completed" || lifecycle === "failed")) {
-    const previousProgress = previous?.taskId === task.taskId && previous.hostId === task.hostId
-      ? previous.progress : null;
-    progress = staleProgress(previousProgress && (previousProgress.global.completedCount !== null || previousProgress.lastStepIndex !== null)
-      ? previousProgress : progress);
+  const retainingRun = previousRunExited && !currentRun &&
+    (lifecycle === "completed" || lifecycle === "failed" || lifecycle === "stopped_unconfirmed" || lifecycle === "unconfirmed");
+  if (retainingRun) {
+    progress = staleProgress(previous!.progress);
+    currentRun = previous!.currentRun;
   }
 
   const projectedFreshness = stalePriorQueueEvidence ? "stale" : taskObservation.freshness;
@@ -536,11 +546,12 @@ export function projectTask(previous: TaskSnapshot | null, input: TaskEvidence):
     hostId: task.hostId,
     lifecycle,
     freshness: projectedFreshness,
-    statusObservedAt: stalePriorQueueEvidence || preservingTerminal ? previous!.statusObservedAt : observedAt,
+    statusObservedAt: stalePriorQueueEvidence || terminalPrevious?.lifecycle === lifecycle ? previous!.statusObservedAt ?? observedAt : observedAt,
     confidence,
     attributionConfidence,
     ...(exitCode !== null ? { exitCode } : {}),
     ...(terminalSummary !== null ? { terminalSummary } : {}),
+    ...(retainingRun && previous!.logRunSources ? { logRunSources: previous!.logRunSources } : {}),
     reason,
     evidence: preservingTerminal ? previous!.evidence : [
       {

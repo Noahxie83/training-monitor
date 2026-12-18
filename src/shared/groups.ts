@@ -1,5 +1,5 @@
 import type { MonitorSnapshot } from './api';
-import type { AlertEvent, GpuDeviceDetail, GroupProgressMode, HostSnapshot, Registry, TaskRegistration, TaskSnapshot } from './contracts';
+import type { AlertEvent, GpuDeviceDetail, GroupProgressMode, HostSnapshot, Progress, ProgressUnit, Registry, TaskRegistration, TaskSnapshot } from './contracts';
 
 export type { GroupProgressMode } from './contracts';
 
@@ -15,6 +15,8 @@ export interface GroupProgressBucket {
   completedCount: number | null;
   targetCount: number | null;
   fraction: number | null;
+  unit: ProgressUnit | null;
+  progressScope: TaskProgressScope | null;
   taskIds: string[];
 }
 
@@ -23,9 +25,23 @@ export interface GroupProgressSummary {
   completedCount: number | null;
   targetCount: number | null;
   fraction: number | null;
+  unit: ProgressUnit | null;
+  progressScope: TaskProgressScope | 'tasks' | null;
+  compatible: boolean;
   buckets: GroupProgressBucket[];
   iterationsPerSecond: number | null;
   etaSeconds: number | null;
+}
+
+export type TaskProgressScope = 'global' | 'session' | 'current';
+
+export interface TaskDisplayProgress {
+  current: number | null;
+  total: number | null;
+  unit: ProgressUnit;
+  ratio: number | null;
+  scope: TaskProgressScope;
+  rawCurrent: number | null;
 }
 
 export interface GroupGpuCardAttribution {
@@ -40,7 +56,7 @@ export interface GroupGpuCardAttribution {
   cardUsedBytes: number | null;
   groupUsedBytes: number;
   otherUsedBytes: number;
-  freeBytes: number;
+  freeBytes: number | null;
   estimatedByCard: boolean;
   isGroupActive: boolean;
   workers: { taskId: string; label: string; pid: number | null; memoryBytes: number | null; status: 'running' | 'countdown' }[];
@@ -95,7 +111,14 @@ export interface TaskGroupProjection {
   isCrossHost: boolean;
   members: GroupMemberView[];
   counts: { total: number; running: number; waiting: number; completed: number; failed: number; stopped: number; disconnected: number };
-  gpuSummary: { activeGpuCount: number; totalHostsWithGpus: number; groupVramUsedBytes: number; involvedCardsTotalBytes: number };
+  gpuSummary: {
+    activeGpuCount: number;
+    totalHostsWithGpus: number;
+    groupVramUsedBytes: number;
+    involvedCardsTotalBytes: number | null;
+    capacityComplete: boolean;
+    memoryUsageFraction: number | null;
+  };
   progress: GroupProgressSummary;
   gpuHosts: GroupHostGpuSection[];
   waitingMembers: WaitingMember[];
@@ -149,6 +172,29 @@ function fraction(completed: number | null, target: number | null): number | nul
   return completed !== null && target !== null && target > 0 ? Math.min(1, completed / target) : null;
 }
 
+function normalizedUnit(unit: ProgressUnit | undefined, reportedUnit?: ProgressUnit): ProgressUnit {
+  const value = unit === 'unknown' || unit === 'completed_iterations' ? reportedUnit ?? unit : unit;
+  if (value === 'completed_iterations' || (value === 'unknown' && unit === 'completed_iterations')) return 'step';
+  return value ?? 'unknown';
+}
+
+export function resolveTaskDisplayProgress(progress: Progress): TaskDisplayProgress | null {
+  const tracks = [
+    { scope: 'global', current: progress.global.completedCount, total: progress.global.targetCount, unit: progress.global.unit },
+    { scope: 'session', current: progress.session.completedCount, total: progress.session.targetCount, unit: progress.session.unit },
+    { scope: 'current', current: progress.current, total: progress.total, unit: progress.unit },
+  ] as const;
+  const samples = tracks.map(track => {
+    const rawCurrent = finiteNonnegative(track.current);
+    const total = finiteNonnegative(track.total) || null;
+    const current = rawCurrent !== null && total !== null ? Math.min(rawCurrent, total) : rawCurrent;
+    return { current, total, rawCurrent, ratio: fraction(current, total), scope: track.scope,
+      unit: normalizedUnit(track.unit, progress.unit) };
+  });
+  return samples.find(sample => sample.ratio !== null) ?? samples.find(sample => sample.current !== null) ??
+    samples.find(sample => sample.total !== null) ?? null;
+}
+
 type MemberProgress = {
   task: TaskSnapshot;
   individualKey: string;
@@ -157,12 +203,17 @@ type MemberProgress = {
   directoryKey: string | null;
   completedCount: number | null;
   targetCount: number | null;
+  unit: ProgressUnit | null;
+  progressScope: TaskProgressScope | null;
   rate: number | null;
 };
 
 function memberProgress({ task, registration }: GroupMemberView): MemberProgress {
-  const { global, progressFreshness, freshness, iterationsPerSecond } = task.progress;
-  const targetCount = finiteNonnegative(global.targetCount) || null;
+  const { progressFreshness, freshness, iterationsPerSecond } = task.progress;
+  const display = resolveTaskDisplayProgress(task.progress);
+  const targetCount = display?.total ?? null;
+  const unit = display?.unit ?? null;
+  const progressScope = display?.scope ?? null;
   const lock = registration.sources.find(source => source.kind === 'queue_lock');
   const sharing = registration.autoStart?.gpuSharing?.groupId;
   const directory = registration.allowedDirectories.reduce<string | null>((longest, path) =>
@@ -170,14 +221,15 @@ function memberProgress({ task, registration }: GroupMemberView): MemberProgress
   // Escape host separators so a host ID cannot collide with another host's bucket.
   const host = task.hostId.replace(/%/g, '%25').replace(/:/g, '%3A');
   return {
-    task, targetCount,
-    completedCount: finiteNonnegative(global.completedCount),
-    rate: task.lifecycle === 'running' && (progressFreshness ?? freshness) === 'fresh'
+    task, targetCount, unit, progressScope,
+    completedCount: display?.current ?? null,
+    rate: task.lifecycle === 'running' && (progressFreshness ?? freshness) === 'fresh' &&
+        (task.progress.unit === undefined || task.progress.unit === 'unknown' || normalizedUnit(task.progress.unit) === unit)
       ? finiteNonnegative(iterationsPerSecond) || null : null,
     individualKey: `${host}::task::${task.taskId}`,
-    lockKey: lock ? `${host}::lock::${lock.path}` : null,
-    sharingKey: sharing && targetCount !== null ? `${host}::share::${sharing}::${targetCount}` : null,
-    directoryKey: directory && targetCount !== null ? `${host}::dir::${directory}::${targetCount}` : null,
+    lockKey: lock ? `${host}::lock::${JSON.stringify([lock.path, unit, progressScope])}` : null,
+    sharingKey: sharing && targetCount !== null ? `${host}::share::${JSON.stringify([sharing, targetCount, unit, progressScope])}` : null,
+    directoryKey: directory && targetCount !== null ? `${host}::dir::${JSON.stringify([directory, targetCount, unit, progressScope])}` : null,
   };
 }
 
@@ -189,7 +241,7 @@ export function aggregateGroupProgress(
   if (mode === 'tasks') {
     const completedCount = members.filter(({ task }) => task.lifecycle === 'completed').length;
     return { mode, completedCount, targetCount: members.length, fraction: fraction(completedCount, members.length),
-      buckets: [], iterationsPerSecond: null, etaSeconds: null };
+      unit: null, progressScope: 'tasks', compatible: true, buckets: [], iterationsPerSecond: null, etaSeconds: null };
   }
 
   const samples = members.map(memberProgress);
@@ -210,7 +262,8 @@ export function aggregateGroupProgress(
   }
 
   const queues = [...grouped].map(([bucketKey, queue]) => {
-    const hostId = queue[0]!.task.hostId;
+    const first = queue[0]!;
+    const hostId = first.task.hostId;
     const completedCount = queue.reduce<number | null>((max, sample) =>
       sample.completedCount === null ? max : Math.max(max ?? 0, sample.completedCount), null);
     const targetCount = queue.reduce<number | null>((max, sample) =>
@@ -220,10 +273,19 @@ export function aggregateGroupProgress(
       Date.parse(b.task.progress.observedAt ?? '') - Date.parse(a.task.progress.observedAt ?? '') ||
       (b.completedCount ?? -1) - (a.completedCount ?? -1))[0];
     const bucket: GroupProgressBucket = { bucketKey, hostId, label: hostLabels.get(hostId) ?? hostId,
-      completedCount, targetCount, fraction: fraction(completedCount, targetCount), taskIds: queue.map(sample => sample.task.taskId) };
+      completedCount: completedCount !== null && targetCount !== null ? Math.min(completedCount, targetCount) : completedCount,
+      targetCount, fraction: fraction(completedCount, targetCount), unit: first.unit, progressScope: first.progressScope,
+      taskIds: queue.map(sample => sample.task.taskId) };
     return { bucket, rate: latestRated?.rate ?? null };
   });
   const measured = queues.filter(({ bucket }) => bucket.targetCount !== null);
+  const firstMeasured = measured[0]?.bucket;
+  const compatible = firstMeasured === undefined || measured.every(({ bucket }) =>
+    bucket.unit === firstMeasured.unit && bucket.progressScope === firstMeasured.progressScope);
+  if (!compatible) {
+    return { mode, completedCount: null, targetCount: null, fraction: null, unit: null, progressScope: null, compatible,
+      buckets: queues.map(({ bucket }) => bucket), iterationsPerSecond: null, etaSeconds: null };
+  }
   const winner = mode === 'max' ? measured.sort((a, b) =>
     (b.bucket.completedCount ?? -1) - (a.bucket.completedCount ?? -1) || (b.bucket.fraction ?? -1) - (a.bucket.fraction ?? -1))[0] : undefined;
   const counted = mode === 'max' ? (winner ? [winner] : []) : measured;
@@ -233,6 +295,7 @@ export function aggregateGroupProgress(
   const etaSeconds = completedCount !== null && targetCount !== null && iterationsPerSecond
     ? finiteNonnegative(Math.max(0, targetCount - completedCount) / iterationsPerSecond) : null;
   return { mode, completedCount, targetCount, fraction: fraction(completedCount, targetCount),
+    unit: firstMeasured?.unit ?? null, progressScope: firstMeasured?.progressScope ?? null, compatible,
     buckets: (mode === 'max' ? counted : queues).map(({ bucket }) => bucket), iterationsPerSecond, etaSeconds };
 }
 
@@ -297,7 +360,8 @@ function projectGpuCard(hostId: string, device: GpuDeviceDetail, members: readon
     utilPct: finiteNonnegative(device.utilizationPct), tempC: finiteNonnegative(device.temperatureC),
     powerDrawW: finiteNonnegative(device.powerDrawW), powerLimitW: finiteNonnegative(device.powerLimitW),
     totalBytes, cardUsedBytes: measuredUsed === null ? null : usedBytes, groupUsedBytes,
-    otherUsedBytes: usedBytes - groupUsedBytes, freeBytes: totalBytes === null ? reportedFree ?? 0 : totalBytes - usedBytes,
+    otherUsedBytes: usedBytes - groupUsedBytes,
+    freeBytes: totalBytes !== null && measuredUsed !== null ? totalBytes - usedBytes : reportedFree,
     estimatedByCard, isGroupActive: workers.length > 0, workers,
   };
 }
@@ -424,13 +488,16 @@ export function projectTaskGroups(input: {
       .sort((a, b) => Number(b.severity === 'critical') - Number(a.severity === 'critical') ||
         (b.observedAt ?? '').localeCompare(a.observedAt ?? '') || natural(a.id, b.id));
     const mode = progressModes && Object.hasOwn(progressModes, groupId) ? progressModes[groupId] : undefined;
+    const capacityComplete = activeCards.every(card => card.totalBytes !== null && card.cardUsedBytes !== null);
+    const groupVramUsedBytes = sumKnown(activeCards.map(card => card.groupUsedBytes)) ?? 0;
+    const involvedCardsTotalBytes = capacityComplete ? sumKnown(activeCards.map(card => card.totalBytes)) ?? 0 : null;
     return {
       groupId, label: groupId, hostIds, isCrossHost: hostIds.length > 1, members, counts, gpuHosts, waitingMembers, attentionItems,
       isAllCompleted: counts.completed === counts.total,
       gpuSummary: {
         activeGpuCount: activeCards.length, totalHostsWithGpus: gpuHosts.filter(host => host.activeCardCount > 0).length,
-        groupVramUsedBytes: sumKnown(activeCards.map(card => card.groupUsedBytes)) ?? 0,
-        involvedCardsTotalBytes: sumKnown(activeCards.map(card => card.totalBytes)) ?? 0,
+        groupVramUsedBytes, involvedCardsTotalBytes, capacityComplete,
+        memoryUsageFraction: fraction(groupVramUsedBytes, involvedCardsTotalBytes),
       },
       progress: aggregateGroupProgress(members, mode, hostLabels),
     };

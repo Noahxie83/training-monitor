@@ -32,6 +32,18 @@ describe('last reported progress after a task exits', () => {
   it('does not label a status record as terminal while it reports running', () => {
     expect(fixture({ status: 'running' }).project().lifecycle).toBe('not_observed');
   });
+  it('corrects an inferred completion with the terminal record of the same attempt', () => {
+    const f = fixture();
+    const recorded = f.project();
+    const inferred = { ...recorded, lifecycle: 'completed' as const, exitCode: null,
+      reason: 'Training finished', confidence: 'medium' as const };
+    const amended = projectStatusRecord(inferred, f.task, f.host, f.observation, inferred);
+    expect(amended).toMatchObject({ lifecycle: 'failed', currentRun: inferred.currentRun, reason: 'CUDA out of memory' });
+    const different = fixture({ startTicks: '99' });
+    expect(projectStatusRecord(inferred, f.task, different.host, different.observation, inferred)).toBe(inferred);
+    const supervisor = { ...inferred, exitCode: 0 };
+    expect(projectStatusRecord(supervisor, f.task, f.host, f.observation, inferred)).toBe(supervisor);
+  });
   it('does not let an old failure override a visible replacement process', () => {
     const f = fixture();
     f.observation.processes.push({ key: { hostBootId: 'boot', pid: 84, startTicks: '200' }, role: 'unknown', cwd: '/run', scriptEntry: '/run/start.py', observedAt: f.observation.observedAt!, roleEvidence: 'exact_script_entry', directWriterSourceIds: [], writerEvidenceComplete: true, evidenceComplete: true, interpreterFlags: [] });

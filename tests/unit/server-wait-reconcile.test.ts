@@ -135,6 +135,17 @@ describe('changed server wait reconciliation', () => {
     expect(transport.cancelServerWait).not.toHaveBeenCalled();
   });
 
+  it.each(['task', 'host'] as const)('saves a grouping edit for an already-disabled %s while the host is offline', async (disabled) => {
+    const current = serverRegistry();
+    if (disabled === 'task') current.tasks[0]!.enabled = false;
+    else current.hosts[0]!.enabled = false;
+    const next = structuredClone(current);
+    next.tasks[0]!.group = 'Paper';
+    const provider = vi.fn().mockRejectedValue(new Error('HOST_OFFLINE'));
+    await expect(cancelChangedServerWaits(current, next, provider, controllerSignal)).resolves.toMatchObject({ pendingCancels: [] });
+    expect(provider).not.toHaveBeenCalled();
+  });
+
   it('does not cancel a structuredClone label edit', async () => {
     const current = serverRegistry();
     const next = structuredClone(current);

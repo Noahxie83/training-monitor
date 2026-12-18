@@ -18,6 +18,8 @@ import type {
   WebhookChannelConfig,
 } from './contracts';
 
+export type { SaveRegistryOptions } from './contracts';
+
 export interface MonitorSnapshot {
   version: 1;
   demo: boolean;
@@ -96,6 +98,8 @@ export interface ControlTaskRequest {
 export interface MonitorApi {
   getSnapshot(): Promise<MonitorSnapshot>;
   getRecentAlerts?(): Promise<AlertEvent[]>;
+  dismissAlert?(alertId: string): Promise<void>;
+  clearAlerts?(): Promise<void>;
   subscribe(listener: (update: MonitorUpdate) => void): () => void;
   requestRefresh(scope: { hostId?: string; taskId?: string }): Promise<void>;
   getLogs(query: LogQuery): Promise<LogPage>;
@@ -156,7 +160,11 @@ export interface DesktopApi {
   platform?: string;
   openGpuWindow(hostId?: string): Promise<void>;
   openGroupWindow?(groupId: string): Promise<void>;
+  focusTaskInMain?(taskId: string): Promise<void>;
+  dismissAlert?(alertId: string): Promise<void>;
   clearAlerts?(): Promise<void>;
+  markAlertsRead?(): Promise<void>;
+  onAlertsChanged?(listener: (alerts: AlertEvent[]) => void): () => void;
   setActiveTask?(taskId: string | null): Promise<void>;
   copyDiagnosticText?(text: string): Promise<void>;
   onGpuHostSelected(listener: (hostId: string) => void): () => void;

@@ -112,6 +112,16 @@ describe('group completion alerts', () => {
       expect(recent).toMatchObject([{ kind: 'group_completed', groupId }]);
       recent[0]!.title = 'overwritten';
       expect((await api.getRecentAlerts())[0]!.title).not.toBe('overwritten');
+      await api.dismissAlert(recent[0]!.alertId);
+      expect(await api.getRecentAlerts()).toEqual([]);
+      snapshot = sample(3);
+      await api.requestRefresh({});
+      snapshot = sample(4);
+      await api.requestRefresh({});
+      expect(await api.getRecentAlerts()).toMatchObject([{ kind: 'group_completed', groupId }]);
+      await api.clearAlerts();
+      expect(await api.getRecentAlerts()).toEqual([]);
+      expect(await api.getRecentAlerts()).toEqual([]);
     } finally {
       await api.stop();
     }

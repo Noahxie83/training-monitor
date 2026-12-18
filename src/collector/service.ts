@@ -1,4 +1,5 @@
-import { cancelChangedServerWaits, flushPendingRemoteCancels, type PendingRemoteCancel } from '../launch/reconcile';
+import { flushPendingRemoteCancels, reconcileServerWaitsForRegistryChange, restoreServerWait, targetsEnabledServerWait,
+  type PendingRemoteCancel, type ServerWaitRestore } from '../launch/reconcile';
 import { AutoStartController, launchConfigHash } from '../launch/controller';
 import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -60,7 +61,7 @@ import { projectTask } from '../domain/lifecycle';
 import { projectResources } from '../domain/resources';
 import { areProcessKeysEqual, isRegisteredProcessEntry, isStrongProcessKey, makeRunId, processEntry } from '../domain/identity';
 import { ingestStructuredBaselineRead } from '../domain/evidence';
-import { validatePreferences, validateRegistry } from '../shared/validate';
+import { validatePreferences, validateRegistry, validateSaveRegistryOptions } from '../shared/validate';
 import { nextBackoffMs } from './backoff';
 import { CollectorScheduler } from './scheduler';
 import { isRegisteredGpuProcess } from '../transport/gpu';
@@ -93,6 +94,8 @@ export interface ProductionMonitorOptions {
 
 export interface ProductionMonitorApi extends MonitorApi {
   getRecentAlerts(): Promise<AlertEvent[]>;
+  dismissAlert(alertId: string): Promise<void>;
+  clearAlerts(): Promise<void>;
   start(): Promise<void>;
   stop(): Promise<void>;
   setCollectionPaused(paused: boolean): void;
@@ -100,8 +103,12 @@ export interface ProductionMonitorApi extends MonitorApi {
   getHostEpoch?(hostId: string): string | null;
 }
 
-function taskMonitoringPolicy({ group: _group, ...task }: TaskRegistration): TaskRegistration {
-  return task;
+function taskMonitoringPolicy({ group: _group, autoStart: _autoStart, ...task }: TaskRegistration): TaskRegistration {
+  return { ...task, label: task.taskId };
+}
+
+function pendingCancelKey(item: PendingRemoteCancel): string {
+  return JSON.stringify([item.hostId, item.taskId, item.armId, item.configHash]);
 }
 
 const HOST_PROBE_INTERVAL_MS = 5_000;
@@ -532,7 +539,8 @@ class ProductionMonitor implements ProductionMonitorApi {
   private readonly lastTaskObservation = new Map<string, TaskObservation>();
   private readonly publishedLogSignatures = new Map<string, BoundedSignatureCache>();
   private readonly seededLogSources = new Set<string>();
-  private pendingRemoteCancels: PendingRemoteCancel[] = [];
+  private readonly pendingRemoteCancels = new Map<string, PendingRemoteCancel>();
+  private readonly pendingWaitRestores = new Map<string, ServerWaitRestore>();
   private readonly abort = new AbortController();
   private registryTail: Promise<void> = Promise.resolve();
   private lastRetentionAtMs = 0;
@@ -680,6 +688,8 @@ class ProductionMonitor implements ProductionMonitorApi {
 
   getLogs(query: LogQuery): Promise<LogPage> { return this.options.store.getLogs(query); }
   async getRecentAlerts(): Promise<AlertEvent[]> { return this.alertEngine.getRecentAlerts(); }
+  async dismissAlert(alertId: string): Promise<void> { this.alertEngine.dismissAlert(alertId); }
+  async clearAlerts(): Promise<void> { this.alertEngine.clearAlerts(); }
   searchLogs(query: LogSearchRequest): Promise<LogSearchPage> { return this.options.store.searchLogs(query); }
   cancelRequest(requestId: string): Promise<void> { return this.options.store.cancelRequest(requestId); }
 
@@ -690,27 +700,36 @@ class ProductionMonitor implements ProductionMonitorApi {
   async saveRegistry(registry: Registry, options?: SaveRegistryOptions): Promise<Registry> {
     if (!this.options.registrySaver) throw new Error('REGISTRY_SAVE_UNAVAILABLE');
     const validated = validateRegistry(registry);
-    // Serialized only against other registry saves — never blocked by an offline host!
-    const run = this.registryTail.catch(() => undefined).then(async () => {
+    const saveOptions = options === undefined ? undefined : validateSaveRegistryOptions(options);
+    return this.serializeRegistryChange(async () => {
       if (this.stopped) throw new Error('MONITOR_STOPPED');
       const current = await this.options.registryProvider();
       if (validated.revision !== current.revision) throw new Error('REVISION_CONFLICT');
-      await cancelChangedServerWaits(current, validated, this.options.transportProvider, this.abort.signal, {
-        forceLocal: options?.forceLocal === true,
+      const reconciliation = await reconcileServerWaitsForRegistryChange(current, validated, this.options.transportProvider, this.abort.signal, {
+        forceLocal: saveOptions?.forceLocal === true,
+        guardRefreshTaskIds: saveOptions?.guardRefreshTaskIds,
         now: this.options.clock,
-        onPendingCancel: async (pending) => {
-          if (this.options.store.enqueueRemoteCancel) {
-            await this.options.store.enqueueRemoteCancel(pending);
-            return;
-          }
-          this.pendingRemoteCancels = [
-            ...this.pendingRemoteCancels.filter((p) => !(p.hostId === pending.hostId && p.taskId === pending.taskId &&
-              p.armId === pending.armId && p.configHash === pending.configHash)),
-            pending,
-          ];
-        },
+        onRestoreNeeded: item => this.pendingWaitRestores.set(item.task.taskId, item),
       });
-      const saved = await this.options.registrySaver!(validated);
+      let saved: Registry;
+      try {
+        saved = await this.options.registrySaver!(reconciliation.registry);
+      } catch (error) {
+        await reconciliation.restoreCancelledWaits();
+        throw error;
+      }
+      for (const pending of reconciliation.pendingCancels) {
+        const key = pendingCancelKey(pending);
+        this.pendingRemoteCancels.set(key, pending);
+        if (this.options.store.enqueueRemoteCancel) {
+          try {
+            await this.options.store.enqueueRemoteCancel(pending);
+            this.pendingRemoteCancels.delete(key);
+          } catch {
+            // Keep the committed cancellation in memory if the store is temporarily unavailable.
+          }
+        }
+      }
       this.autoStart.synchronize(saved);
       this.syncRegisteredTasks(saved);
       this.syncRegisteredHosts(saved);
@@ -726,6 +745,10 @@ class ProductionMonitor implements ProductionMonitorApi {
       }
       return structuredClone(saved);
     });
+  }
+
+  private serializeRegistryChange<T>(action: () => Promise<T>): Promise<T> {
+    const run = this.registryTail.then(action);
     this.registryTail = run.then(() => undefined, () => undefined);
     return run;
   }
@@ -1268,14 +1291,7 @@ class ProductionMonitor implements ProductionMonitorApi {
       await this.options.store.saveHostSamples?.([hostRow]).catch(() => undefined);
     }
 
-    // Flush any queued forceLocal server-wait cancellations on reconnect!
-    let pendingCancels = await this.options.store.getPendingRemoteCancels?.(host.hostId) ?? this.pendingRemoteCancels;
-    if (transport) {
-      const { flushed, remaining } = await flushPendingRemoteCancels(host.hostId, transport, pendingCancels, this.abort.signal);
-      for (const item of flushed) await this.options.store.deleteRemoteCancel?.(item);
-      this.pendingRemoteCancels = this.pendingRemoteCancels.filter((item) => !flushed.includes(item));
-      pendingCancels = remaining;
-    }
+    const pendingCancels = transport ? await this.reconcileReconnectedHost(host.hostId, transport) : [];
 
     for (const task of tasks) {
       if (this.abort.signal.aborted) return;
@@ -1283,10 +1299,18 @@ class ProductionMonitor implements ProductionMonitorApi {
       const taskObservation = batchTaskObservations?.get(task.taskId)
         ?? await transport.probeTask(task, this.abort.signal);
       this.lastTaskObservation.set(task.taskId, taskObservation);
-      await this.collectTask(transport, task, host.target.kind, hostObservation, taskObservation, registry);
+      const prior = this.previousTasks.get(task.taskId) ?? null;
+      const observedKey = prior?.currentRun?.mainProcessKey;
+      const disappeared = observedKey !== undefined && taskObservation.freshness === 'fresh' && taskObservation.scanComplete &&
+        taskObservation.processScanError === null && !taskObservation.processes.some(process => areProcessKeysEqual(process.key, observedKey));
+      const attempt = () => disappeared ? this.autoStart.getManagedAttempt(task.taskId, observedKey, prior?.processes.main?.observedAt ?? prior?.statusObservedAt ?? null) : undefined;
+      const previouslyManaged = attempt();
       if (!pendingCancels.some((item) => item.hostId === host.hostId && item.taskId === task.taskId)) {
-        await this.autoStart.evaluate(host, task, hostObservation, transport, this.abort.signal, { force: manual });
+        const exitCheck = disappeared && (prior?.lifecycle === 'running' || previouslyManaged?.exitCode === null);
+        await this.autoStart.evaluate(host, task, hostObservation, transport, this.abort.signal, { force: manual || exitCheck });
       }
+      const managed = attempt() ?? previouslyManaged;
+      await this.collectTask(transport, task, host.target.kind, hostObservation, taskObservation, registry, managed);
     }
     const nowMs = this.options.clock();
     this.lastHostAttemptAtMs.set(host.hostId, nowMs);
@@ -1294,6 +1318,37 @@ class ProductionMonitor implements ProductionMonitorApi {
       this.lastRetentionAtMs = nowMs;
       void this.options.store.retain(iso(nowMs)).catch(() => undefined);
     }
+  }
+
+  private async reconcileReconnectedHost(hostId: string, transport: Transport): Promise<PendingRemoteCancel[]> {
+    const stored = await this.options.store.getPendingRemoteCancels?.(hostId) ?? [];
+    if (stored.length === 0 && ![...this.pendingRemoteCancels.values()].some(item => item.hostId === hostId) &&
+        ![...this.pendingWaitRestores.values()].some(item => item.task.hostId === hostId)) return [];
+    return this.serializeRegistryChange(async () => {
+      const current = await this.options.registryProvider();
+      for (const [taskId, item] of this.pendingWaitRestores) {
+        if (item.task.hostId !== hostId) continue;
+        if (!targetsEnabledServerWait(current, hostId, taskId, item.task.autoStart!.armId, item.configHash) ||
+            await restoreServerWait(transport, item, this.abort.signal)) this.pendingWaitRestores.delete(taskId);
+      }
+      const queued = new Map((await this.options.store.getPendingRemoteCancels?.(hostId) ?? []).map(item => [pendingCancelKey(item), item]));
+      for (const [key, item] of this.pendingRemoteCancels) if (item.hostId === hostId) queued.set(key, item);
+      const discard: PendingRemoteCancel[] = [];
+      const pending = [...queued.values()].filter(item => {
+        if ((item.targetRevision !== undefined && item.targetRevision > current.revision) ||
+            targetsEnabledServerWait(current, item.hostId, item.taskId, item.armId, item.configHash)) {
+          discard.push(item);
+          return false;
+        }
+        return true;
+      });
+      const { flushed, remaining } = await flushPendingRemoteCancels(hostId, transport, pending, this.abort.signal);
+      for (const item of [...discard, ...flushed]) {
+        await this.options.store.deleteRemoteCancel?.(item);
+        this.pendingRemoteCancels.delete(pendingCancelKey(item));
+      }
+      return remaining;
+    });
   }
 
   private buildHostSnapshot(host: HostRegistration, observation: HostObservation): HostSnapshot {
@@ -1347,11 +1402,13 @@ class ProductionMonitor implements ProductionMonitorApi {
     hostObservation: HostObservation,
     taskObservation: TaskObservation,
     registry: Registry,
+    managed?: { exitCode: number | null },
   ): Promise<void> {
     let observedAt = iso(this.options.clock());
     let bindingState = this.bindings.get(task.taskId) ?? this.initialBinding(task.taskId);
-    const sourceStates: PersistedObservation['sourceStates'] = {};
-    const sourceGenerations: Record<string, string> = {};
+    const sourceStates: PersistedObservation['sourceStates'] = Object.create(null);
+    const sourceGenerations: Record<string, string> = Object.create(null);
+    const prior = this.previousTasks.get(task.taskId) ?? null;
 
     const logSources = task.sources.filter((source) => source.kind === 'log');
     const logCache: LogSamplingCache = { cursors: new Map(), tails: new Map(), trainingOutputs: new WeakMap() };
@@ -1377,6 +1434,10 @@ class ProductionMonitor implements ProductionMonitorApi {
     }
 
     for (const sourceId of logCache.cursors.keys()) logCache.tails.set(sourceId, await this.readLogTail(task.taskId, sourceId));
+    const cursorIdentities = () => [...logCache.cursors.values()].map(({ sourceId, generation, fileIdentity }) => ({ sourceId, generation, fileIdentity }));
+    const terminalLogSources = task.attributionMode === 'log_only' && !prior?.currentRun &&
+      (prior?.lifecycle === 'completed' || prior?.lifecycle === 'failed') ? prior.logRunSources ?? cursorIdentities() : null;
+    let logRunRestarted = false;
     if (logCache.cursors.size > 0) {
       bindingState = this.applyBindings(task, taskObservation, bindingState, observedAt, logCache);
     }
@@ -1403,7 +1464,15 @@ class ProductionMonitor implements ProductionMonitorApi {
           const tail = logCache.tails.get(source.sourceId) ?? [];
           logCache.tails.set(source.sourceId, mergeLogTail(tail, batch.events));
         }
-        bindingState = this.applyBindings(task, taskObservation, bindingState, batch.ingestedAt, logCache, batch.events);
+        const terminalSource = logRunRestarted ? undefined : terminalLogSources?.find(item => item.sourceId === source.sourceId);
+        const changedLog = terminalSource && (terminalSource.generation !== cursor.generation ||
+          terminalSource.fileIdentity?.dev !== cursor.fileIdentity?.dev || terminalSource.fileIdentity?.inode !== cursor.fileIdentity?.inode);
+        const restart = changedLog ? this.sampleLogOutputs(task, taskObservation, logCache, batch.events, [], true).outputSamples[source.sourceId] : undefined;
+        const nextBindings = this.applyBindings(task, taskObservation, bindingState, batch.ingestedAt, logCache, batch.events, restart);
+        if (restart && nextBindings.activeRunId && nextBindings.activeRunId !== bindingState.activeRunId && !nextBindings.activeMainKey) {
+          logRunRestarted = true;
+        }
+        bindingState = nextBindings;
         for (const event of batch.events) {
           const ingested = ingestCompleteRecord(event, bindingState);
           bindingState = ingested.state;
@@ -1441,7 +1510,6 @@ class ProductionMonitor implements ProductionMonitorApi {
     }
 
     this.bindings.set(task.taskId, bindingState);
-    const prior = this.previousTasks.get(task.taskId) ?? null;
     const { outputSamples, tailLogLines } = this.sampleLogOutputs(task, taskObservation, logCache, newlyCommittedEvents, bindingState.completeRecords);
     observedAt = iso(this.options.clock());
 
@@ -1471,8 +1539,8 @@ class ProductionMonitor implements ProductionMonitorApi {
       checkpoint = toPublicCheckpoint(record);
     }
 
-    const autoStartStatus = this.autoStart.getStatus(task.taskId);
-    const managedExitCode = typeof autoStartStatus?.exitCode === 'number' ? autoStartStatus.exitCode : undefined;
+    const managedExitCode = managed?.exitCode;
+    const managedExitPending = managedExitCode === null;
     const logOnlyActive = task.attributionMode === 'log_only' &&
       (newlyCommittedEvents.length > 0 || Object.keys(outputSamples).length > 0);
     const procMetrics = processCpuRssMetrics(task, taskObservation, observedAt);
@@ -1487,11 +1555,19 @@ class ProductionMonitor implements ProductionMonitorApi {
       checkpoint,
       tailLogLines: tailLogLines.length > 0 ? tailLogLines : undefined,
       managedExitCode,
+      managedExitPending,
       logOnlyActive,
+      logRunRestarted,
       resources: taskResources(hostObservation.gpu, prior, observedAt, procMetrics),
     });
+    if (projected.attributionConfidence === 'log_only' && projected.lifecycle === 'running') {
+      projected.logRunSources = cursorIdentities();
+    } else if (task.attributionMode === 'log_only' && (projected.lifecycle === 'completed' || projected.lifecycle === 'failed') &&
+        !projected.currentRun) {
+      projected.logRunSources = terminalLogSources ?? prior?.logRunSources ?? cursorIdentities();
+    }
     projected = retainObservedRun(projected, task, taskObservation);
-    projected = projectStatusRecord(projected, task, hostObservation, taskObservation, prior);
+    projected = projectStatusRecord(projected, task, hostObservation, taskObservation, prior, managedExitPending);
     projected = withTaskGpu(projected, prior, task, taskObservation, observedAt);
     const snapshot = this.storeSnapshotFor(projected, task);
     if (newlyCommittedEvents.length > 0) {
@@ -1512,8 +1588,9 @@ class ProductionMonitor implements ProductionMonitorApi {
     observedAt: string,
     logCache: LogSamplingCache,
     committedEvents: LogEvent[] = [],
+    logRestartSample?: TrainerOutputObservation,
   ): BindingState {
-    const sourceInfo: Record<string, { generation: string; eofBytes: string; fileIdentity: { dev: string; inode: string } | null; committedOffset: string }> = {};
+    const sourceInfo: Record<string, { generation: string; eofBytes: string; fileIdentity: { dev: string; inode: string } | null; committedOffset: string }> = Object.create(null);
     for (const source of taskObservation.sources) {
       const cursor = logCache.cursors.get(source.sourceId);
       if (!cursor) continue;
@@ -1521,7 +1598,7 @@ class ProductionMonitor implements ProductionMonitorApi {
         generation: cursor.generation,
         committedOffset: cursor.committedOffset,
         eofBytes: source.eofBytes ?? cursor.committedOffset,
-        fileIdentity: source.fileIdentity,
+        fileIdentity: cursor.fileIdentity,
       };
     }
     const observerEpoch = this.hostEpochs.get(task.hostId);
@@ -1536,6 +1613,7 @@ class ProductionMonitor implements ProductionMonitorApi {
       taskObservation,
       sourceInfo,
       outputSamples,
+      logRestartSample,
     });
   }
 
@@ -1718,9 +1796,10 @@ class ProductionMonitor implements ProductionMonitorApi {
     logCache: LogSamplingCache,
     committedEvents: LogEvent[] = [],
     retainedRecords: LogEvent[] = [],
+    committedOnly = false,
   ): { outputSamples: Record<string, TrainerOutputObservation>; tailLogLines: string[] } {
     const logSources = task.sources.filter((item) => item.kind === 'log');
-    const outputSamples: Record<string, TrainerOutputObservation> = {};
+    const outputSamples: Record<string, TrainerOutputObservation> = Object.create(null);
     const tailLogLines: string[] = [];
 
     for (const source of logSources) {
@@ -1728,13 +1807,17 @@ class ProductionMonitor implements ProductionMonitorApi {
       const cursor = logCache.cursors.get(source.sourceId);
       if (!cursor) continue;
       const tail = logCache.tails.get(source.sourceId) ?? [];
-      for (const item of tail.slice(0, 30).reverse()) {
-        if (item.text) tailLogLines.push(item.text);
+      if (!committedOnly) {
+        for (const item of tail.filter(event => event.generation === cursor.generation).slice(0, 30).reverse()) {
+          if (item.text) tailLogLines.push(item.text);
+        }
       }
       if (!observed?.fileIdentity || !observed.observedAt) continue;
-      const batchSamples = committedEvents.filter((item) => item.sourceId === source.sourceId).reverse();
+      if (cursor.fileIdentity && (cursor.fileIdentity.dev !== observed.fileIdentity.dev || cursor.fileIdentity.inode !== observed.fileIdentity.inode)) continue;
+      const batchSamples = committedEvents.filter((item) => item.sourceId === source.sourceId);
       const history = retainedRecords.filter((item) => item.sourceId === source.sourceId).reverse();
-      const event = [...batchSamples, ...tail, ...history].find((item) => {
+      const candidates = committedOnly ? batchSamples : [...batchSamples.reverse(), ...tail, ...history];
+      const event = candidates.find((item) => {
         if (!(item.generation === cursor.generation &&
           item.recordComplete === true && item.text && !item.displayTruncated && !item.prefixIncomplete && !item.reason &&
           item.startOffset !== null && item.endOffset !== null &&

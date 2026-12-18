@@ -38,6 +38,102 @@ function makeRegistry(): Registry {
   };
 }
 
+function waitReply(task: Registry['tasks'][number], configHash: string, state: ServerWaitResult['state']): ServerWaitResult {
+  return { armId: task.autoStart!.armId, configHash, state, idleElapsedSeconds: 0, requiredIdleSeconds: task.autoStart!.idleSeconds,
+    lastCheckedAt: null, startedAt: null, pid: null, errorCode: null, message: null, sessionName: null, selectedDeviceId: null };
+}
+
+async function reconcileMonitor(registry: Registry, transports: Map<string, Partial<Transport>>) {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'monitor-reconcile-audit-'));
+  const observedAt = '2026-11-26T00:00:00Z';
+  const clock = () => Date.parse(observedAt);
+  const store = await openStore({ directory, now: clock });
+  const registrySaver = vi.fn(async (next: Registry) => (registry = { ...next, revision: registry.revision + 1 }));
+  const api = createProductionApi({
+    store, clock, registrySaver, registryProvider: async () => registry,
+    transportProvider: (host) => ({
+      probeHost: async () => ({ hostId: host.hostId, connection: 'connected', scanComplete: true,
+        observedAt, freshness: 'fresh', hostBootId: 'boot', errorCode: null, phase: null }),
+      probeTask: async (task) => ({ taskId: task.taskId, hostId: host.hostId, scanComplete: true,
+        observedAt, freshness: 'fresh', processScanError: null, errorCode: null, sources: [], processes: [] }),
+      ...transports.get(host.hostId),
+    } as Transport),
+  });
+  api.setCollectionPaused(true);
+  await api.start();
+  return { api, store, registrySaver, async close() { await api.stop(); await rm(directory, { recursive: true, force: true }); } };
+}
+
+describe('registry cancellation recovery', () => {
+  it('restores an actual pending wait on host A when host B aborts a non-force save', async () => {
+    const registry = makeRegistry();
+    const [hostA] = registry.hosts;
+    const [taskA] = registry.tasks;
+    const hash = launchConfigHash(hostA!, taskA!);
+    registry.hosts.push({ ...hostA!, hostId: 'host-b', target: { kind: 'ssh', alias: 'other' } });
+    registry.tasks.push({ ...taskA!, taskId: 'task-b', hostId: 'host-b',
+      sources: [{ ...taskA!.sources[0]!, sourceId: 'log-b' }],
+      autoStart: { ...taskA!.autoStart!, launch: { ...taskA!.autoStart!.launch, logSourceId: 'log-b' } } });
+    const cancelToken = '0aea33c4-9014-4dd1-abcb-0fcb55360f66';
+    let state: ServerWaitResult['state'] = 'waiting';
+    const restore = vi.fn(async () => { state = 'waiting'; return waitReply(taskA!, hash, state); });
+    const test = await reconcileMonitor(registry, new Map<string, Partial<Transport>>([
+      [hostA!.hostId, {
+        getServerWait: async () => waitReply(taskA!, hash, state),
+        ensureServerWait: async () => waitReply(taskA!, hash, state),
+        cancelServerWaits: async () => {
+          state = 'cancelled';
+          return new Map([[taskA!.taskId, { ...waitReply(taskA!, hash, state), cancelledWait: true, cancelToken }]]);
+        },
+        restoreServerWait: restore,
+      }],
+      ['host-b', { cancelServerWaits: async () => { throw new Error('HOST_OFFLINE'); } }],
+    ]));
+    try {
+      await test.api.requestRefresh({ hostId: hostA!.hostId });
+      await expect(test.api.saveRegistry({ ...registry, tasks: [] })).rejects.toMatchObject({
+        code: 'HOST_UNREACHABLE_RECONCILE', affectedTasks: [expect.objectContaining({ hostId: 'host-b', taskId: 'task-b' })],
+      });
+      expect(test.registrySaver).not.toHaveBeenCalled();
+      expect(restore).toHaveBeenCalledWith(taskA, hash, cancelToken, expect.any(AbortSignal));
+      await test.api.requestRefresh({ hostId: hostA!.hostId });
+      expect((await test.api.getSnapshot()).tasks.find(task => task.taskId === taskA!.taskId)?.autoStart)
+        .toMatchObject({ phase: 'waiting', errorCode: null, remoteConfirmed: true, armId: taskA!.autoStart!.armId });
+    } finally { await test.close(); }
+  });
+
+  it('discards a failed forceLocal save and any legacy pending cancel for the still-active arm', async () => {
+    const registry = makeRegistry();
+    const [host] = registry.hosts;
+    const [task] = registry.tasks;
+    const hash = launchConfigHash(host!, task!);
+    const cancel = vi.fn().mockRejectedValue(new Error('HOST_OFFLINE'));
+    const test = await reconcileMonitor(registry, new Map([[host!.hostId, {
+      cancelServerWait: cancel,
+      getServerWait: async () => waitReply(task!, hash, 'waiting'),
+      ensureServerWait: async () => waitReply(task!, hash, 'waiting'),
+    }]]));
+    try {
+      test.registrySaver.mockRejectedValueOnce(new Error('REGISTRY_WRITE_FAILED'));
+      const next = structuredClone(registry);
+      next.tasks[0]!.autoStart!.enabled = false;
+      await expect(test.api.saveRegistry(next, { forceLocal: true })).rejects.toThrow('REGISTRY_WRITE_FAILED');
+      expect(await test.store.getPendingRemoteCancels!(host!.hostId)).toEqual([]);
+      expect(cancel).toHaveBeenCalledOnce();
+      expect((await test.api.getRegistry()).tasks[0]!.autoStart).toEqual(task!.autoStart);
+
+      // Simulate an orphaned queue entry produced by an older application build.
+      await test.store.enqueueRemoteCancel!({ hostId: host!.hostId, taskId: task!.taskId, task: task!,
+        configHash: hash, armId: task!.autoStart!.armId, queuedAt: '2026-11-26T00:00:00Z' });
+      cancel.mockResolvedValue(waitReply(task!, hash, 'cancelled'));
+      await test.api.requestRefresh({});
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(await test.store.getPendingRemoteCancels!(host!.hostId)).toEqual([]);
+      expect((await test.api.getSnapshot()).tasks[0]!.autoStart).toMatchObject({ phase: 'waiting', errorCode: null });
+    } finally { await test.close(); }
+  });
+});
+
 describe('Phase 2 auto-start passthrough, controller error surfacing, and offline reconcile', () => {
   it('preserves gpuDeviceIds, gpuExcludeIds, requiredGpuCount, cudaVisibleDevicesMode, and maxRetries through AutoStartFields', () => {
     const reg = makeRegistry();

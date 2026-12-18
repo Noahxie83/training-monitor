@@ -2,14 +2,15 @@ import { BrowserWindow, clipboard, dialog, ipcMain, type IpcMainEvent, type IpcM
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { CopyCommandRequest, MonitorApi, OpenSshTerminalRequest } from '../shared/api';
-import type { Preferences, Registry, SaveRegistryOptions } from '../shared/contracts';
+import type { AlertEvent, Preferences, Registry, SaveRegistryOptions } from '../shared/contracts';
 import { MONITOR_API_KEYS } from '../shared/api';
 import type { HostUnreachableReconcileError } from '../launch/reconcile';
 import { CHANNELS } from './channels';
-import { rendererEntryUrl, syncWindowTheme } from './window';
+import { rendererEntryUrl, sendToWindowWhenLoaded, syncWindowTheme } from './window';
 import { discoverSshHosts, discoverWslDistros } from '../transport/discovery';
 import { buildHelperCommand, buildManagedTmuxAttachRemoteCommand, openLocalSshTerminal } from './notifications';
 import {
+  validateAlertId,
   validateControlTaskRequest,
   validateDiscoveredProcesses,
   validateDiscoveredSshHosts,
@@ -27,6 +28,8 @@ import {
   validatePreferences,
   validateRecentAlerts,
   validateRegistry,
+  validateSaveRegistryOptions,
+  validateTaskId,
   validateWebhookChannelConfig,
 } from '../shared/validate';
 
@@ -40,8 +43,10 @@ const MAX_CONTENTS_SUBSCRIPTIONS = 8;
 interface MonitorWindows {
   openGpuWindow: (hostId?: string) => void;
   openGroupWindow?: (groupId: string) => void;
+  showMainWindow?: () => BrowserWindow | undefined;
   setActiveTask?: (taskId: string | null, source: WebContents) => void;
-  clearAlerts?: (source: WebContents) => void;
+  markAlertsRead?: (source: WebContents) => void;
+  onAlertsChanged?: (alerts: AlertEvent[]) => void;
   onPreferencesChanged?: (preferences: Preferences) => void;
 }
 
@@ -61,6 +66,13 @@ function observeContents(contents: Electron.WebContents): void {
 }
 
 export function registerMonitorIpc(api: MonitorApi, windows?: MonitorWindows): () => void {
+  const publishAlertHistory = async () => {
+    const alerts = api.getRecentAlerts ? validateRecentAlerts(await api.getRecentAlerts()) : [];
+    for (const window of BrowserWindow.getAllWindows()) {
+      if (!window.isDestroyed()) window.webContents.send(CHANNELS.alertsChanged, alerts);
+    }
+    windows?.onAlertsChanged?.(alerts);
+  };
   const managedSession = async (hostId: string, taskId?: string): Promise<string | undefined> => {
     if (!taskId) return undefined;
     const snapshot = await api.getSnapshot();
@@ -122,18 +134,11 @@ export function registerMonitorIpc(api: MonitorApi, windows?: MonitorWindows): (
       assertSender(event);
       let rawRegistry: unknown = arg;
       let options: SaveRegistryOptions | undefined;
-      if (arg && typeof arg === 'object' && !Array.isArray(arg) && 'registry' in arg && !('version' in arg)) {
+      if (arg && typeof arg === 'object' && !Array.isArray(arg) && Object.hasOwn(arg, 'registry') && !Object.hasOwn(arg, 'version')) {
         const wrapped = arg as { registry?: unknown; options?: unknown };
         if (Object.keys(wrapped).some((k) => k !== 'registry' && k !== 'options')) throw new TypeError('INVALID_REGISTRY');
         rawRegistry = wrapped.registry;
-        if (wrapped.options !== undefined) {
-          if (!wrapped.options || typeof wrapped.options !== 'object' || Array.isArray(wrapped.options) ||
-              Object.keys(wrapped.options).some((k) => k !== 'forceLocal') ||
-              ((wrapped.options as { forceLocal?: unknown }).forceLocal !== undefined && typeof (wrapped.options as { forceLocal?: unknown }).forceLocal !== 'boolean')) {
-            throw new TypeError('INVALID_SAVE_REGISTRY_OPTIONS');
-          }
-          options = wrapped.options as SaveRegistryOptions;
-        }
+        if (wrapped.options !== undefined) options = validateSaveRegistryOptions(wrapped.options);
       }
       const registry = await api.saveRegistry(validateRegistry(rawRegistry), options).then(validateRegistry).catch((error: unknown) => {
         const reconcile = error as Partial<HostUnreachableReconcileError>;
@@ -219,14 +224,35 @@ export function registerMonitorIpc(api: MonitorApi, windows?: MonitorWindows): (
       if (!windows?.openGroupWindow) throw new Error('GROUP_WINDOW_UNAVAILABLE');
       windows.openGroupWindow(groupId);
     }],
+    [CHANNELS.focusTaskInMain, async (event, arg) => {
+      assertSender(event);
+      const taskId = validateTaskId(arg);
+      const task = validateRegistry(await api.getRegistry()).tasks.find(item => item.taskId === taskId);
+      if (!task) throw new Error('TASK_NOT_REGISTERED');
+      const window = windows?.showMainWindow?.();
+      if (window) sendToWindowWhenLoaded(window, CHANNELS.focusTask, { taskId, hostId: task.hostId });
+    }],
     [CHANNELS.activeTask, (event, arg) => {
       assertSender(event);
       if (arg !== null && (typeof arg !== 'string' || !arg || arg.length > 256)) throw new TypeError('INVALID_TASK_ID');
       windows?.setActiveTask?.(arg, event.sender);
     }],
-    [CHANNELS.clearAlerts, (event) => {
+    [CHANNELS.dismissAlert, async (event, arg) => {
       assertSender(event);
-      windows?.clearAlerts?.(event.sender);
+      const alertId = validateAlertId(arg);
+      await api.dismissAlert?.(alertId);
+      await publishAlertHistory();
+    }],
+    [CHANNELS.clearAlerts, async (event, arg) => {
+      assertSender(event);
+      if (arg !== undefined) throw new TypeError('INVALID_CLEAR_ALERTS_REQUEST');
+      await api.clearAlerts?.();
+      await publishAlertHistory();
+    }],
+    [CHANNELS.markAlertsRead, (event, arg) => {
+      assertSender(event);
+      if (arg !== undefined) throw new TypeError('INVALID_MARK_ALERTS_READ_REQUEST');
+      windows?.markAlertsRead?.(event.sender);
     }],
     [CHANNELS.copyDiagnostic, (event, arg) => {
       assertSender(event);

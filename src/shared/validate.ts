@@ -21,6 +21,7 @@ import type {
   Preferences,
   Registry,
   ResourceMetric,
+  SaveRegistryOptions,
   Stamp,
   TaskSnapshot,
   WebhookChannelConfig,
@@ -127,9 +128,35 @@ function normalizeGroupId(value: unknown, code: string): string | undefined {
 }
 
 export function validateGroupId(value: unknown, code = 'INVALID_GROUP_ID'): string {
+  if (typeof value !== 'string' || value.length > 256) throw new TypeError(code);
   const groupId = normalizeGroupId(value, code);
   if (groupId === undefined) throw new TypeError(code);
   return groupId;
+}
+
+export function validateTaskId(value: unknown, code = 'INVALID_TASK_ID'): string {
+  if (typeof value !== 'string' || value.length > 1024 || !value.trim() || CONTROL_CHARS.test(value) || /[\uD800-\uDFFF]/u.test(value)) {
+    throw new TypeError(code);
+  }
+  return value;
+}
+
+export function validateAlertId(value: unknown): string {
+  if (typeof value !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(value)) throw new TypeError('INVALID_ALERT_ID');
+  return value;
+}
+
+export function validateSaveRegistryOptions(value: unknown): SaveRegistryOptions {
+  const code = 'INVALID_SAVE_REGISTRY_OPTIONS';
+  const options = object(value, code);
+  exact(options, ['forceLocal', 'guardRefreshTaskIds'], code);
+  const { forceLocal, guardRefreshTaskIds } = options;
+  if (forceLocal !== undefined && typeof forceLocal !== 'boolean') throw new TypeError(code);
+  if (guardRefreshTaskIds === undefined) return forceLocal === undefined ? {} : { forceLocal };
+  if (!Array.isArray(guardRefreshTaskIds) || guardRefreshTaskIds.length > 1024) throw new TypeError(code);
+  const taskIds = Array.from(guardRefreshTaskIds, id => validateTaskId(id, code));
+  if (new Set(taskIds).size !== taskIds.length) throw new TypeError(code);
+  return { ...(forceLocal === undefined ? {} : { forceLocal }), guardRefreshTaskIds: taskIds };
 }
 
 function isBoundedPreview(value: unknown): value is string | null {
@@ -532,7 +559,7 @@ export function validateTaskSnapshot(value: unknown): TaskSnapshot {
   const t = object(value, 'INVALID_TASK_SNAPSHOT');
   exact(t, [
     'version', 'taskId', 'hostId', 'lifecycle', 'freshness', 'statusObservedAt',
-    'confidence', 'attributionConfidence', 'exitCode', 'terminalSummary', 'reason',
+    'confidence', 'attributionConfidence', 'exitCode', 'terminalSummary', 'logRunSources', 'reason',
     'evidence', 'currentRun', 'processes', 'queueLock', 'progress', 'checkpoint',
     'resources', 'gpuUsage', 'autoStart',
   ], 'INVALID_TASK_SNAPSHOT');
@@ -552,6 +579,19 @@ export function validateTaskSnapshot(value: unknown): TaskSnapshot {
     exact(item, ['kind', 'sourceId', 'observedAt', 'confidence', 'summary'], 'INVALID_TASK_SNAPSHOT');
     if (!string(item.kind) || !nullableString(item.sourceId) || !validTime(item.observedAt) || item.observedAt === null || !enumIs(item.confidence, ['high', 'medium', 'low', 'none']) || !string(item.summary, true)) {
       throw new TypeError('INVALID_TASK_SNAPSHOT');
+    }
+  }
+  if (t.logRunSources !== undefined) {
+    if (!Array.isArray(t.logRunSources)) throw new TypeError('INVALID_TASK_SNAPSHOT');
+    for (const entry of t.logRunSources) {
+      const source = object(entry, 'INVALID_TASK_SNAPSHOT');
+      exact(source, ['sourceId', 'generation', 'fileIdentity'], 'INVALID_TASK_SNAPSHOT');
+      if (!string(source.sourceId) || !string(source.generation)) throw new TypeError('INVALID_TASK_SNAPSHOT');
+      if (source.fileIdentity !== null) {
+        const identity = object(source.fileIdentity, 'INVALID_TASK_SNAPSHOT');
+        exact(identity, ['dev', 'inode'], 'INVALID_TASK_SNAPSHOT');
+        if (!string(identity.dev) || !string(identity.inode)) throw new TypeError('INVALID_TASK_SNAPSHOT');
+      }
     }
   }
   if (t.currentRun !== null) {

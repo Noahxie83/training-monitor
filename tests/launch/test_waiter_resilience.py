@@ -356,6 +356,47 @@ class WaiterResilienceTests(unittest.TestCase):
         self.assertEqual(reply["state"], "cancelled")
         spawn.assert_not_called()
 
+    def test_restores_a_cancelled_pending_wait_after_its_wrapper_exits(self):
+        ensure = self.request(retryOnExit=False)
+        bundle = self.worker_bundle()
+        manager = agent._lightweight_launcher()
+        cancel = self.request("cancel_server_wait")
+        workers = []
+        popen = subprocess.Popen
+
+        def track_worker(*args, **kwargs):
+            worker = popen(*args, **kwargs)
+            workers.append(worker)
+            return worker
+
+        def reap_workers():
+            for worker in workers:
+                try:
+                    worker.wait(timeout=4)
+                except subprocess.TimeoutExpired:
+                    worker.terminate()
+                    worker.wait(timeout=4)
+                    raise
+
+        self.addCleanup(reap_workers)
+        self.addCleanup(agent.cancel_server_wait, cancel, manager)
+        tracker = mock.patch.object(agent.subprocess, "Popen", side_effect=track_worker)
+        tracker.start()
+        self.addCleanup(tracker.stop)
+        with mock.patch.object(agent, "_select_backend", return_value=("setsid", None)):
+            agent.ensure_server_wait(ensure, launcher, worker_source=bundle)
+        first_owner = self.wait_for(lambda: self.record().get("watcherOwner"))
+        cancelled = agent.cancel_server_wait(cancel, manager)
+        self.assertTrue(cancelled["cancelledWait"])
+        self.wait_for(lambda: agent._probe_lifetime_lock(str(self.state), self.job_key, launcher) == "missing")
+
+        restored = agent.restore_server_wait(self.request("restore_server_wait", cancelToken=cancelled["cancelToken"]), manager)
+        self.assertTrue(restored["restorePending"])
+        agent.ensure_server_wait(ensure, launcher, worker_source=bundle)
+        self.wait_for(lambda: self.record().get("watcherOwner") not in (None, first_owner))
+        self.assertEqual(agent.get_server_wait(self.request("get_server_wait"), manager)["state"], "waiting")
+        self.assertIsNone(self.record().get("pid"))
+
     def test_lifetime_probe_does_not_create_or_treat_io_failure_as_absence(self):
         path = agent._lifetime_lock_path(str(self.state), self.job_key)
         self.assertEqual(agent._probe_lifetime_lock(str(self.state), self.job_key, launcher), "missing")

@@ -1,0 +1,195 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { demoTask } from '../../src/mocks/fixtures';
+import type { Registry, TaskRegistration } from '../../src/shared/contracts';
+import type { ServerWaitResult, Transport } from '../../src/transport/types';
+import { createLiveMonitor, liveRegistry } from './live-monitor-fixture';
+
+const initialArm = '11111111-2222-4333-8444-555555555555';
+const refreshedArm = '99999999-2222-4333-8444-555555555555';
+const processKey = { hostBootId: 'boot-a', pid: 42, startTicks: '100' };
+const startedAt = '2026-10-21T00:00:00.000Z';
+const monitors: Awaited<ReturnType<typeof createLiveMonitor>>[] = [];
+afterEach(async () => { await Promise.all(monitors.splice(0).map(monitor => monitor.close())); });
+
+function registryForRun(logOnly = false, autoStart = true): Registry {
+  const registry = liveRegistry();
+  const task = registry.tasks[0]!;
+  task.logFormat = 'generic';
+  if (logOnly) task.attributionMode = 'log_only';
+  if (autoStart) task.autoStart = {
+    execution: 'server_tmux', enabled: true, armId: initialArm, idleSeconds: 10, maxUtilizationPercent: 5,
+    maxMemoryMiB: 1024, retryOnExit: true, gpuDeviceIds: [],
+    launch: { pythonPath: '/usr/bin/python3', entryPath: '/allowed/task-a/train.py', cwd: '/allowed/task-a', arguments: '', logSourceId: 'source-a' },
+  };
+  return registry;
+}
+
+function waitResult(task: TaskRegistration, configHash: string, state: ServerWaitResult['state'], exitCode?: number | null): ServerWaitResult {
+  return { armId: task.autoStart!.armId, configHash, state, idleElapsedSeconds: 0, requiredIdleSeconds: task.autoStart!.idleSeconds,
+    lastCheckedAt: null, startedAt: state === 'started' ? startedAt : null, pid: state === 'started' ? processKey.pid : null,
+    errorCode: null, message: null, sessionName: null, selectedDeviceId: null,
+    ...(state === 'started' ? { processKey, exitCode } : {}) };
+}
+
+async function monitorFor(registry: Registry) {
+  const monitor = await createLiveMonitor({ registry, initialLog: '0/100 [00:00<?, 0it/s]\n' });
+  monitor.api.setCollectionPaused(true);
+  monitors.push(monitor);
+  return monitor;
+}
+
+async function refresh(monitor: Awaited<ReturnType<typeof monitorFor>>) {
+  await monitor.api.requestRefresh({ taskId: 'task-a' });
+  return (await monitor.api.getSnapshot()).tasks.find(task => task.taskId === 'task-a')!;
+}
+
+async function observeProgress(monitor: Awaited<ReturnType<typeof monitorFor>>) {
+  await refresh(monitor);
+  monitor.append('25/100 [00:10<00:30, 2.5it/s]\n');
+  const running = await refresh(monitor);
+  expect(running).toMatchObject({ lifecycle: 'running', progress: { current: 25, total: 100 } });
+  return running;
+}
+
+async function createLogOnlyTerminal(lifecycle: 'completed' | 'failed', autoStart = false) {
+  const monitor = await monitorFor(registryForRun(true, autoStart));
+  monitor.transport.running = false;
+  await monitor.api.start();
+  const running = await observeProgress(monitor);
+  expect(running.currentRun).toBeNull();
+  monitor.append(lifecycle === 'completed' ? 'Training finished\n' : 'RuntimeError: training failed\n');
+  await refresh(monitor);
+  monitor.advance(60_000);
+  const result = await refresh(monitor);
+  expect(result).toMatchObject({ lifecycle, progress: { runId: running.progress.runId, current: 25, total: 100, session: { completedCount: 25 } } });
+  return { monitor, terminal: result };
+}
+
+describe('collector campaign audit regressions', () => {
+  it('stores a guard refresh of running PID 42 and observes its success without ensuring a second launch', async () => {
+    const monitor = await monitorFor(registryForRun());
+    const armsWithAttempt = new Set([initialArm]);
+    let exitCode: number | null = null;
+    monitor.transport.getServerWait = async (task, hash) => waitResult(task, hash,
+      armsWithAttempt.has(task.autoStart!.armId) ? 'started' : 'missing', exitCode);
+    const ensure = vi.fn(async (task: TaskRegistration, hash: string) => waitResult(task, hash, 'waiting'));
+    const cancel = vi.fn(async (task: TaskRegistration, hash: string) => waitResult(task, hash, 'cancelled'));
+    monitor.transport.ensureServerWait = ensure;
+    monitor.transport.cancelServerWait = cancel;
+    monitor.transport.refreshServerWaitGuard = vi.fn<NonNullable<Transport['refreshServerWaitGuard']>>(async (previous, next) => {
+      expect(previous.task.autoStart!.armId).toBe(initialArm);
+      expect(next.task.autoStart!.armId).toBe(refreshedArm);
+      expect(monitor.transport.running).toBe(true);
+      armsWithAttempt.add(refreshedArm);
+      return { ...waitResult(next.task, next.configHash, 'started'), guardAdopted: true,
+        cancelToken: '81111111-2222-4333-8444-555555555555' };
+    });
+    await monitor.api.start();
+    expect((await observeProgress(monitor)).currentRun?.mainProcessKey).toEqual(processKey);
+    const registry = await monitor.api.getRegistry();
+    registry.tasks[0]!.autoStart!.armId = refreshedArm;
+    const result = await monitor.api.saveRegistry(registry, { guardRefreshTaskIds: ['task-a'] });
+    expect(result.tasks[0]!.autoStart!.armId).toBe(refreshedArm);
+    expect(monitor.transport.refreshServerWaitGuard).toHaveBeenCalledOnce();
+
+    monitor.transport.running = false;
+    monitor.append('Training finished\n');
+    exitCode = 0;
+    monitor.advance(20_000);
+    const completed = await refresh(monitor);
+    expect(completed).toMatchObject({ lifecycle: 'completed', exitCode: 0, autoStart: { armId: refreshedArm, phase: 'started', pid: 42, exitCode: 0 } });
+    monitor.advance(120_000);
+    expect(await refresh(monitor)).toMatchObject({ lifecycle: 'completed', statusObservedAt: completed.statusObservedAt });
+    expect(ensure).not.toHaveBeenCalled();
+    expect(cancel).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])('leaves the old arm and preserves metadata when adoption is unavailable (legacy transport %s)', async legacy => {
+    const registry = registryForRun();
+    const monitor = await monitorFor(registry);
+    const cancel = vi.fn();
+    monitor.transport.cancelServerWait = cancel;
+    if (!legacy) monitor.transport.refreshServerWaitGuard = async (_previous, next) => ({
+      ...waitResult(next.task, next.configHash, 'blocked'), errorCode: 'GUARD_REFRESH_UNAVAILABLE',
+    });
+    await monitor.api.start();
+    const draft = await monitor.api.getRegistry();
+    draft.tasks[0]!.autoStart!.armId = refreshedArm;
+    draft.tasks[0]!.group = 'Paper';
+    const committed = await monitor.api.saveRegistry(draft, { guardRefreshTaskIds: ['task-a'], forceLocal: true });
+    expect(committed.tasks[0]).toMatchObject({ group: 'Paper', autoStart: registry.tasks[0]!.autoStart });
+    expect(cancel).not.toHaveBeenCalled();
+  });
+
+  it('waits for a disappearing managed attempt before deciding whether to announce group completion', async () => {
+    const registry = registryForRun(true);
+    const first = registry.tasks[0]!;
+    first.group = 'Paper';
+    const second = { ...first, taskId: 'task-b', sources: [], autoStart: undefined };
+    registry.tasks.push(second);
+    const monitor = await monitorFor(registry);
+    await monitor.store.saveObservation({
+      task: second, hostKind: 'ssh', observedAt: startedAt, sourceGenerations: {}, sourceStates: {},
+      hostObservation: { hostId: second.hostId, observedAt: startedAt, phase: null, connection: 'connected', scanComplete: true,
+        freshness: 'fresh', hostBootId: 'boot-a', errorCode: null },
+      taskObservation: { taskId: second.taskId, hostId: second.hostId, observedAt: startedAt, phase: null, scanComplete: true,
+        freshness: 'fresh', errorCode: null, processScanError: null, processes: [], sources: [] },
+      taskSnapshot: { ...demoTask, taskId: second.taskId, hostId: second.hostId, lifecycle: 'completed', statusObservedAt: startedAt },
+    });
+    let exitCode: number | null = null;
+    monitor.transport.getServerWait = vi.fn(async (task, hash) => waitResult(task, hash, 'started', exitCode));
+    monitor.transport.ensureServerWait = vi.fn();
+    await monitor.api.start();
+    await observeProgress(monitor);
+
+    monitor.transport.running = false;
+    monitor.append('Training finished\n');
+    const pending = await refresh(monitor);
+    expect(pending).toMatchObject({ lifecycle: 'stopped_unconfirmed', progress: { current: 25 } });
+    expect(await monitor.api.getRecentAlerts()).toEqual([]);
+    exitCode = 1;
+    const failed = await refresh(monitor);
+    expect(failed).toMatchObject({ lifecycle: 'failed', exitCode: 1, progress: pending.progress });
+    expect(await monitor.api.getRecentAlerts()).toMatchObject([{ kind: 'process_crashed', taskId: 'task-a' }]);
+    monitor.advance(60_000);
+    expect(await refresh(monitor)).toMatchObject({ lifecycle: 'failed', statusObservedAt: failed.statusObservedAt });
+  });
+
+  it('reopens a completed PID-less task only when its new log generation has committed training output', async () => {
+    const { monitor, terminal } = await createLogOnlyTerminal('completed');
+    const epoch = monitor.api.getHostEpoch!('host-a');
+    const generation = (await monitor.store.getCursor('source-a'))!.generation;
+    monitor.rotateLog('Initializing training output\n');
+    expect(await refresh(monitor)).toMatchObject({ lifecycle: 'completed', statusObservedAt: terminal.statusObservedAt });
+    expect((await monitor.store.getCursor('source-a'))!.generation).not.toBe(generation);
+    monitor.append('1/100 [00:01<01:39, 1.0it/s]\n');
+    const restarted = await refresh(monitor);
+    expect(monitor.api.getHostEpoch!('host-a')).toBe(epoch);
+    expect(restarted).toMatchObject({ lifecycle: 'running', currentRun: null, progress: { current: 1, total: 100 } });
+    expect(restarted.progress.runId).not.toBe(terminal.progress.runId);
+    expect(restarted.terminalSummary).toBeUndefined();
+  });
+
+  it.each(['completed', 'failed'] as const)('preserves a log-only %s result across SQLite reopen, disconnection, and fresh polls', async lifecycle => {
+    const { monitor, terminal } = await createLogOnlyTerminal(lifecycle);
+    await monitor.reopen();
+    const remains = { lifecycle, evidence: terminal.evidence, statusObservedAt: terminal.statusObservedAt, progress: terminal.progress };
+    expect((await monitor.api.getSnapshot()).tasks[0]).toMatchObject({ ...remains, freshness: 'stale' });
+    monitor.transport.online = false;
+    expect(await refresh(monitor)).toMatchObject({ ...remains, freshness: 'stale' });
+    monitor.transport.online = true;
+    expect(await refresh(monitor)).toMatchObject({ ...remains, freshness: 'fresh' });
+    monitor.advance(120_000);
+    expect(await refresh(monitor)).toMatchObject({ ...remains, freshness: 'fresh' });
+  });
+
+  it('preserves the terminal result when the auto-start policy is disabled', async () => {
+    const { monitor, terminal } = await createLogOnlyTerminal('completed', true);
+    monitor.transport.cancelServerWait = async (task, hash) => waitResult(task, hash, 'missing');
+    const registry = await monitor.api.getRegistry();
+    registry.tasks[0]!.autoStart!.enabled = false;
+    await monitor.api.saveRegistry(registry);
+    expect(await refresh(monitor)).toMatchObject({ lifecycle: 'completed', statusObservedAt: terminal.statusObservedAt,
+      progress: terminal.progress, evidence: terminal.evidence });
+  });
+});

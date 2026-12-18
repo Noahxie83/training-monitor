@@ -53,7 +53,7 @@ function GpuCard({
 }) {
   const { t } = useI18n();
   const tier = getLoadTier(card.utilPct);
-  const total = card.totalBytes ?? card.groupUsedBytes + card.otherUsedBytes + card.freeBytes;
+  const total = card.totalBytes ?? (card.freeBytes === null ? 0 : card.groupUsedBytes + card.otherUsedBytes + card.freeBytes);
   const groupPct = percentOf(card.groupUsedBytes, total);
   const otherPct = percentOf(card.otherUsedBytes, total);
   const readout = t('campaign.gpuReadout', {

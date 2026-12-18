@@ -1151,6 +1151,62 @@ class ServerAgentTests(unittest.TestCase):
         launch.assert_not_called()
         self.assertEqual(self.read_job()["pid"], 42)
 
+    def test_guard_refresh_adopts_pid_42_and_observes_its_exact_terminal_exit(self):
+        record, _status = self.retry_record()
+        record["launchRequest"]["useSupervisor"] = True
+        self.write_job(record)
+        state_root = str(self.job_path().parent)
+        _, receipt = launcher._attempt_paths(state_root, record["taskId"], record["attemptArmId"])
+        agent._write_json(receipt, state_root, {
+            "version": 1, "configHash": record["configHash"], "result": {
+                "status": "started", "pid": 42, "startedAt": record["startedAt"], "processKey": record["processKey"],
+            },
+        }, launcher)
+        request = {**self.manager_request("refresh_server_wait_guard"), "previousArmId": self.arm,
+                   "previousConfigHash": self.config_hash, "armId": str(uuid.uuid4()), "configHash": "b" * 64,
+                   "requiredIdleSeconds": 10}
+        replacement_key = agent._job_key(record["taskId"], request["armId"])
+        replacement_path = agent._job_path(state_root, replacement_key)
+        self.new_session.reset_mock()
+        with mock.patch.object(agent, "_probe_process_identity", return_value="alive"):
+            adopted = agent._dispatch(request, agent._lightweight_launcher())
+        self.assertTrue(adopted["guardAdopted"])
+        self.assertEqual(adopted["processKey"], record["processKey"])
+        self.assertTrue(self.read_job()["retryFinished"])
+        self.assertEqual(agent._read_json(replacement_path, launcher)["attemptArmId"], record["attemptArmId"])
+
+        for code in (0, 1):
+            with self.subTest(exit_code=code):
+                agent._write_json(launcher._exit_receipt_path(state_root, record["taskId"], record["attemptArmId"]), state_root, {
+                    "version": 1, "configHash": record["configHash"], "pid": 42,
+                    "startedAt": record["startedAt"], "exitCode": code,
+                }, launcher)
+                poll = {**request, "op": "get_server_wait"}
+                with mock.patch.object(agent, "_probe_process_identity", return_value="missing"), \
+                        mock.patch.object(launcher, "launch_task") as launch:
+                    self.assertEqual(agent._dispatch(poll, agent._lightweight_launcher())["exitCode"], code)
+                    # Neither arm may resume after more than the configured idle window.
+                    idle = agent._new_idle_state()
+                    idle["idleSince"]["GPU-idle"] = 0.0
+                    with mock.patch.object(agent, "_monotonic", return_value=120.0):
+                        for job_key in (record["jobKey"], replacement_key):
+                            self.assertFalse(agent._worker_iteration(job_key, state_root, launcher, idle))
+                    launch.assert_not_called()
+        self.new_session.assert_not_called()
+
+    def test_guard_refresh_with_no_verifiable_live_attempt_leaves_the_existing_guard(self):
+        record, _status = self.retry_record()
+        record["launchRequest"]["useSupervisor"] = True
+        self.write_job(record)
+        request = {**self.manager_request("refresh_server_wait_guard"), "previousArmId": self.arm,
+                   "previousConfigHash": self.config_hash, "armId": str(uuid.uuid4()), "configHash": "b" * 64,
+                   "requiredIdleSeconds": 10}
+        with mock.patch.object(agent, "_probe_process_identity", return_value="alive"):
+            reply = agent._dispatch(request, agent._lightweight_launcher())
+        self.assertEqual(reply["errorCode"], "GUARD_REFRESH_UNAVAILABLE")
+        self.assertEqual(self.read_job(), record)
+        self.assertFalse(Path(agent._job_path(str(self.job_path().parent), agent._job_key(record["taskId"], request["armId"]))).exists())
+
     def test_completed_status_stops_automatic_retry(self):
         record, status_file = self.retry_record()
         status_file.write_text(json.dumps({"status": "completed", "pid": 42, "completed_samples": 42000, "total_samples": 42000}), encoding="utf-8")

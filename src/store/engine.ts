@@ -835,13 +835,14 @@ export class StoreEngine {
     const cachedResources = fresh
       ? base.resources
       : base.resources.map((metric) => ({ ...metric, freshness: 'stale' as const }));
+    const terminal = base.lifecycle === 'completed' || base.lifecycle === 'failed';
     const connected = fresh &&
       observation.hostObservation.connection === 'connected' &&
       observation.hostObservation.freshness === 'fresh' &&
       observation.hostObservation.scanComplete === true &&
       observation.taskObservation.freshness === 'fresh' &&
       (observation.taskObservation.scanComplete === true ||
-        (observation.task.attributionMode === 'log_only' && base.attributionConfidence === 'log_only' &&
+        (observation.task.attributionMode === 'log_only' && (base.attributionConfidence === 'log_only' || terminal) &&
           base.freshness === 'fresh'));
     if (connected) {
       return {
@@ -849,7 +850,7 @@ export class StoreEngine {
         taskId: observation.task.taskId,
         hostId: observation.task.hostId,
         freshness: 'fresh',
-        statusObservedAt: observation.observedAt,
+        statusObservedAt: terminal ? base.statusObservedAt ?? observation.observedAt : observation.observedAt,
         resources: cachedResources,
       };
     }
@@ -857,16 +858,17 @@ export class StoreEngine {
       ...base,
       taskId: observation.task.taskId,
       hostId: observation.task.hostId,
-      lifecycle: 'unknown',
+      lifecycle: terminal ? base.lifecycle : 'unknown',
       freshness: 'stale',
       statusObservedAt: base.statusObservedAt ?? observation.observedAt,
-      confidence: 'low',
-      reason: 'Cached observation is stale until a fresh host and task probe succeeds',
+      confidence: terminal ? base.confidence : 'low',
+      reason: terminal ? base.reason : 'Cached observation is stale until a fresh host and task probe succeeds',
       resources: cachedResources,
       ...(base.gpuUsage ? { gpuUsage: { ...base.gpuUsage, freshness: 'stale' as const, state: 'unavailable' as const, errorCode: base.gpuUsage.errorCode ?? 'CACHED_OFFLINE' } } : {}),
       progress: {
         ...base.progress,
         freshness: 'stale',
+        ...(terminal ? { progressFreshness: 'stale' as const } : {}),
         iterationsPerSecond: null,
         etaSeconds: null,
       },

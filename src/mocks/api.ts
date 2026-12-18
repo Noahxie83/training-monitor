@@ -1,7 +1,7 @@
-import type { MonitorApi, MonitorSnapshot, MonitorUpdate } from '../shared/api';
-import type { Registry, Preferences, LogEvent } from '../shared/contracts';
+import { RECENT_ALERT_LIMIT, type DesktopApi, type MonitorApi, type MonitorSnapshot, type MonitorUpdate } from '../shared/api';
+import type { AlertEvent, Registry, Preferences, LogEvent } from '../shared/contracts';
 import { demoSnapshot } from './fixtures';
-import { validateRegistry } from '../shared/validate';
+import { validateAlertId, validateRegistry, validateSaveRegistryOptions, validateTaskId } from '../shared/validate';
 import { PAGE_EVENT_LIMIT, PAGE_TEXT_BUDGET_BYTES } from '../shared/budgets';
 import { projectRegistrySnapshot } from '../shared/registry-snapshot';
 
@@ -23,7 +23,7 @@ function makeDemoEvent(index: number, eventId = `demo-event-${String(index).padS
 }
 
 const emptyRegistry: Registry = { version: 2, revision: 0, hosts: [], tasks: [] };
-export function createMockApi(options: { demo?: boolean; writeExport?: (file: string, content: string) => Promise<void> } = {}): MonitorApi {
+export function createMockApi(options: { demo?: boolean; recentAlerts?: AlertEvent[]; writeExport?: (file: string, content: string) => Promise<void> } = {}): MonitorApi {
   let registry: Registry = options.demo === true ? {
     version: 2, revision: 0,
     hosts: [{ hostId: 'demo-host', label: '模拟宿主', enabled: false, allowedRoots: ['/simulated'], target: { kind: 'ssh', alias: 'gpu-server-01' } }],
@@ -31,6 +31,7 @@ export function createMockApi(options: { demo?: boolean; writeExport?: (file: st
       allowedDirectories: ['/simulated'], entryPaths: ['train.py'], sources: [{ sourceId: 'demo-log', path: '/simulated/train.log', kind: 'log' }], checkpointDirectories: [] }],
   } : structuredClone(emptyRegistry);
   let preferences: Preferences = { theme: 'system' };
+  let alerts = structuredClone(options.recentAlerts?.slice(-RECENT_ALERT_LIMIT) ?? []);
   const listeners = new Set<(update: MonitorUpdate) => void>();
   const events: LogEvent[] = options.demo === true ? Array.from({ length: DEMO_EVENT_COUNT }, (_, index) => makeDemoEvent(index)) : [];
   const activeSearches = new Set<string>();
@@ -61,7 +62,12 @@ export function createMockApi(options: { demo?: boolean; writeExport?: (file: st
   };
   return {
     async getSnapshot() { return snapshot(); },
-    async getRecentAlerts() { return []; },
+    async getRecentAlerts() { return structuredClone(alerts); },
+    async dismissAlert(alertId) {
+      const id = validateAlertId(alertId);
+      alerts = alerts.filter(alert => alert.alertId !== id);
+    },
+    async clearAlerts() { alerts = []; },
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
     async requestRefresh() { publishSnapshot(); if (options.demo === true) publishDemoRedraw(); },
     async getLogs(query) {
@@ -107,7 +113,22 @@ export function createMockApi(options: { demo?: boolean; writeExport?: (file: st
     },
     async cancelRequest(requestId) { if (activeSearches.has(requestId)) cancelledSearches.add(requestId); },
     async getRegistry() { return structuredClone(registry); },
-    async saveRegistry(value, _options) { const validated = validateRegistry(value); if (validated.revision !== registry.revision) throw new Error('REVISION_CONFLICT'); registry = { ...structuredClone(validated), revision: registry.revision + 1 }; publishSnapshot(); return structuredClone(registry); },
+    async saveRegistry(value, saveOptions) {
+      const validated = validateRegistry(value);
+      if (validated.revision !== registry.revision) throw new Error('REVISION_CONFLICT');
+      const guardIds = new Set(saveOptions ? validateSaveRegistryOptions(saveOptions).guardRefreshTaskIds : undefined);
+      const oldTasks = new Map(registry.tasks.map(task => [task.taskId, task]));
+      const tasks = validated.tasks.map(task => {
+        if (!guardIds.has(task.taskId)) return task;
+        const { autoStart: _proposed, ...registration } = task;
+        const autoStart = oldTasks.get(task.taskId)?.autoStart;
+        // Mock hosts have no supervised attempt to transfer.
+        return autoStart ? { ...registration, autoStart } : registration;
+      });
+      registry = structuredClone({ ...validated, tasks, revision: registry.revision + 1 });
+      publishSnapshot();
+      return structuredClone(registry);
+    },
     async getPreferences() { return { ...preferences }; },
     async savePreferences(value) { preferences = { ...value }; return { ...preferences }; },
     async copyRegisteredPath() {},
@@ -134,5 +155,33 @@ export function createMockApi(options: { demo?: boolean; writeExport?: (file: st
       return { ok: true, taskId: request.taskId, action: request.action, pidsSignaled: [], errorCode: null, message: 'Simulated job control action' };
     },
     async testWebhook(_webhook) { return { ok: true, statusCode: 200, error: null }; },
+  };
+}
+
+export function createMockDesktopApi(monitor = createMockApi()): DesktopApi {
+  const focusListeners = new Set<(taskId: string, hostId?: string) => void>();
+  const alertListeners = new Set<(alerts: AlertEvent[]) => void>();
+  const publishAlerts = async () => {
+    const alerts = await monitor.getRecentAlerts?.() ?? [];
+    for (const listener of alertListeners) listener(structuredClone(alerts));
+  };
+  return {
+    async openGpuWindow() {},
+    async focusTaskInMain(taskId) {
+      const id = validateTaskId(taskId);
+      const task = (await monitor.getRegistry()).tasks.find(item => item.taskId === id);
+      if (!task) throw new Error('TASK_NOT_REGISTERED');
+      for (const listener of focusListeners) listener(id, task.hostId);
+    },
+    onFocusTask(listener) { focusListeners.add(listener); return () => { focusListeners.delete(listener); }; },
+    async dismissAlert(alertId) { await monitor.dismissAlert?.(validateAlertId(alertId)); await publishAlerts(); },
+    async clearAlerts() { await monitor.clearAlerts?.(); await publishAlerts(); },
+    async markAlertsRead() {},
+    onAlertsChanged(listener) { alertListeners.add(listener); return () => { alertListeners.delete(listener); }; },
+    onGpuHostSelected() { return () => {}; },
+    onPreferencesChanged() { return () => {}; },
+    onRegistryChanged() { return () => {}; },
+    async discoverSshHosts() { return []; },
+    async discoverWslDistros() { return []; },
   };
 }

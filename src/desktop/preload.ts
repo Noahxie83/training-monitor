@@ -3,6 +3,7 @@ import type { DesktopApi, MonitorApi, MonitorUpdate } from '../shared/api';
 import type { Preferences, Registry } from '../shared/contracts';
 import { CHANNELS as c } from './channels';
 import {
+  validateAlertId,
   validateControlTaskRequest,
   validateDiscoveredProcesses,
   validateDiscoveredSshHosts,
@@ -21,6 +22,8 @@ import {
   validateRecentAlerts,
   validateRefreshScope,
   validateRegistry,
+  validateSaveRegistryOptions,
+  validateTaskId,
   validateWebhookChannelConfig,
 } from '../shared/validate';
 
@@ -71,7 +74,7 @@ const api: MonitorApi = {
   async getRegistry() { return validateRegistry(await ipcRenderer.invoke(c.getRegistry)); },
   async saveRegistry(registry, options) {
     const validated = validateRegistry(registry);
-    const payload = options ? { registry: validated, options } : validated;
+    const payload = options === undefined ? validated : { registry: validated, options: validateSaveRegistryOptions(options) };
     return validateRegistry(await ipcRenderer.invoke(c.saveRegistry, payload));
   },
   async getPreferences() { return validatePreferences(await ipcRenderer.invoke(c.getPrefs)); },
@@ -151,6 +154,7 @@ const desktop: DesktopApi = {
     await ipcRenderer.invoke(c.openGpu, hostId);
   },
   async openGroupWindow(groupId) { await ipcRenderer.invoke(c.openGroup, validateGroupId(groupId)); },
+  async focusTaskInMain(taskId) { await ipcRenderer.invoke(c.focusTaskInMain, validateTaskId(taskId)); },
   onGroupSelected: listenForGroup(c.groupSelected, value => value),
   onFocusGroup: listenForGroup(c.focusGroup, value => {
     if (value && typeof value === 'object' && Object.keys(value).length === 1 && Object.hasOwn(value, 'groupId')) {
@@ -158,7 +162,14 @@ const desktop: DesktopApi = {
     }
     return undefined;
   }),
+  async dismissAlert(alertId) { await ipcRenderer.invoke(c.dismissAlert, validateAlertId(alertId)); },
   async clearAlerts() { await ipcRenderer.invoke(c.clearAlerts); },
+  async markAlertsRead() { await ipcRenderer.invoke(c.markAlertsRead); },
+  onAlertsChanged(listener) {
+    const handler = (_event: Electron.IpcRendererEvent, value: unknown) => listener(validateRecentAlerts(value));
+    ipcRenderer.on(c.alertsChanged, handler);
+    return () => { ipcRenderer.removeListener(c.alertsChanged, handler); };
+  },
   async setActiveTask(taskId) { await ipcRenderer.invoke(c.activeTask, taskId); },
   async copyDiagnosticText(text) { await ipcRenderer.invoke(c.copyDiagnostic, text); },
   onGpuHostSelected(listener) {

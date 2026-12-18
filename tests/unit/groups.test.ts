@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { projectTaskGroups, resolveTaskGroup } from '../../src/shared/groups';
+import { projectTaskGroups, resolveTaskDisplayProgress, resolveTaskGroup } from '../../src/shared/groups';
 import { demoHost, demoTask } from '../../src/mocks/fixtures';
 import type { MonitorSnapshot } from '../../src/shared/api';
 import type { AlertEvent, GpuDeviceDetail, Registry } from '../../src/shared/contracts';
@@ -82,6 +82,52 @@ describe('task group projection', () => {
     expect(projectTaskGroups(input).groups[0]?.progress.buckets.map(bucket => bucket.taskIds.length)).toEqual([2, 2, 2]);
   });
 
+  it('uses measured session and current progress when a global baseline is absent', () => {
+    const input = campaign();
+    input.registry.tasks.splice(2);
+    input.snapshot.tasks.splice(2);
+    for (const task of input.snapshot.tasks) {
+      const { progress } = task;
+      progress.unit = 'step';
+      progress.global = { ...progress.global, completedCount: null, targetCount: null };
+      progress.session = { ...progress.session, completedCount: 5, targetCount: 10, unit: 'completed_iterations' };
+      progress.current = 7;
+      progress.total = 10;
+    }
+    const progress = input.snapshot.tasks[0]!.progress;
+    expect(resolveTaskDisplayProgress(progress)).toEqual({ current: 5, total: 10, unit: 'step', ratio: 0.5, scope: 'session', rawCurrent: 5 });
+    expect(projectTaskGroups(input).groups[0]?.progress).toMatchObject({ completedCount: 5, targetCount: 10, progressScope: 'session', unit: 'step' });
+    progress.session.targetCount = null;
+    expect(resolveTaskDisplayProgress(progress)).toMatchObject({ current: 7, total: 10, ratio: 0.7, scope: 'current' });
+    expect(projectTaskGroups(input).groups[0]?.progress).toMatchObject({ compatible: false, completedCount: null, iterationsPerSecond: null });
+  });
+
+  it('keeps epochs and steps in separate buckets and suppresses mixed-unit totals and rates', () => {
+    const input = campaign();
+    input.registry.tasks.splice(2);
+    input.snapshot.tasks.splice(2);
+    const [first, second] = input.snapshot.tasks;
+    first!.progress.global.unit = 'epoch';
+    second!.progress.global.unit = 'step';
+    for (const mode of ['auto', 'sum', 'max'] as const) {
+      const progress = projectTaskGroups({ ...input, progressModes: { [groupId]: mode } }).groups[0]!.progress;
+      expect(progress).toMatchObject({ compatible: false, completedCount: null, targetCount: null, fraction: null, iterationsPerSecond: null });
+      expect(progress.buckets.map(bucket => [bucket.unit, bucket.taskIds.length])).toEqual([['epoch', 1], ['step', 1]]);
+    }
+  });
+
+  it('clamps over-target work before summing without hiding the raw count', () => {
+    const input = campaign();
+    input.registry.tasks.splice(2);
+    input.snapshot.tasks.splice(2);
+    const [first, second] = input.snapshot.tasks;
+    first!.progress.global = { ...first!.progress.global, completedCount: 20, targetCount: 10 };
+    second!.progress.global = { ...second!.progress.global, completedCount: 0, targetCount: 10 };
+    expect(resolveTaskDisplayProgress(first!.progress)).toMatchObject({ current: 10, rawCurrent: 20, ratio: 1 });
+    const { progress } = projectTaskGroups({ ...input, progressModes: { [groupId]: 'sum' } }).groups[0]!;
+    expect(progress).toMatchObject({ completedCount: 10, targetCount: 20, fraction: 0.5, progressScope: 'global' });
+  });
+
   it('handles arbitrary group labels safely and drives natural sorting from task state', () => {
     const input = campaign();
     const names = ['group 10', 'group 2', '__proto__', 'constructor', 'prototype', 'failed', 'active', null];
@@ -122,6 +168,34 @@ describe('task group projection', () => {
     expect(projection().members[0]?.processVramBytes).toBeNull();
     device.memoryUsedMiB = 27000;
     expect(card()).toMatchObject({ groupUsedBytes: 24564 * mib, otherUsedBytes: 0, freeBytes: 0 });
+  });
+
+  it('omits capacity on partial telemetry and keeps unknown card usage and free memory unavailable', () => {
+    const input = campaign();
+    const process = { pid: 42, key: { hostBootId: 'boot', pid: 42, startTicks: '1' }, parentKey: null, cwd: '/run',
+      scriptEntry: 'train.py', role: 'trainer' as const, observedAt: new Date(now).toISOString() };
+    input.snapshot.tasks[0]!.processes = { main: process, queue: null, workers: [] };
+    const card: GpuDeviceDetail = { deviceId: 'GPU 0', index: 0, uuid: 'first', memoryTotalMiB: 10 * 1024,
+      memoryUsedMiB: 8 * 1024, activeProcesses: [{ pid: 42, command: 'python', memoryMiB: 8 * 1024 }] };
+    const unknownCapacity = { ...card, deviceId: 'GPU 1', uuid: 'second', index: 1, memoryTotalMiB: null };
+    const unknownUsage = { ...card, deviceId: 'GPU 2', uuid: 'third', index: 2, memoryUsedMiB: null, activeProcesses: [] };
+    input.snapshot.hosts[0]!.gpu = { observedAt: null, state: 'available', errorCode: null, metrics: [], devices: [card, unknownCapacity, unknownUsage] };
+    const group = projectTaskGroups(input).groups[0]!;
+    expect(group.gpuSummary).toMatchObject({ activeGpuCount: 2, groupVramUsedBytes: 16 * 1024 * mib,
+      involvedCardsTotalBytes: null, capacityComplete: false, memoryUsageFraction: null });
+    expect(group.gpuHosts[0]?.cards[2]).toMatchObject({ totalBytes: 10 * 1024 * mib, cardUsedBytes: null, freeBytes: null });
+  });
+
+  it.each(['__proto__', 'constructor', 'toString', 'hasOwnProperty'])('projects %s as an ordinary host and group ID', id => {
+    const input = campaign();
+    input.registry.hosts[0]!.hostId = id;
+    input.snapshot.hosts[0]!.hostId = id;
+    const task = input.registry.tasks[0]!;
+    task.hostId = id;
+    task.group = id;
+    input.snapshot.tasks[0]!.hostId = id;
+    const group = projectTaskGroups({ ...input, progressModes: {} }).groups.find(group => group.groupId === id);
+    expect(group).toMatchObject({ hostIds: [id], progress: { mode: 'auto' } });
   });
 
   it('includes waiting workers and only recent, current-run, undismissed alerts', () => {

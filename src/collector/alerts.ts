@@ -154,6 +154,7 @@ export class AlertEngine {
   private readonly stallTrackers = new Map<string, StallTracker>();
   private readonly disconnectSince = new Map<string, number>();
   private readonly recentAlerts: AlertEvent[] = [];
+  private readonly dismissedAlertIds = new Set<string>();
   private readonly groupCompletion = new Map<string, { membersKey: string; completed: boolean }>();
 
   constructor(private readonly options: AlertEngineOptions) {}
@@ -205,7 +206,7 @@ export class AlertEngine {
       ...metadata,
     };
     this.recentAlerts.push(alert);
-    if (this.recentAlerts.length > RECENT_ALERT_LIMIT) this.recentAlerts.shift();
+    if (this.recentAlerts.length > RECENT_ALERT_LIMIT) this.dismissedAlertIds.delete(this.recentAlerts.shift()!.alertId);
 
     void Promise.resolve(this.options.onAlert?.(alert)).catch(() => undefined);
 
@@ -218,7 +219,16 @@ export class AlertEngine {
   }
 
   getRecentAlerts(): AlertEvent[] {
-    return structuredClone(this.recentAlerts);
+    return structuredClone(this.recentAlerts.filter(alert => !this.dismissedAlertIds.has(alert.alertId)));
+  }
+
+  dismissAlert(alertId: string): void {
+    if (this.recentAlerts.some(alert => alert.alertId === alertId)) this.dismissedAlertIds.add(alertId);
+  }
+
+  clearAlerts(): void {
+    this.recentAlerts.length = 0;
+    this.dismissedAlertIds.clear();
   }
 
   clearTask(taskId: string): void {
@@ -299,7 +309,8 @@ export class AlertEngine {
     const cfg = this.config();
 
     // 1. Crash detection
-    if (previous?.lifecycle === 'running' && current.lifecycle === 'failed') {
+    if (current.lifecycle === 'failed' && (previous?.lifecycle === 'running' || previous?.lifecycle === 'stopped_unconfirmed' ||
+        (previous?.lifecycle === 'completed' && previous.exitCode == null && current.exitCode != null))) {
       const snippet = current.terminalSummary || current.reason || 'Training process exited abnormally';
       const alert = this.emit(
         'process_crashed',
@@ -327,7 +338,7 @@ export class AlertEngine {
     }
 
     // 2. Completion detection
-    if (previous?.lifecycle === 'running' && current.lifecycle === 'completed') {
+    if ((previous?.lifecycle === 'running' || previous?.lifecycle === 'stopped_unconfirmed') && current.lifecycle === 'completed') {
       const coveredByGroup = registry && isGroupCompletedEnabled(this.options.getPreferences()) &&
         [...enabledGroupMembers(registry).values()].some(members => members.length >= 2 &&
           members.some(member => member.taskId === current.taskId && member.hostId === current.hostId));

@@ -202,6 +202,12 @@ export interface ServerWaitResult {
   exitCode?: number | null;
   backend?: 'tmux' | 'systemd_run' | 'setsid';
   unconfirmed?: boolean;
+  processKey?: ProcessKey;
+  previousExit?: { processKey: ProcessKey; startedAt: string; exitCode: number };
+  cancelledWait?: true;
+  cancelToken?: string;
+  restorePending?: true;
+  guardAdopted?: true;
 }
 
 export interface ServerWaitCancelScope {
@@ -221,6 +227,8 @@ export interface Transport {
   getServerWait?(task: TaskRegistration, configHash: string, signal: AbortSignal): Promise<ServerWaitResult>;
   cancelServerWait?(task: TaskRegistration, configHash: string, signal: AbortSignal, originalScope?: ServerWaitCancelScope): Promise<ServerWaitResult>;
   cancelServerWaits?(items: ServerWaitCancelItem[], signal: AbortSignal): Promise<Map<string, ServerWaitResult>>;
+  restoreServerWait?(task: TaskRegistration, configHash: string, cancelToken: string, signal: AbortSignal): Promise<ServerWaitResult>;
+  refreshServerWaitGuard?(previous: ServerWaitCancelItem, next: ServerWaitCancelItem, signal: AbortSignal): Promise<ServerWaitResult>;
   checkTaskStopped?(task: TaskRegistration, signal: AbortSignal): Promise<{ scanComplete: boolean; running: boolean; errorCode: string | null }>;
   launchTask?(task: TaskRegistration, armId: string, configHash: string, signal: AbortSignal, options?: { restart?: boolean }): Promise<LaunchResult>;
   discoverProcesses?(signal: AbortSignal): Promise<DiscoveredProcess[]>;

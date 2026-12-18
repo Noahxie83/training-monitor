@@ -368,6 +368,20 @@ def _strict_string_list(value, *, nonempty=False, maximum_items=256):
     return [_strict_string(item) for item in value]
 
 
+def _arm_id(value):
+    try:
+        return str(uuid.UUID(_strict_string(value, maximum=128)))
+    except (ValueError, AttributeError) as exc:
+        raise _AgentError("INVALID_REQUEST") from exc
+
+
+def _config_hash(value):
+    digest = _strict_string(value, maximum=64).lower()
+    if not _HEX64.fullmatch(digest):
+        raise _AgentError("INVALID_REQUEST")
+    return digest
+
+
 def _normalize_common(request):
     if not isinstance(request, dict):
         raise _AgentError("INVALID_REQUEST")
@@ -376,18 +390,15 @@ def _normalize_common(request):
     _strict_string(request.get("requestId"))
     if request.get("sourceId") is not None:
         raise _AgentError("INVALID_REQUEST")
-    arm_id = _strict_string(request.get("armId"), maximum=128)
-    try:
-        arm_id = str(uuid.UUID(arm_id))
-    except (ValueError, AttributeError) as exc:
-        raise _AgentError("INVALID_REQUEST") from exc
+    arm_id = _arm_id(request.get("armId"))
     task_id = _strict_string(request.get("taskId"), maximum=1024)
-    config_hash = _strict_string(request.get("configHash"), maximum=64).lower()
-    if not _HEX64.fullmatch(config_hash):
+    if (not task_id.strip() or re.search(r"[\x00-\x1f\x7f\ud800-\udfff]", task_id)
+            or any(part in {".", ".."} for part in re.split(r"[/\\]", task_id))):
         raise _AgentError("INVALID_REQUEST")
+    config_hash = _config_hash(request.get("configHash"))
     host_roots = _strict_string_list(request.get("hostAllowedRoots"), nonempty=True)
     task_directories = _strict_string_list(request.get("taskAllowedDirectories"), nonempty=True)
-    if any(not os.path.isabs(path) for path in host_roots + task_directories):
+    if any(not os.path.isabs(path) or ".." in path.split("/") for path in host_roots + task_directories):
         raise _AgentError("INVALID_REQUEST")
     state_dir = request.get("stateDir")
     if state_dir is not None:
@@ -448,9 +459,18 @@ def _validate_manager_request(request):
             if not _HEX64.fullmatch(normalized_sha):
                 raise _AgentError("INVALID_REQUEST")
             common["workerSha256"] = normalized_sha
-    elif operation in {"get_server_wait", "cancel_server_wait"}:
+    elif operation in {"get_server_wait", "cancel_server_wait", "restore_server_wait", "refresh_server_wait_guard"}:
         if "launchRequest" in request or "idleSeconds" in request:
             raise _AgentError("INVALID_REQUEST")
+        if operation == "restore_server_wait":
+            common["cancelToken"] = _arm_id(request.get("cancelToken"))
+        if operation == "refresh_server_wait_guard":
+            common["previousArmId"] = _arm_id(request.get("previousArmId"))
+            common["previousConfigHash"] = _config_hash(request.get("previousConfigHash"))
+            common["requiredIdleSeconds"] = request.get("requiredIdleSeconds")
+            if (common["previousArmId"] == common["armId"] or type(common["requiredIdleSeconds"]) is not int
+                    or not 1 <= common["requiredIdleSeconds"] <= 86400):
+                raise _AgentError("INVALID_REQUEST")
     else:
         raise _AgentError("REQUEST_OP_UNSUPPORTED")
     common["op"] = operation
@@ -1304,7 +1324,7 @@ def _missing_status(arm_id, config_hash, required_idle=1):
 
 
 def _record_status(record, *, unconfirmed=False, error_code=None):
-    return _status(
+    payload = _status(
         state=record.get("state"),
         arm_id=record.get("armId"),
         config_hash=record.get("configHash"),
@@ -1316,7 +1336,7 @@ def _record_status(record, *, unconfirmed=False, error_code=None):
         error_code=error_code or record.get("errorCode") or ("SERVER_WAIT_UNCONFIRMED" if unconfirmed else None),
         error_params=record.get("errorParams"),
         message=record.get("message"),
-        session_name=record.get("sessionName"),
+        session_name=None if record.get("guardRefreshFrom") else record.get("sessionName"),
         selected_device_id=record.get("selectedDeviceId"),
         selected_device_ids=record.get("selectedDeviceIds"),
         retry_count=record.get("retryCount"),
@@ -1325,6 +1345,17 @@ def _record_status(record, *, unconfirmed=False, error_code=None):
         backend=record.get("backend"),
         unconfirmed=unconfirmed,
     )
+    key = record.get("processKey")
+    if _valid_process_identity(key) and key["pid"] == payload["pid"]:
+        payload["processKey"] = key
+    previous_key = record.get("previousProcessKey")
+    if (type(record.get("previousExitCode")) is int and _valid_process_identity(previous_key)
+            and _valid_iso(record.get("previousStartedAt"))):
+        payload["previousExit"] = {"processKey": previous_key, "startedAt": record["previousStartedAt"],
+                                   "exitCode": record["previousExitCode"]}
+    if record.get("restorePending"):
+        payload["restorePending"] = True
+    return payload
 
 
 def _queue_lock_path(state_root):
@@ -1434,7 +1465,7 @@ def _needs_waiter(record):
 
 
 def _watcher_repairable(record):
-    return (record.get("retryOnExit") is True and not record.get("retryFinished")
+    return ((record.get("retryOnExit") is True or record.get("restorePending") is True) and not record.get("retryFinished")
             and not record.get("watcherRepairDisabled")
             and record.get("errorCode") in _WATCHER_REPAIR_CODES)
 
@@ -1550,7 +1581,7 @@ def _watcher_start_failed(record, failure_code, *, permanent=False):
     if permanent or failure_code in {"RUNTIME_DIRECTORY_INVALID", "TMUX_UNAVAILABLE"}:
         record["watcherRepairDisabled"] = True
         _watcher_problem(record, failure_code, "The server waiter backend is unavailable.")
-    elif record.get("retryOnExit") and count >= MAX_WATCHER_REPAIRS:
+    elif (record.get("retryOnExit") or record.get("restorePending")) and count >= MAX_WATCHER_REPAIRS:
         _watcher_problem(record, "SERVER_WAITER_REPAIR_EXHAUSTED", "Automatic server waiter repair is exhausted.")
     else:
         record["nextWatcherRepairAtEpoch"] = time.time() + min(60, 3 * 2 ** count) * random.uniform(0.8, 1.2)
@@ -1610,6 +1641,14 @@ def _existing_server_wait_status(common, state_root, launcher, deadline, tmux_ex
     control = _acquire_file_lock(lock_path, launcher, deadline=deadline)
     try:
         record = _read_wait_record(path, job_key, launcher)
+        if record and record["configHash"] == common["configHash"] and record["state"] == "started":
+            try:
+                exit_code = _read_exit_code(record, state_root, launcher)
+            except _AgentError:
+                exit_code = None
+            if exit_code is not None:
+                # The supervisor writes the receipt independently of the wait wrapper.
+                record["exitCode"] = exit_code
     finally:
         _release_file_lock(control)
     if record is None:
@@ -1640,6 +1679,8 @@ def _existing_server_wait_status(common, state_root, launcher, deadline, tmux_ex
             status = (_configured_status(common, current) if current["configHash"] != common["configHash"]
                       else _record_status(current, unconfirmed=bool(current.get("watcherPendingUntilEpoch"))))
             return current, status, None
+        if type(record.get("exitCode")) is int:
+            current["exitCode"] = record["exitCode"]
         try:
             status = _refresh_lost_session(current, path, state_root, launcher, observation)
         except _AgentError as exc:
@@ -1662,6 +1703,8 @@ def _default_persistent_state_dir():
 
 
 def _state_directory(host_root, launcher, *, create, state_dir=None):
+    if state_dir and os.path.realpath(state_dir) != os.path.normpath(state_dir):
+        raise _AgentError("STATE_DIRECTORY_INVALID")
     if create and not getattr(launcher, "_lightweight", False):
         try:
             return launcher._state_directory(host_root, state_dir) if state_dir else launcher._state_directory(host_root)
@@ -1797,7 +1840,7 @@ def ensure_server_wait(request, launcher, *, tmux_executable=None, worker_source
     prior, status, observation = None, None, None
     if state_root is not None:
         prior, status, observation = _existing_server_wait_status(common, state_root, launcher, deadline, tmux_executable)
-        repair = (status and not status.get("unconfirmed") and common["retryOnExit"]
+        repair = (status and not status.get("unconfirmed") and prior and _watcher_repairable(prior)
                   and status.get("errorCode") in {"SERVER_WAITER_LOST", "SERVER_WAITER_REPAIR_PENDING"})
         if status is not None and not repair:
             return status
@@ -1992,6 +2035,115 @@ def _reconcile_saved_attempt(record, state_root, launcher):
     return "started"
 
 
+def _mark_cancelled(record, *, missing=False):
+    record["cancelToken"] = str(uuid.uuid4())
+    fields = ("state", "errorCode", "errorParams", "message", "idleElapsedSeconds", "selectedDeviceId",
+              "selectedDeviceIds", "watcherPendingUntilEpoch")
+    record["cancelRestore"] = {field: record.get(field) for field in fields} if not missing else None
+    _set_terminal(record, "cancelled", error_code=None,
+                  message="Automatic server waiting was cancelled.")
+    record["watcherPendingUntilEpoch"] = None
+    record["lastCheckedAt"] = _iso_now()
+
+
+def refresh_server_wait_guard(request, launcher):
+    """Transfer a live attempt's exact receipt to a new arm without authorizing a launch."""
+    deadline = _monotonic() + MANAGER_BUDGET_SECONDS
+    common = _validate_manager_request(request)
+    hosts, _tasks = _canonical_roots(launcher, common["hostAllowedRoots"], common["taskAllowedDirectories"])
+    state_root = _state_directory(hosts[0], launcher, create=False, state_dir=common.get("stateDir"))
+    unavailable = _status(state="blocked", arm_id=common["armId"], config_hash=common["configHash"],
+                          required_idle=common["requiredIdleSeconds"], error_code="GUARD_REFRESH_UNAVAILABLE")
+    if state_root is None:
+        return unavailable
+
+    task_id = common["taskId"]
+    old_key = _job_key(task_id, common["previousArmId"])
+    new_key = _job_key(task_id, common["armId"])
+    old_path = _job_path(state_root, old_key)
+    new_path = _job_path(state_root, new_key)
+    control = _acquire_file_lock(_control_lock_path(state_root, task_id), launcher, deadline=deadline)
+    try:
+        old = _read_wait_record(old_path, old_key, launcher)
+        new = _read_wait_record(new_path, new_key, launcher)
+        if (old is None or old["configHash"] != common["previousConfigHash"]
+                or old["hostAllowedRoots"] != common["hostAllowedRoots"]
+                or old["taskAllowedDirectories"] != common["taskAllowedDirectories"]):
+            return unavailable
+        same_transfer = (new is not None and new["configHash"] == common["configHash"]
+                         and new.get("guardRefreshFrom") == old["armId"] and new["state"] == "started")
+        if same_transfer and old.get("guardRefreshTo") == new["armId"]:
+            return {**_record_status(new), "guardAdopted": True, "cancelToken": old["cancelToken"]}
+        if (new is not None and not same_transfer) or old["state"] != "started" or not _has_started(old):
+            return unavailable
+
+        key = old.get("processKey")
+        attempt = old.get("attemptArmId")
+        attempt_hash = old.get("attemptConfigHash", old["configHash"])
+        if (not attempt or not _valid_process_identity(key) or key["pid"] != old["pid"]
+                or old["launchRequest"].get("useSupervisor") is not True):
+            return unavailable
+        try:
+            launch = launcher._inspect_existing_attempt(state_root, task_id, attempt, attempt_hash)
+            if (not launch or launch.get("status") != "started" or launch.get("processKey") != key
+                    or launch.get("pid") != old["pid"] or launch.get("startedAt") != old["startedAt"]
+                    or _read_exit_code(old, state_root, launcher) is not None or _probe_process_identity(key) != "alive"):
+                return unavailable
+        except (launcher._LaunchError, _AgentError):
+            return unavailable
+
+        new = _base_record({**common, "idleSeconds": common["requiredIdleSeconds"]}, old["launchRequest"],
+                           old.get("backend"))
+        new.update(state="started", processKey=key, pid=old["pid"], startedAt=old["startedAt"],
+                   attemptArmId=attempt, attemptConfigHash=attempt_hash, retryFinished=True,
+                   guardRefreshFrom=old["armId"], lastCheckedAt=_iso_now(),
+                   selectedDeviceId=old.get("selectedDeviceId"), selectedDeviceIds=old.get("selectedDeviceIds", []),
+                   message="The server is tracking the existing training attempt.")
+        # Its supervisor still owns the exit receipt. The replacement is never a GPU waiter.
+        _write_json(new_path, state_root, new, launcher)
+        # Leave the original arm able to report the receipt if the manager loses its reply.
+        old.update(cancelToken=str(uuid.uuid4()), cancelRestore={"retryFinished": old.get("retryFinished", False)},
+                   guardRefreshTo=new["armId"], retryFinished=True)
+        _write_json(old_path, state_root, old, launcher)
+        return {**_record_status(new), "guardAdopted": True, "cancelToken": old["cancelToken"]}
+    finally:
+        _release_file_lock(control)
+
+
+def restore_server_wait(request, launcher):
+    deadline = _monotonic() + MANAGER_BUDGET_SECONDS
+    common = _validate_manager_request(request)
+    hosts, _tasks = _canonical_roots(launcher, common["hostAllowedRoots"], common["taskAllowedDirectories"])
+    state_root = _state_directory(hosts[0], launcher, create=False, state_dir=common.get("stateDir"))
+    if state_root is None:
+        return _missing_status(common["armId"], common["configHash"])
+    control = _acquire_file_lock(_control_lock_path(state_root, common["taskId"]), launcher, deadline=deadline)
+    try:
+        job_key = _job_key(common["taskId"], common["armId"])
+        path = _job_path(state_root, job_key)
+        record = _read_wait_record(path, job_key, launcher)
+        if record is None:
+            return _missing_status(common["armId"], common["configHash"])
+        if record["configHash"] != common["configHash"]:
+            return _configured_status(common, record)
+        if (record["state"] != "cancelled" and not record.get("guardRefreshTo")) or record.get("cancelToken") != common["cancelToken"]:
+            return _record_status(record)
+        previous = record.pop("cancelRestore")
+        if previous is None:
+            os.unlink(path)  # Remove a fence placed before any waiter was reserved.
+            launcher._fsync_directory(state_root)
+            return _missing_status(common["armId"], common["configHash"])
+        record.update(previous)
+        record.pop("cancelToken", None)
+        record.pop("guardRefreshTo", None)
+        if _needs_waiter(record) or _watcher_repairable(record):
+            record["restorePending"] = True
+        _write_json(path, state_root, record, launcher)
+        return _record_status(record)
+    finally:
+        _release_file_lock(control)
+
+
 def _cancel_server_wait(common, launcher, deadline):
     _remaining(deadline, 1)
     hosts, _tasks = _canonical_roots(
@@ -2004,7 +2156,8 @@ def _cancel_server_wait(common, launcher, deadline):
         job_key = _job_key(common["taskId"], common["armId"])
         path = _job_path(state_root, job_key)
         record = _read_wait_record(path, job_key, launcher)
-        if record is None:
+        missing = record is None
+        if missing:
             # Fence an ensure that has resolved this directory but has yet to reserve its worker.
             record = _base_record({**common, "idleSeconds": 1}, {})
         if record["configHash"] != common["configHash"]:
@@ -2014,18 +2167,16 @@ def _cancel_server_wait(common, launcher, deadline):
         starting = record["state"] == "starting"
         if starting:
             _reconcile_starting(record, state_root, launcher)
-        if record["state"] == "started" and not record.get("retryOnExit"):
+        if record["state"] == "started" and not _watching_process(record):
             if starting:
                 _write_json(path, state_root, record, launcher)
             return _record_status(record)
-        _set_terminal(
-            record, "cancelled", error_code=None,
-            message="Automatic waiting was cancelled; running task processes were left unchanged.",
-        )
-        record["watcherPendingUntilEpoch"] = None
-        record["lastCheckedAt"] = _iso_now()
+        active = not missing and (_needs_waiter(record) or _watcher_repairable(record)
+                                  or bool(record.get("watcherPendingUntilEpoch")))
+        _mark_cancelled(record, missing=missing)
         _write_json(path, state_root, record, launcher)
-        return _record_status(record)
+        return {**_record_status(record), "cancelToken": record["cancelToken"],
+                **({"cancelledWait": True} if active else {})}
     finally:
         _release_file_lock(control_fd)
 
@@ -2036,12 +2187,15 @@ def cancel_server_wait(request, launcher):
 
 
 def cancel_server_waits(request, launcher):
-    if (type(request.get("version")) is not int or request["version"] != VERSION
+    if (not isinstance(request, dict) or type(request.get("version")) is not int or request["version"] != VERSION
             or request.get("sourceId") is not None):
         raise _AgentError("INVALID_REQUEST")
     _strict_string(request.get("requestId"))
     items = request.get("items")
     if not isinstance(items, list) or not 1 <= len(items) <= MAX_BATCH_CANCEL_ITEMS:
+        raise _AgentError("INVALID_REQUEST")
+    task_ids = [item.get("taskId") for item in items if isinstance(item, dict) and isinstance(item.get("taskId"), str)]
+    if len(task_ids) != len(set(task_ids)):
         raise _AgentError("INVALID_REQUEST")
 
     batch_deadline = _monotonic() + min(25, MANAGER_BUDGET_SECONDS + len(items) * 0.2)
@@ -2432,11 +2586,15 @@ def _process_is_running(key, proc_root="/proc"):
 
 def _exit_receipt(record, state_root, launcher):
     attempt = record.get("attemptArmId") or record["armId"]
+    attempt_hash = record.get("attemptConfigHash", record["configHash"])
     path = os.path.join(state_root, ".exit-" + _job_key(record["taskId"], attempt) + ".json")
     data = _read_json(path, launcher)
     if data is None:
         return None
-    if (data.get("version", VERSION) != VERSION or data.get("configHash", record["configHash"]) != record["configHash"]
+    if record.get("guardRefreshFrom") and (data.get("version") != VERSION or data.get("configHash") != attempt_hash
+                                          or data.get("startedAt") != record.get("startedAt")):
+        raise _AgentError("LAUNCH_OUTCOME_AMBIGUOUS")
+    if (data.get("version", VERSION) != VERSION or data.get("configHash", attempt_hash) != attempt_hash
             or type(data.get("exitCode")) is not int or type(data.get("pid")) is not int or data["pid"] <= 0
             or (record.get("pid") is not None and data["pid"] != record["pid"])
             or (data.get("startedAt") and record.get("startedAt") and data["startedAt"] != record["startedAt"])):
@@ -2523,6 +2681,8 @@ def _mark_max_retries_exceeded(record):
 
 def _prepare_retry(record, idle_state):
     record["previousPid"] = record.get("pid")
+    record["previousProcessKey"] = record.get("processKey")
+    record["previousStartedAt"] = record.get("startedAt")
     record["previousAttemptArmId"] = record.get("attemptArmId") or record["armId"]
     record["previousExitCode"] = record.get("exitCode")
     record["attemptArmId"] = str(uuid.uuid4())
@@ -3063,6 +3223,10 @@ def _dispatch(request, launcher):
         return cancel_server_wait(request, launcher)
     if operation == "cancel_server_waits":
         return cancel_server_waits(request, launcher)
+    if operation == "restore_server_wait":
+        return restore_server_wait(request, launcher)
+    if operation == "refresh_server_wait_guard":
+        return refresh_server_wait_guard(request, launcher)
     raise _AgentError("REQUEST_OP_UNSUPPORTED")
 
 
@@ -3070,6 +3234,8 @@ def _decode_request(source_b64):
     if source_b64 == "__MONITOR_REQUEST_B64__":
         raise _AgentError("REQUEST_MISSING")
     try:
+        if len(source_b64) > 4 * ((MAX_REQUEST_BYTES + 2) // 3):
+            raise ValueError("request size")
         raw = base64.b64decode(source_b64, validate=True)
         if not raw or len(raw) > MAX_REQUEST_BYTES:
             raise ValueError("request size")
@@ -3121,6 +3287,7 @@ def _manager_main():
         op = request.get("op")
         if LAUNCHER_SOURCE_B64 == "__LAUNCHER_SOURCE_B64__" and op in {
             "get_server_wait", "cancel_server_wait", "cancel_server_waits", "ensure_server_wait",
+            "restore_server_wait", "refresh_server_wait_guard",
         }:
             launcher = _lightweight_launcher()
         else:

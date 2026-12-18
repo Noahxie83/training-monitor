@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import type { AutoStartStatus, HostRegistration, Registry, TaskRegistration } from '../shared/contracts';
+import type { AutoStartStatus, HostRegistration, ProcessKey, Registry, TaskRegistration } from '../shared/contracts';
+import { areProcessKeysEqual } from '../domain/identity';
 import type { HostObservation, ServerWaitResult, Transport } from '../transport/types';
 
 export function launchConfigHash(host: HostRegistration, task: TaskRegistration): string {
@@ -17,7 +18,7 @@ export function launchConfigHash(host: HostRegistration, task: TaskRegistration)
   })).digest('hex');
 }
 
-type State = { hash: string; status: AutoStartStatus; lastPolledAtMs: number | null };
+type State = { hash: string; status: AutoStartStatus; lastPolledAtMs: number | null; lastConfirmedResult?: ServerWaitResult };
 interface Options {
   clock: () => number;
   monotonicClock?: () => number;
@@ -101,12 +102,24 @@ export class AutoStartController {
     return state ? structuredClone(state.status) : undefined;
   }
 
+  getManagedAttempt(taskId: string, key: ProcessKey, observedAt: string | null): { exitCode: number | null } | undefined {
+    const result = this.states.get(taskId)?.lastConfirmedResult;
+    if (!result) return undefined;
+    if (result.previousExit && areProcessKeysEqual(result.previousExit.processKey, key)) return { exitCode: result.previousExit.exitCode };
+    if (result.processKey ? areProcessKeysEqual(result.processKey, key) :
+      result.pid === key.pid && result.startedAt && observedAt && Date.parse(result.startedAt) <= Date.parse(observedAt)) {
+      return { exitCode: result.exitCode ?? null };
+    }
+    return undefined;
+  }
+
   private unconfirmed(state: State, code: string, message: string): void {
     state.lastPolledAtMs = null;
     Object.assign(state.status, { remoteConfirmed: false, errorCode: code, errorParams: undefined, message });
   }
 
   private project(state: State, result: ServerWaitResult): void {
+    if (!result.unconfirmed) state.lastConfirmedResult = result;
     const started = result.pid !== null && result.startedAt !== null;
     const uncertain = result.unconfirmed && (result.state === 'failed' || result.state === 'missing' ||
       (state.status.phase === 'started' && !started));
@@ -164,7 +177,7 @@ export class AutoStartController {
     try {
       let result = await transport.getServerWait(task, state.hash, signal);
       if (result.armId !== c.armId || result.configHash !== state.hash) throw new Error('SERVER_WAIT_RESPONSE_MISMATCH');
-      if (!result.unconfirmed && (result.state === 'missing' || (c.retryOnExit &&
+      if (!result.unconfirmed && (result.state === 'missing' || ((c.retryOnExit || result.restorePending) &&
         (result.errorCode === 'SERVER_WAITER_LOST' || result.errorCode === 'SERVER_WAITER_REPAIR_PENDING')))) {
         const registry = await this.options.registryProvider();
         const current = registry.tasks.find(item => item.taskId === task.taskId);

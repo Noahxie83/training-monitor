@@ -148,6 +148,23 @@ async function setup(wsl = false, requireWorkerUploadOnFirstEnsure = false) {
 const signal = new AbortController().signal;
 
 describe('SSH-only tmux wait transport', () => {
+  it('uses a dedicated guard transfer request and never falls back to an ordinary ensure', async () => {
+    const { registry, requests, transport, patchStatus } = await setup();
+    const task = registry.tasks[0]!;
+    const next = { ...task, autoStart: { ...task.autoStart!, armId: 'e27ea4ca-bea1-4d99-9bc2-46f3fb5df3df', idleSeconds: 90 } };
+    patchStatus({ state: 'failed', errorCode: 'REQUEST_OP_UNSUPPORTED' });
+    const previous = { task, configHash: 'a'.repeat(64) };
+    const proposed = { task: next, configHash: 'b'.repeat(64) };
+    await expect(transport.refreshServerWaitGuard!(previous, proposed, signal)).resolves.toMatchObject({
+      state: 'failed', errorCode: 'REQUEST_OP_UNSUPPORTED', armId: next.autoStart.armId,
+    });
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toMatchObject({ op: 'refresh_server_wait_guard', previousArmId: task.autoStart!.armId,
+      previousConfigHash: previous.configHash, armId: next.autoStart.armId, configHash: proposed.configHash, requiredIdleSeconds: 90 });
+    expect(requests[0]).not.toHaveProperty('launchRequest');
+    expect(requests[0]).not.toHaveProperty('workerSha256');
+  });
+
   it('cancels multiple registered waits over one SSH call and isolates invalid results', async () => {
     const f = await setup();
     const task = f.registry.tasks[0]!;

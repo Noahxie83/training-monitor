@@ -291,7 +291,6 @@ export function createGroupWindowManager(geometry?: WindowGeometry) {
   return {
     open(value: string) {
       const groupId = validateGroupId(value);
-      const selectionChanged = selectedGroupId !== groupId;
       selectedGroupId = groupId;
       if (!window || window.isDestroyed()) {
         const created = createSurfaceWindow('group', geometry, groupId);
@@ -302,10 +301,17 @@ export function createGroupWindowManager(geometry?: WindowGeometry) {
         created.once('closed', () => { if (window === created) window = null; });
         return;
       }
-      if (selectionChanged && !window.webContents.isLoadingMainFrame()) window.webContents.send(CHANNELS.groupSelected, groupId);
+      if (!window.webContents.isLoadingMainFrame()) window.webContents.send(CHANNELS.groupSelected, groupId);
       if (window.isMinimized()) window.restore();
       window.show();
       window.focus();
     },
   };
+}
+
+export function sendToWindowWhenLoaded(window: BrowserWindow, channel: string, payload: unknown): void {
+  if (window.isDestroyed()) return;
+  const deliver = () => { if (!window.isDestroyed()) window.webContents.send(channel, payload); };
+  if (window.webContents.isLoadingMainFrame()) window.webContents.once('did-finish-load', deliver);
+  else deliver();
 }

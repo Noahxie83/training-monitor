@@ -4,6 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 import uuid
+from unittest import mock
 
 from tests.launch import test_server_agent
 
@@ -71,3 +72,36 @@ class ServerAgentBatchCancelTests(unittest.TestCase):
         results = self.dispatch([None] * 128)["results"]
         self.assertEqual(len(results), 128)
         self.assertTrue(all(row["errorCode"] == "INVALID_REQUEST" for row in results))
+
+    def test_restore_resumes_only_the_wait_cancelled_by_its_own_operation(self):
+        pending, missing = self.item("pending"), self.item("missing")
+        path = self.seed(pending, "countdown")
+        cancelled, fence = self.dispatch([pending, missing])["results"]
+        self.assertTrue(cancelled["cancelledWait"])
+        self.assertNotIn("cancelledWait", fence)
+        duplicate = self.dispatch([pending])["results"][0]
+        self.assertNotIn("cancelToken", duplicate)
+        restore = {**pending, "op": "restore_server_wait", "cancelToken": str(uuid.uuid4())}
+        self.assertEqual(agent._dispatch(restore, self.launcher)["state"], "cancelled")
+        restore["cancelToken"] = cancelled["cancelToken"]
+        self.assertEqual(agent._dispatch(restore, self.launcher)["state"], "countdown")
+        self.assertEqual(json.loads(path.read_text())["state"], "countdown")
+        with mock.patch.object(agent, "_observe_waiter", return_value=("alive", None, None)):
+            self.assertEqual(agent._dispatch({**pending, "op": "get_server_wait"}, self.launcher)["state"], "countdown")
+        self.assertEqual(agent._dispatch({**missing, "op": "restore_server_wait", "cancelToken": fence["cancelToken"]},
+                                         self.launcher)["state"], "missing")
+
+    def test_batch_rejects_invalid_identity_and_out_of_scope_paths_without_mutating_waits(self):
+        item = self.item("pending")
+        path = self.seed(item, "waiting")
+        with tempfile.TemporaryDirectory() as outside:
+            link = self.root / "outside"
+            link.symlink_to(outside, target_is_directory=True)
+            for change, code in (({"taskId": "../invalid"}, "INVALID_REQUEST"),
+                                 ({"taskAllowedDirectories": [str(link)]}, "PATH_OUTSIDE_ALLOWED_ROOT"),
+                                 ({"stateDir": str(link / "state")}, "STATE_DIRECTORY_INVALID")):
+                with self.subTest(change=change):
+                    reply = self.dispatch([{**item, **change}])["results"][0]
+                    self.assertEqual(reply["errorCode"], code)
+                    self.assertTrue(reply["unconfirmed"])
+                    self.assertEqual(json.loads(path.read_text())["state"], "waiting")

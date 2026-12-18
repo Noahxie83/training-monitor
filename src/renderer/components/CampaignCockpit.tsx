@@ -422,7 +422,7 @@ export function CampaignCockpit({
       : t('campaign.bucketLabel', { host: bucket.label, count: bucket.taskIds.length });
   const showSegments = progress.mode !== 'tasks' && measuredBuckets.length > 1 && measuredBuckets.length <= 24;
   const vramPct =
-    group.gpuSummary.involvedCardsTotalBytes > 0
+    group.gpuSummary.involvedCardsTotalBytes !== null && group.gpuSummary.involvedCardsTotalBytes > 0
       ? Math.round((group.gpuSummary.groupVramUsedBytes / group.gpuSummary.involvedCardsTotalBytes) * 100)
       : null;
 

@@ -80,4 +80,20 @@ describe('sticky terminal lifecycle for log-only tasks', () => {
     expect(stale).toMatchObject({ lifecycle: 'completed', freshness: 'stale', progress: finished.progress });
     expect(projectTask(stale, poll(15))).toMatchObject({ lifecycle: 'completed', progress: finished.progress });
   });
+
+  it('corrects inferred completion with a delayed managed failure and retains session-only progress', () => {
+    const initial = running();
+    initial.progress = {
+      ...initial.progress, current: 9, total: 10, lastStepIndex: null, unit: 'step', scalars: { loss: 0.25 },
+      global: { ...initial.progress.global, completedCount: null, targetCount: null, fraction: null },
+      session: { ...initial.progress.session, completedCount: 9, targetCount: 10, fraction: 0.9, unit: 'completed_iterations' },
+    };
+    const inferred = projectTask(initial, { ...poll(5), tailLogLines: ['Training finished'] });
+    expect(inferred).toMatchObject({ lifecycle: 'completed', progress: { current: 9, total: 10, session: { completedCount: 9 } } });
+    const failure = projectTask(inferred, { ...poll(10), managedExitCode: 1 });
+    expect(failure).toMatchObject({ lifecycle: 'failed', confidence: 'high', exitCode: 1,
+      terminalSummary: 'Exit code 1', progress: inferred.progress });
+    expect(failure.statusObservedAt).not.toBe(inferred.statusObservedAt);
+    expect(projectTask(failure, { ...poll(15), managedExitCode: 1 }).statusObservedAt).toBe(failure.statusObservedAt);
+  });
 });

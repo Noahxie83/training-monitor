@@ -16,9 +16,11 @@ export function projectStatusRecord(
   host: HostObservation,
   observation: TaskObservation,
   previous: TaskSnapshot | null = null,
+  managedExitPending = false,
 ): TaskSnapshot {
   if (host.connection !== 'connected' || host.freshness !== 'fresh' || !host.scanComplete || host.errorCode ||
       observation.freshness !== 'fresh' || !observation.scanComplete || observation.errorCode) return snapshot;
+  if (snapshot.exitCode != null) return snapshot;
 
   for (const source of observation.sources) {
     if (!task.sources.some(item => item.sourceId === source.sourceId && item.kind === 'status_json') ||
@@ -67,11 +69,13 @@ export function projectStatusRecord(
           },
         } : {}),
       };
-      if (!isProcessRunning && maxSteps > 0 && globalStep >= maxSteps) {
+      if (!isProcessRunning && !managedExitPending && maxSteps > 0 && globalStep >= maxSteps) {
         return {
           ...snapshot,
           lifecycle: 'completed',
           confidence: 'high',
+          statusObservedAt: previous?.lifecycle === 'completed' && previous.currentRun?.runId === snapshot.currentRun?.runId
+            ? previous.statusObservedAt : updatedAt,
           reason: `trainer_state.json reached target step (${globalStep}/${maxSteps})`,
           progress: nextProgress,
           evidence: [{
@@ -97,10 +101,20 @@ export function projectStatusRecord(
       process.roleEvidence === 'exact_entry_and_direct_writer_fd' && process.evidenceComplete && process.writerEvidenceComplete);
     if (observation.processes.length && !live) continue;
     const lifecycle = live ? 'running' : record.status === 'failed' ? 'failed' : record.status === 'completed' ? 'completed' : record.status === 'paused' ? 'ready_not_training' : null;
-    if (!lifecycle) continue;
-    const updatedAt = live ? source.observedAt : typeof record.updated_at === 'string' && Number.isFinite(Date.parse(record.updated_at)) ? new Date(record.updated_at).toISOString() : source.observedAt;
+    if (!lifecycle || (managedExitPending && lifecycle === 'completed')) continue;
+    const recordTime = typeof record.updated_at === 'string' && Number.isFinite(Date.parse(record.updated_at))
+      ? new Date(record.updated_at).toISOString() : null;
+    const updatedAt = live ? source.observedAt : recordTime ?? source.observedAt;
+    const terminal = lifecycle === 'completed' || lifecycle === 'failed';
+    if (!live && previous?.currentRun && !areProcessKeysEqual(previous.currentRun.mainProcessKey, key)) {
+      const priorTerminal = previous.lifecycle === 'completed' || previous.lifecycle === 'failed';
+      if (!terminal || !priorTerminal || !recordTime || !previous.statusObservedAt ||
+          Date.parse(recordTime) <= Date.parse(previous.statusObservedAt)) continue;
+    }
     const runId = makeRunId(task.hostId, task.taskId, key);
-    const progress = createEmptyProgress(updatedAt ?? snapshot.statusObservedAt!, live ? 'fresh' : 'stale', null);
+    const progress = !live && previous && (previous.progress.runId === runId || previous.currentRun?.runId === runId)
+      ? { ...previous.progress, freshness: 'stale' as const, progressFreshness: 'stale' as const, iterationsPerSecond: null, etaSeconds: null }
+      : createEmptyProgress(updatedAt ?? snapshot.statusObservedAt!, live ? 'fresh' : 'stale', null);
     progress.runId = runId;
     const step = Number.isSafeInteger(record.step) && Number(record.step) >= 0 ? Number(record.step) : null;
     const target = Number.isSafeInteger(record.target) && Number(record.target) > 0 ? Number(record.target) : null;
@@ -137,6 +151,9 @@ export function projectStatusRecord(
       ...snapshot,
       lifecycle,
       confidence: 'medium',
+      statusObservedAt: !terminal ? snapshot.statusObservedAt
+        : previous?.lifecycle === lifecycle && previous.currentRun?.runId === runId
+          ? previous.statusObservedAt : updatedAt ?? snapshot.statusObservedAt,
       reason,
       currentRun: { runId, mainProcessKey: key },
       progress,

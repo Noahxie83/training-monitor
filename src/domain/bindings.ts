@@ -125,6 +125,8 @@ export interface BindingObservation {
   taskObservation: TaskObservation;
   sourceInfo: Record<string, { generation: string; eofBytes: Bytes; fileIdentity: { dev: string; inode: string } | null; committedOffset?: Bytes }>;
   outputSamples: Record<string, TrainerOutputObservation>;
+  /** A newly committed training sample from a replaced log of a finished run. */
+  logRestartSample?: TrainerOutputObservation;
 }
 
 export interface TrainerOutputObservation {
@@ -796,8 +798,10 @@ export function updateBindings(state: BindingState, input: BindingObservation): 
     };
   }
 
+  const restart = evidenceKind === "log_only" ? input.logRestartSample : undefined;
   const currentRunId = mainKey
     ? makeRunId(hostId, taskId, mainKey)
+    : restart ? ["log", hostId, taskId, observerEpoch, restart.sourceId, restart.generation, restart.startOffset].join(":")
     : state.activeMainKey === null && state.observerEpoch === observerEpoch && state.activeRunId
       ? state.activeRunId
       : ["log", hostId, taskId, observerEpoch, observedAt].join(":");
@@ -831,6 +835,17 @@ export function updateBindings(state: BindingState, input: BindingObservation): 
   }
 
   let nextOpeningSeq = state.openingSeq ?? 0;
+  const extendBinding = (window: ActiveWriterWindow) => {
+    const bindingId = ["binding", currentRunId, window.sourceId, window.generation, window.openingId, window.fromOffset].join(":");
+    window.activeBindingId = bindingId;
+    const next: RunBinding = {
+      bindingId, runId: currentRunId, mainProcessKey: mainKey, sourceId: window.sourceId, generation: window.generation,
+      fromOffset: window.fromOffset, throughOffset: window.throughOffset, evidenceKind, observerEpoch, observedAt,
+    };
+    const existing = nextBindings.findIndex(binding => binding.bindingId === bindingId);
+    if (existing >= 0) nextBindings[existing] = next;
+    else nextBindings.push(next);
+  };
 
   // Revalidate or close all existing open windows
   for (const w of nextWindows) {
@@ -889,28 +904,7 @@ export function updateBindings(state: BindingState, input: BindingObservation): 
 
     w.throughOffset = src.eofBytes;
 
-    if (srcEof > curFrom) {
-      const bindingId = ["binding", currentRunId, w.sourceId, w.generation, w.openingId, w.fromOffset].join(":");
-      w.activeBindingId = bindingId;
-      const existingIdx = nextBindings.findIndex((b) => b.bindingId === bindingId);
-      const updatedBinding: RunBinding = {
-        bindingId,
-        runId: currentRunId,
-        mainProcessKey: mainKey,
-        sourceId: w.sourceId,
-        generation: w.generation,
-        fromOffset: w.fromOffset,
-        throughOffset: w.throughOffset,
-        evidenceKind,
-        observerEpoch,
-        observedAt,
-      };
-      if (existingIdx >= 0) {
-        nextBindings[existingIdx] = updatedBinding;
-      } else {
-        nextBindings.push(updatedBinding);
-      }
-    }
+    if (srcEof > curFrom) extendBinding(w);
   }
 
   // Check sources to open NEW windows if not already open
@@ -969,7 +963,9 @@ export function updateBindings(state: BindingState, input: BindingObservation): 
     }
 
     if (!canUseSource(src) || (evidenceKind === "observed_direct_writer" && !match.substantive)) continue;
-    const committed = parseSafeBigInt(info.committedOffset);
+    const restartOffset = restart?.sourceId === sourceId && restart.generation === gen
+      ? restart.frameStartOffset ?? restart.startOffset : undefined;
+    const committed = parseSafeBigInt(restartOffset ?? info.committedOffset);
     const fromOffset = evidenceKind !== "observed_direct_writer" && committed !== null && committed <= BigInt(src.eofBytes)
       ? committed.toString()
       : src.eofBytes;
@@ -994,6 +990,7 @@ export function updateBindings(state: BindingState, input: BindingObservation): 
       algorithm: taskParser(task),
       activeBindingId: null,
     };
+    if (restartOffset !== undefined && BigInt(fromOffset) < BigInt(src.eofBytes)) extendBinding(newWin);
     nextWindows.push(newWin);
   }
 

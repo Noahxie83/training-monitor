@@ -4,6 +4,7 @@ import type { BrowserWindowConstructorOptions, BrowserWindow } from 'electron';
 import { CHANNELS } from '../../src/desktop/channels';
 import { registerMonitorIpc } from '../../src/desktop/ipc';
 import { createGroupWindowManager, createWindowGeometry } from '../../src/desktop/window';
+import { createMockApi } from '../../src/mocks/api';
 import type { MonitorApi } from '../../src/shared/api';
 import type { AlertEvent, WindowBounds } from '../../src/shared/contracts';
 
@@ -17,6 +18,7 @@ vi.mock('electron', async () => {
   return {
     app: { isPackaged: false },
     BrowserWindow: class extends EventEmitter {
+      static getAllWindows() { return mocks.windows; }
       constructor(readonly options: BrowserWindowConstructorOptions) {
         super();
         mocks.windows.push(this);
@@ -81,6 +83,95 @@ describe('group window IPC', () => {
       await expect(open(sender(trustedOrigin), invalid)).rejects.toThrow('INVALID_GROUP_ID');
     }
     expect(openGroupWindow).toHaveBeenCalledTimes(1);
+  });
+
+  it('delivers focus to the main window after loading and rejects unregistered tasks and malformed requests', async () => {
+    const api = createMockApi({ demo: true });
+    let loading = true;
+    const contents = Object.assign(new EventEmitter(), { send: vi.fn(), isLoadingMainFrame: () => loading });
+    const showMainWindow = vi.fn(() => ({ webContents: contents, isDestroyed: () => false } as unknown as BrowserWindow));
+    dispose = registerMonitorIpc(api, { openGpuWindow: vi.fn(), showMainWindow });
+    const focus = mocks.handlers.get(CHANNELS.focusTaskInMain)!;
+    await expect(focus(sender(`${trustedOrigin}?view=group&groupId=Group+A`), 'demo-task')).resolves.toBeUndefined();
+    expect(contents.send).not.toHaveBeenCalled();
+    loading = false;
+    contents.emit('did-finish-load');
+    expect(contents.send).toHaveBeenCalledWith(CHANNELS.focusTask, { taskId: 'demo-task', hostId: 'demo-host' });
+    await expect(focus(sender(trustedOrigin), 'demo-task')).resolves.toBeUndefined();
+    expect(contents.send).toHaveBeenCalledTimes(2);
+    await expect(focus(sender(trustedOrigin), 'missing')).rejects.toThrow('TASK_NOT_REGISTERED');
+    for (const invalid of [null, '', '   ', 'x'.repeat(1025), 'task\0bad', { taskId: 'demo-task' }]) {
+      await expect(focus(sender(trustedOrigin), invalid)).rejects.toThrow('INVALID_TASK_ID');
+    }
+    await expect(focus(sender(trustedOrigin, false), 'demo-task')).rejects.toThrow('UNAUTHORIZED_SENDER');
+    expect(showMainWindow).toHaveBeenCalledTimes(2);
+  });
+
+  it('validates bounded guard refresh IDs and forwards the save options only from a trusted sender', async () => {
+    const api = createMockApi();
+    const registry = await api.getRegistry();
+    const save = vi.spyOn(api, 'saveRegistry');
+    dispose = registerMonitorIpc(api);
+    const handler = mocks.handlers.get(CHANNELS.saveRegistry)!;
+    for (const options of [{ forceLocal: 1 }, { guardRefreshTaskIds: 'id' }, { guardRefreshTaskIds: [42] },
+      { guardRefreshTaskIds: ['id', 'id'] }, { guardRefreshTaskIds: ['x'.repeat(1025)] },
+      { guardRefreshTaskIds: Array.from({ length: 1025 }, (_, i) => `task-${i}`) }, { unknown: true }]) {
+      await expect(handler(sender(trustedOrigin), { registry, options })).rejects.toThrow('INVALID_SAVE_REGISTRY_OPTIONS');
+    }
+    const options = { forceLocal: true, guardRefreshTaskIds: ['worker'] };
+    await expect(handler(sender(trustedOrigin, false), { registry, options })).rejects.toThrow('UNAUTHORIZED_SENDER');
+    expect(save).not.toHaveBeenCalled();
+    await expect(handler(sender(trustedOrigin), { registry, options })).resolves.toMatchObject({ revision: 1 });
+    expect(save).toHaveBeenCalledWith(registry, options);
+  });
+
+  it('broadcasts explicit alert dismissal and clear to all open windows', async () => {
+    const first: AlertEvent = {
+      alertId: 'first', kind: 'cuda_oom', hostId: 'demo-host', taskId: 'demo-task', severity: 'warning',
+      title: 'Warning', message: 'CUDA out of memory', observedAt: '2026-12-18T08:00:00Z',
+    };
+    const second = { ...first, alertId: 'second' };
+    const api = createMockApi({ recentAlerts: [first, second] });
+    const main = { webContents: { send: vi.fn() }, isDestroyed: () => false };
+    mocks.windows.push(main);
+    createGroupWindowManager().open('Group A');
+    const group = mocks.windows[1] as typeof main;
+    dispose = registerMonitorIpc(api);
+    const dismiss = mocks.handlers.get(CHANNELS.dismissAlert)!;
+    const clear = mocks.handlers.get(CHANNELS.clearAlerts)!;
+    const popout = sender(`${trustedOrigin}?view=group&groupId=Group+A`);
+    await mocks.handlers.get(CHANNELS.markAlertsRead)!(sender(trustedOrigin));
+    expect(await api.getRecentAlerts!()).toEqual([first, second]);
+    for (const invalid of [undefined, 42, '', 'x'.repeat(129), 'id\0bad', 'malformed id']) {
+      await expect(dismiss(popout, invalid)).rejects.toThrow('INVALID_ALERT_ID');
+    }
+    await expect(clear(popout, { all: true })).rejects.toThrow('INVALID_CLEAR_ALERTS_REQUEST');
+    await expect(dismiss(sender(trustedOrigin, false), first.alertId)).rejects.toThrow('UNAUTHORIZED_SENDER');
+    await expect(clear(sender(trustedOrigin, false))).rejects.toThrow('UNAUTHORIZED_SENDER');
+    await dismiss(popout, first.alertId);
+    expect(await api.getRecentAlerts!()).toEqual([second]);
+    for (const window of [main, group]) expect(window.webContents.send).toHaveBeenCalledWith(CHANNELS.alertsChanged, [second]);
+    await clear(sender(trustedOrigin));
+    expect(await api.getRecentAlerts!()).toEqual([]);
+    for (const window of [main, group]) expect(window.webContents.send).toHaveBeenLastCalledWith(CHANNELS.alertsChanged, []);
+  });
+
+  it('delivers an explicit reopen of the same group and the latest request made during a load', () => {
+    const manager = createGroupWindowManager();
+    manager.open('Campaign A');
+    const [window] = mocks.windows as { webContents: EventEmitter & { send: ReturnType<typeof vi.fn>; isLoadingMainFrame(): boolean } }[];
+    let loading = true;
+    window!.webContents.isLoadingMainFrame = () => loading;
+    manager.open('Campaign B');
+    manager.open('Campaign A');
+    expect(window!.webContents.send).not.toHaveBeenCalled();
+    loading = false;
+    window!.webContents.emit('did-finish-load');
+    // The pop-out can navigate away locally between these requests.
+    manager.open('Campaign A');
+    expect(window!.webContents.send.mock.calls).toEqual([
+      [CHANNELS.groupSelected, 'Campaign A'], [CHANNELS.groupSelected, 'Campaign A'],
+    ]);
   });
 
   it('encodes the group as a single URL parameter and blocks navigation or redirects away from that URL', () => {

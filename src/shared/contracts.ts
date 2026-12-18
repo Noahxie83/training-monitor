@@ -177,6 +177,8 @@ export interface TaskSnapshot {
   attributionConfidence?: AttributionConfidence;
   exitCode?: number | null;
   terminalSummary?: string | null;
+  /** File identities associated with the last observed process-free training run. */
+  logRunSources?: { sourceId: string; generation: string; fileIdentity: CursorState['fileIdentity'] }[];
   reason: string;
   evidence: { kind: string; sourceId: string | null; observedAt: string; confidence: Confidence; summary: string }[];
   currentRun: { runId: string; mainProcessKey: ProcessKey } | null;
@@ -567,6 +569,7 @@ export interface HostSeriesPoint {
 
 export interface SaveRegistryOptions {
   forceLocal?: boolean;
+  guardRefreshTaskIds?: string[];
 }
 
 export interface ConfigRecoveryNotice {

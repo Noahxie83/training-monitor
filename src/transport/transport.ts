@@ -30,7 +30,7 @@ import {
   PROTOCOL_VERSION,
   validateProbeEnvelope,
 } from './protocol';
-import { isRegisteredLauncherPath } from '../domain/identity';
+import { isRegisteredLauncherPath, isStrongProcessKey } from '../domain/identity';
 import { SERVER_WAIT_CANCEL_BATCH_LIMIT } from './types';
 import type {
   ArchiveCandidateScan,
@@ -515,7 +515,8 @@ function sourceFor(registry: Registry, taskId: string, sourceId: string): { task
 function encodeOneShotScript(source: string, request: Record<string, unknown>): Buffer {
   if (!source.includes('__MONITOR_REQUEST_B64__')) throw coded('PROBE_TEMPLATE_INVALID');
   const encoded = Buffer.from(JSON.stringify(request), 'utf8').toString('base64');
-  if (request.op === 'get_server_wait' || request.op === 'ensure_server_wait' || request.op === 'cancel_server_wait' || request.op === 'cancel_server_waits') {
+  if (typeof request.op === 'string' && ['get_server_wait', 'ensure_server_wait', 'cancel_server_wait',
+    'cancel_server_waits', 'restore_server_wait', 'refresh_server_wait_guard'].includes(request.op)) {
     const packed = deflateSync(source).toString('base64');
     return Buffer.from(`import base64, zlib\nREQUEST_B64 = "${encoded}"\n` +
       `AGENT_ZLIB_B64 = "${packed}"\n` +
@@ -1135,7 +1136,8 @@ export function createTransport(context: TransportHostContext, options: CreateTr
 
   const parseServerWaitPayload = (data: Record<string, unknown>, armId: string, configHash: string): ServerWaitResult => {
     const requiredKeys = ['state', 'armId', 'configHash', 'idleElapsedSeconds', 'requiredIdleSeconds', 'lastCheckedAt', 'startedAt', 'pid', 'errorCode', 'message', 'sessionName', 'selectedDeviceId'];
-    const optionalKeys = ['errorParams', 'selectedDeviceIds', 'retryCount', 'maxRetries', 'exitCode', 'backend', 'unconfirmed'];
+    const optionalKeys = ['errorParams', 'selectedDeviceIds', 'retryCount', 'maxRetries', 'exitCode', 'backend', 'unconfirmed',
+      'processKey', 'previousExit', 'cancelledWait', 'cancelToken', 'restorePending', 'guardAdopted'];
     const allowedKeys = new Set([...requiredKeys, ...optionalKeys]);
     if (
       !data || typeof data !== 'object' || Array.isArray(data) ||
@@ -1155,6 +1157,11 @@ export function createTransport(context: TransportHostContext, options: CreateTr
       !(data.selectedDeviceId === null || (typeof data.selectedDeviceId === 'string' && /^GPU (0|[1-9]\d{0,3})$/.test(data.selectedDeviceId))) ||
       (data.selectedDeviceIds !== undefined && (!Array.isArray(data.selectedDeviceIds) || data.selectedDeviceIds.some(d => typeof d !== 'string' || !/^GPU (0|[1-9]\d{0,3})$/.test(d)))) ||
       (data.backend !== undefined && !['tmux', 'systemd_run', 'setsid'].includes(String(data.backend))) ||
+      (data.exitCode != null && !Number.isSafeInteger(data.exitCode)) ||
+      (data.processKey !== undefined && (!isStrongProcessKey(data.processKey as ProcessKey) || (data.processKey as ProcessKey).pid !== data.pid)) ||
+      (data.previousExit !== undefined && !validPreviousExit(data.previousExit)) ||
+      (data.cancelToken !== undefined && (typeof data.cancelToken !== 'string' || !/^[0-9a-f-]{36}$/.test(data.cancelToken))) ||
+      ['cancelledWait', 'restorePending', 'guardAdopted'].some(key => key in data && data[key] !== true) ||
       ('unconfirmed' in data && data.unconfirmed !== true) ||
       (data.state === 'started' && (data.pid === null || data.startedAt === null))
     ) {
@@ -1163,7 +1170,14 @@ export function createTransport(context: TransportHostContext, options: CreateTr
     return data as unknown as ServerWaitResult;
   };
 
-  type WaitOperation = 'ensure_server_wait' | 'get_server_wait' | 'cancel_server_wait';
+  function validPreviousExit(value: unknown): boolean {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+    const exit = value as NonNullable<ServerWaitResult['previousExit']>;
+    return isStrongProcessKey(exit.processKey) && typeof exit.startedAt === 'string' && iso(exit.startedAt) !== null &&
+      Number.isSafeInteger(exit.exitCode);
+  }
+
+  type WaitOperation = 'ensure_server_wait' | 'get_server_wait' | 'cancel_server_wait' | 'restore_server_wait' | 'refresh_server_wait_guard';
   function serverWaitTarget(
     op: WaitOperation,
     host: HostRegistration,
@@ -1193,6 +1207,7 @@ export function createTransport(context: TransportHostContext, options: CreateTr
     configHash: string,
     signal: AbortSignal,
     originalScope?: ServerWaitCancelScope,
+    mutation?: { cancelToken: string } | { next: ServerWaitCancelItem },
   ): Promise<ServerWaitResult> => {
     if (context.host.target.kind !== 'ssh') throw coded('SERVER_WAIT_SSH_ONLY');
     const { registry, host } = await currentContext();
@@ -1212,6 +1227,16 @@ export function createTransport(context: TransportHostContext, options: CreateTr
         ...scopes,
         ...(stateDir ? { stateDir } : {}),
       };
+      if (mutation && 'cancelToken' in mutation) req.cancelToken = mutation.cancelToken;
+      if (mutation && 'next' in mutation) {
+        const nextConfig = mutation.next.task.autoStart;
+        if (!nextConfig?.enabled || nextConfig.execution !== 'server_tmux' || mutation.next.task.taskId !== task.taskId ||
+            mutation.next.task.hostId !== task.hostId) throw coded('REGISTRY_CHANGED');
+        Object.assign(req, {
+          previousArmId: config.armId, previousConfigHash: configHash,
+          armId: nextConfig.armId, configHash: mutation.next.configHash, requiredIdleSeconds: nextConfig.idleSeconds,
+        });
+      }
       if (op === 'ensure_server_wait') {
         Object.assign(req, {
           idleSeconds: config.idleSeconds,
@@ -1250,11 +1275,10 @@ export function createTransport(context: TransportHostContext, options: CreateTr
       return req;
     };
 
-    // Never re-upload the 465 KB nested worker bundle for read-only or cancel operations!
-    if (op === 'get_server_wait' || op === 'cancel_server_wait') {
+    if (op !== 'ensure_server_wait') {
       const request = baseRequest(randomUUID());
       const data = await invokeOneShotScript({ ...context, host, registry }, agent, request, signal, spawnChild, { timeoutMs: 20_000 }) as Record<string, unknown>;
-      return parseServerWaitPayload(data, config.armId, configHash);
+      return parseServerWaitPayload(data, request.armId as string, request.configHash as string);
     }
 
     // For ensure_server_wait, first try lightweight mode carrying only workerSha256.
@@ -1464,6 +1488,22 @@ export function createTransport(context: TransportHostContext, options: CreateTr
     getServerWait: (task, hash, signal) => serverWait('get_server_wait', task, hash, signal),
     cancelServerWait: (task, hash, signal, originalScope) => serverWait('cancel_server_wait', task, hash, signal, originalScope),
     cancelServerWaits,
+    restoreServerWait: async (task, hash, cancelToken, signal) => {
+      const result = await serverWait('restore_server_wait', task, hash, signal, undefined, { cancelToken });
+      if (!result.unconfirmed && (result.state === 'missing' || result.restorePending) &&
+          context.host.enabled && task.enabled && task.autoStart?.enabled) {
+        return serverWait('ensure_server_wait', task, hash, signal);
+      }
+      return result;
+    },
+    refreshServerWaitGuard: async (previous, next, signal) => {
+      const transfer = () => serverWait('refresh_server_wait_guard', previous.task, previous.configHash, signal, undefined, { next });
+      try { return await transfer(); } catch (error) {
+        if (signal.aborted) throw error;
+        // The same old/new arm pair can recover a lost acknowledgment without creating a waiter.
+        return transfer();
+      }
+    },
     async close() {
       if (ownsPool) await sessionPool.closeAll();
       else await sessionPool.invalidate(context.hostId);
