@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import type { Registry, TaskSnapshot } from '../../shared/contracts';
 import { useFocusTrap } from '../hooks/useFocusTrap';
 import { useI18n } from '../i18n';
+import type { BatchConfirmMeta } from './BatchActionBar';
 import {
   buildBatchDisableAutoStartRegistry,
   buildBatchRearmRegistry,
@@ -65,54 +66,103 @@ export function BatchDialogShell({
   );
 }
 
-export function BatchTaskList({
+/** Host label resolver shared by every batch preview list. */
+export function registryHostLabel(registry: Registry): (hostId: string) => string {
+  const labels = new Map(registry.hosts.map((host) => [host.hostId, host.label || host.hostId]));
+  return (hostId) => labels.get(hostId) ?? hostId;
+}
+
+/** Exact task identities (label, ID, host) of a batch preview row. */
+function BatchTaskRows({
   taskIds,
   registry,
   hostLabel,
   label,
-  limit = 40,
 }: {
   taskIds: readonly string[];
   registry: Registry;
   hostLabel: (hostId: string) => string;
   label: string;
-  limit?: number;
 }) {
-  const { t } = useI18n();
   const byId = new Map(registry.tasks.map((task) => [task.taskId, task]));
-  const shown = taskIds.slice(0, limit);
   return (
-    <div className="batch-task-list-wrap">
-      <span className="batch-task-list-label">{label}</span>
-      <ul className="batch-task-list" aria-label={label}>
-        {shown.map((id) => {
-          const task = byId.get(id);
-          return (
-            <li key={id}>
-              <span className="batch-task-name">{task?.label || id}</span>
-              <span className="batch-task-host">{task ? hostLabel(task.hostId) : ''}</span>
-            </li>
-          );
-        })}
-      </ul>
-      {taskIds.length > shown.length && <span className="batch-task-more">{t('batch.moreTasks', { count: taskIds.length - shown.length })}</span>}
-    </div>
+    <ul className="batch-task-list" aria-label={label}>
+      {taskIds.map((id) => {
+        const task = byId.get(id);
+        const name = task?.label || id;
+        return (
+          <li key={id}>
+            <span className="batch-task-ident">
+              <span className="batch-task-name" title={name}>
+                {name}
+              </span>
+              {name !== id && (
+                <code className="batch-task-id" title={id}>
+                  {id}
+                </code>
+              )}
+            </span>
+            <span className="batch-task-host">{task ? hostLabel(task.hostId) : ''}</span>
+          </li>
+        );
+      })}
+    </ul>
   );
 }
 
-export function SkipSummary({ skipped }: { skipped: readonly BatchSkippedTask[] }) {
+/**
+ * Collapsible list of the exact tasks behind a batch preview line. Expanded by default for the
+ * affected list (`defaultOpen`), collapsed for secondary lists so the dialog stays compact.
+ */
+export function BatchTaskList({
+  taskIds,
+  registry,
+  hostLabel,
+  label,
+  defaultOpen = true,
+}: {
+  taskIds: readonly string[];
+  registry: Registry;
+  hostLabel: (hostId: string) => string;
+  label: string;
+  defaultOpen?: boolean;
+}) {
+  if (taskIds.length === 0) return null;
+  return (
+    <details className="batch-details" open={defaultOpen || undefined}>
+      <summary className="batch-details-summary">
+        <Icon name="chevronRight" size={12} className="batch-details-chevron" />
+        <span className="batch-task-list-label">{label}</span>
+        <span className="batch-details-count tabular-num">{taskIds.length}</span>
+      </summary>
+      <BatchTaskRows taskIds={taskIds} registry={registry} hostLabel={hostLabel} label={label} />
+    </details>
+  );
+}
+
+/** Skip reasons with counts; each reason expands to the exact skipped tasks. */
+export function SkipSummary({ skipped, registry }: { skipped: readonly BatchSkippedTask[]; registry: Registry }) {
   const { t } = useI18n();
-  const counts = new Map<BatchSkippedTask['reason'], number>();
-  for (const item of skipped) counts.set(item.reason, (counts.get(item.reason) ?? 0) + 1);
-  if (counts.size === 0) return null;
+  const byReason = new Map<BatchSkippedTask['reason'], string[]>();
+  for (const item of skipped) byReason.set(item.reason, [...(byReason.get(item.reason) ?? []), item.taskId]);
+  if (byReason.size === 0) return null;
+  const hostLabel = registryHostLabel(registry);
   return (
     <ul className="batch-skip-list">
-      {[...counts].map(([reason, count]) => (
-        <li key={reason}>
-          <Icon name="info" size={12} />
-          <span>{t(`batch.skip_${reason}`, { count })}</span>
-        </li>
-      ))}
+      {[...byReason].map(([reason, taskIds]) => {
+        const text = t(`batch.skip_${reason}`, { count: taskIds.length });
+        return (
+          <li key={reason}>
+            <details className="batch-details is-skip">
+              <summary className="batch-details-summary">
+                <Icon name="chevronRight" size={12} className="batch-details-chevron" />
+                <span>{text}</span>
+              </summary>
+              <BatchTaskRows taskIds={taskIds} registry={registry} hostLabel={hostLabel} label={text} />
+            </details>
+          </li>
+        );
+      })}
     </ul>
   );
 }
@@ -130,15 +180,14 @@ export interface BatchConfirmModalProps {
   error: string | null;
   onCancel: () => void;
   /** Receives the next registry to persist in one atomic save. */
-  onConfirm: (next: Registry, meta: { updatedIds: string[] }) => void;
+  onConfirm: (next: Registry, meta: BatchConfirmMeta) => void;
 }
 
 export function BatchConfirmModal({ kind, taskIds, registry, snapshotTasks, busy, error, onCancel, onConfirm }: BatchConfirmModalProps) {
   const { t } = useI18n();
   const [includeRunning, setIncludeRunning] = useState(false);
   const snapshots = useMemo(() => snapshotLookup(snapshotTasks as TaskSnapshot[]), [snapshotTasks]);
-  const hostLabels = new Map(registry.hosts.map((host) => [host.hostId, host.label || host.hostId]));
-  const hostLabel = (hostId: string) => hostLabels.get(hostId) ?? hostId;
+  const hostLabel = registryHostLabel(registry);
   const existingIds = taskIds.filter((id) => registry.tasks.some((task) => task.taskId === id));
 
   if (kind === 'delete') {
@@ -180,7 +229,10 @@ export function BatchConfirmModal({ kind, taskIds, registry, snapshotTasks, busy
         </p>
         <div className="alert alert-info batch-safety-note" role="note">
           <Icon name="shield" size={14} />
-          <span>{t('batch.deleteSafety')}</span>
+          <span className="batch-safety-copy">
+            <span>{t('batch.deleteSafety')}</span>
+            <strong className="batch-safety-waits">{t('batch.deleteCancelsWaits')}</strong>
+          </span>
         </div>
         {buckets.running > 0 && (
           <div className="alert alert-warning" role="alert">
@@ -218,7 +270,9 @@ export function BatchConfirmModal({ kind, taskIds, registry, snapshotTasks, busy
               type="button"
               className="btn btn-primary"
               disabled={busy || plan.updatedIds.length === 0}
-              onClick={() => onConfirm(plan.registry, { updatedIds: plan.updatedIds })}
+              onClick={() =>
+                onConfirm(plan.registry, { updatedIds: plan.updatedIds, guardRefreshTaskIds: plan.guardRefreshTaskIds })
+              }
             >
               {busy ? t('batch.saving') : t('batch.rearmConfirm', { count: plan.updatedIds.length })}
             </button>
@@ -229,14 +283,33 @@ export function BatchConfirmModal({ kind, taskIds, registry, snapshotTasks, busy
           {plan.updatedIds.length > 0 ? t('batch.rearmSummary', { count: plan.updatedIds.length }) : t('batch.rearmNothing')}
         </p>
         {plan.skippedRunningIds.length > 0 && (
-          <div className="alert alert-info" role="note">
+          <div className="alert alert-info batch-note-with-list" role="note">
             <span>{t('batch.rearmSkippedRunning', { count: plan.skippedRunningIds.length })}</span>
+            <BatchTaskList
+              taskIds={plan.skippedRunningIds}
+              registry={registry}
+              hostLabel={hostLabel}
+              label={t('batch.skippedRunningTasks')}
+              defaultOpen={false}
+            />
           </div>
         )}
-        <SkipSummary skipped={plan.skipped.filter((item) => item.reason !== 'running')} />
+        <SkipSummary skipped={plan.skipped.filter((item) => item.reason !== 'running')} registry={registry} />
         {plan.reenabledIds.length > 0 && (
-          <div className="alert alert-warning" role="note">
+          <div className="alert alert-warning batch-note-with-list" role="note">
             <span>{t('batch.rearmReenabled', { count: plan.reenabledIds.length })}</span>
+            <BatchTaskList
+              taskIds={plan.reenabledIds}
+              registry={registry}
+              hostLabel={hostLabel}
+              label={t('batch.reenabledTasks')}
+              defaultOpen={false}
+            />
+          </div>
+        )}
+        {plan.guardRefreshTaskIds.length > 0 && (
+          <div className="alert alert-info" role="note">
+            <span>{t('batch.rearmGuardRefresh', { count: plan.guardRefreshTaskIds.length })}</span>
           </div>
         )}
         {(runningEligible > 0 || includeRunning) && (
@@ -293,7 +366,7 @@ export function BatchConfirmModal({ kind, taskIds, registry, snapshotTasks, busy
       <p className="confirm-modal-copy">
         {plan.updatedIds.length > 0 ? t('batch.disableSummary', { count: plan.updatedIds.length }) : t('batch.disableNothing')}
       </p>
-      <SkipSummary skipped={plan.skipped} />
+      <SkipSummary skipped={plan.skipped} registry={registry} />
       {plan.updatedIds.length > 0 && (
         <BatchTaskList taskIds={plan.updatedIds} registry={registry} hostLabel={hostLabel} label={t('batch.affectedTasks')} />
       )}

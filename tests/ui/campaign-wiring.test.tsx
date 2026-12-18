@@ -41,11 +41,12 @@ function Probe({ pause = false }: { pause?: boolean }) {
 }
 
 describe('useMonitor campaign wiring', () => {
-  it('hydrates recent alerts deduplicated by alertId and keeps dismissals separate from the bell', async () => {
+  it('hydrates recent alerts deduplicated by alertId; dismiss and clear go through the desktop IPC', async () => {
     const api = createControlledMockApi();
     api.getRecentAlerts = vi.fn().mockResolvedValue([alert('a1', 2), alert('a2', 1), alert('a1', 2)]);
     window.monitor = api;
-    window.desktop = mockDesktop();
+    const desktop = mockDesktop();
+    window.desktop = desktop;
     render(<Probe />);
     await screen.findByText(/alerts=2;recent=2/);
 
@@ -53,11 +54,58 @@ describe('useMonitor campaign wiring', () => {
     act(() => api.emitUpdate({ kind: 'alert', alert: alert('a3', 0) }));
     expect(screen.getByText(/alerts=/).textContent).toMatch(/alerts=3;recent=3/);
 
+    // An explicit dismissal removes the alert from the bell and the attention history everywhere.
     act(() => monitorState!.dismissAlert('a1'));
-    expect(screen.getByText(/alerts=/).textContent).toContain('dismissed=1');
+    expect(screen.getByText(/alerts=/).textContent).toMatch(/alerts=2;recent=2;dismissed=1/);
+    expect(desktop.dismissAlert).toHaveBeenCalledWith('a1');
+    // Opening the bell only marks it read.
+    act(() => monitorState!.markAlertsRead());
+    expect(desktop.markAlertsRead).toHaveBeenCalledTimes(1);
+    expect(desktop.clearAlerts).not.toHaveBeenCalled();
+    expect(screen.getByText(/alerts=/).textContent).toMatch(/alerts=2;recent=2/);
+    // Clear empties the bell and the attention strip (shared history) in every window.
     act(() => monitorState!.clearAlerts());
-    // Clearing the bell keeps the attention history and the dismissal set intact.
-    expect(screen.getByText(/alerts=/).textContent).toMatch(/alerts=0;recent=3;dismissed=1;unread=0/);
+    expect(screen.getByText(/alerts=/).textContent).toMatch(/alerts=0;recent=0;dismissed=1;unread=0/);
+    expect(desktop.clearAlerts).toHaveBeenCalledTimes(1);
+  });
+
+  it('never sends state-derived attention keys to the backend alert store', async () => {
+    const api = createControlledMockApi();
+    api.getRecentAlerts = vi.fn().mockResolvedValue([alert('a1', 2)]);
+    window.monitor = api;
+    const desktop = mockDesktop();
+    window.desktop = desktop;
+    render(<Probe />);
+    await screen.findByText(/alerts=1;recent=1/);
+    act(() => monitorState!.dismissAlerts(['failed-incident:["flow-cifar10","run-1",null]', 'a1']));
+    expect(desktop.dismissAlert).toHaveBeenCalledTimes(1);
+    expect(desktop.dismissAlert).toHaveBeenCalledWith('a1');
+    expect(screen.getByText(/alerts=/).textContent).toMatch(/alerts=0;recent=0;dismissed=2/);
+  });
+
+  it('applies cross-window alert broadcasts and a slower hydration never resurrects them', async () => {
+    let broadcast: ((alerts: AlertEvent[]) => void) | null = null;
+    const hydration: { resolve: (alerts: AlertEvent[]) => void } = { resolve: () => undefined };
+    const api = createControlledMockApi();
+    api.getRecentAlerts = vi.fn(() => new Promise<AlertEvent[]>((resolve) => (hydration.resolve = resolve)));
+    window.monitor = api;
+    window.desktop = mockDesktop({
+      onAlertsChanged: (listener: (alerts: AlertEvent[]) => void) => {
+        broadcast = listener;
+        return () => undefined;
+      },
+    });
+    render(<Probe />);
+    await waitFor(() => expect(broadcast).not.toBeNull());
+    // Another window dismissed a1 and a2: the backend publishes the remaining history.
+    act(() => broadcast!([alert('a3', 0)]));
+    expect(screen.getByText(/alerts=/).textContent).toMatch(/alerts=1;recent=1/);
+    // The older hydration (still containing a1/a2) resolves afterwards and must not bring them back.
+    await act(async () => hydration.resolve([alert('a1', 2), alert('a2', 1), alert('a3', 0)]));
+    expect(screen.getByText(/alerts=/).textContent).toMatch(/alerts=1;recent=1/);
+    // Another window cleared everything.
+    act(() => broadcast!([]));
+    expect(screen.getByText(/alerts=/).textContent).toMatch(/alerts=0;recent=0/);
   });
 
   it('auto-syncs external registry changes, clears a stale registry error and buffers while editing', async () => {

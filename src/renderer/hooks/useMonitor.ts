@@ -30,6 +30,27 @@ export interface UseMonitorOptions {
    * of replacing the registry under the editor; the newest buffered revision is applied on resume.
    */
   pauseRegistrySync?: boolean;
+  /**
+   * Receives desktop `focusTask` requests (notification clicks, pop-out "Open full details") so the
+   * window can route them through its own task navigation. Without it the task is focused directly.
+   */
+  onFocusTask?: (taskId: string, hostId?: string) => void;
+}
+
+/** A full preferences value, or an updater applied to the latest saved preferences. */
+export type PreferencesUpdate = Preferences | ((current: Preferences) => Preferences);
+
+/** Explicit alert dismissal / clear go through the desktop bridge (it re-broadcasts to every window). */
+function dismissAlertRemotely(alertId: string): void {
+  const call = window.desktop?.dismissAlert
+    ? window.desktop.dismissAlert(alertId)
+    : window.monitor?.dismissAlert?.(alertId);
+  void Promise.resolve(call).catch((err: unknown) => console.warn('MONITOR_DISMISS_ALERT_FAILED', err));
+}
+
+function clearAlertsRemotely(): void {
+  const call = window.desktop?.clearAlerts ? window.desktop.clearAlerts() : window.monitor?.clearAlerts?.();
+  void Promise.resolve(call).catch((err: unknown) => console.warn('MONITOR_CLEAR_ALERTS_FAILED', err));
 }
 
 export class HostUnreachableReconcileClientError extends Error {
@@ -89,6 +110,8 @@ function applyDocumentTheme(nextTheme: 'light' | 'dark'): void {
 
 export function useMonitor(options: UseMonitorOptions = {}) {
   const pauseRegistrySync = options.pauseRegistrySync === true;
+  const onFocusTaskRef = useRef(options.onFocusTask);
+  onFocusTaskRef.current = options.onFocusTask;
   const [cachedSnapshot, setSnapshot] = useState<MonitorSnapshot | null>(null);
   const [selection, setSelection] = useState<{ hostId: string | null; taskId: string | null; view: 'host' | 'task' }>({
     hostId: null,
@@ -101,14 +124,24 @@ export function useMonitor(options: UseMonitorOptions = {}) {
   const [connectingHostIds, setConnectingHostIds] = useState<string[]>([]);
   const [hostConnectionErrors, setHostConnectionErrors] = useState<Record<string, string>>({});
   const [preferences, setPreferences] = useState<Preferences>({ theme: 'system' });
+  // Latest committed preferences, and the newest requested ones that functional updates build on.
+  const preferencesRef = useRef<Preferences>(preferences);
+  const desiredPreferencesRef = useRef<Preferences>(preferences);
   const [resolvedTheme, setResolvedTheme] = useState<'light' | 'dark'>('dark');
   const [registry, setRegistry] = useState<Registry | null>(null);
   const [alerts, setAlerts] = useState<AlertEvent[]>([]);
-  // Alert history feeding campaign attention items. Unlike the bell list it is never wiped by
-  // "mark read" / "clear"; only explicit dismissals (dismissedAlertIds) hide an item.
+  // Alert history feeding campaign attention items. Opening the bell ("mark read") never touches it;
+  // explicit dismissals and the bell's Clear remove alerts here and, via the backend, in every window.
   const [recentAlerts, setRecentAlerts] = useState<AlertEvent[]>([]);
+  const recentAlertsRef = useRef<AlertEvent[]>(recentAlerts);
+  recentAlertsRef.current = recentAlerts;
+  // Session dismissals of attention items (alert IDs and state-derived incident keys).
   const [dismissedAlertIds, setDismissedAlertIds] = useState<ReadonlySet<string>>(() => new Set());
   const [unreadAlertCount, setUnreadAlertCount] = useState<number>(0);
+  // Bumped by every authoritative alert list (cross-window broadcast or local clear) so a slower
+  // hydration can never resurrect alerts that were dismissed or cleared meanwhile.
+  const alertsEpochRef = useRef(0);
+  const removedAlertIdsRef = useRef(new Set<string>());
   const pauseRegistrySyncRef = useRef(pauseRegistrySync);
   pauseRegistrySyncRef.current = pauseRegistrySync;
   const pendingExternalRegistryRef = useRef<Registry | null>(null);
@@ -218,6 +251,18 @@ export function useMonitor(options: UseMonitorOptions = {}) {
     }
   }, []);
 
+  const commitPreferences = useCallback(
+    (value: Preferences) => {
+      preferencesRef.current = value;
+      desiredPreferencesRef.current = value;
+      localeRef.current = value.locale === 'en-US' ? 'en-US' : 'zh-CN';
+      themePreferenceRef.current = value.theme;
+      setPreferences(value);
+      applyTheme(value.theme);
+    },
+    [applyTheme],
+  );
+
   const retryPreferencesLoad = useCallback(async () => {
     const request = ++preferencesRequest.current;
     setIsLoadingPreferences(true);
@@ -226,10 +271,7 @@ export function useMonitor(options: UseMonitorOptions = {}) {
     try {
       const prefs = await window.monitor.getPreferences();
       if (!mountedRef.current || request !== preferencesRequest.current) return;
-      localeRef.current = prefs.locale === 'en-US' ? 'en-US' : 'zh-CN';
-      themePreferenceRef.current = prefs.theme;
-      setPreferences(prefs);
-      applyTheme(prefs.theme);
+      commitPreferences(prefs);
     } catch (err: any) {
       if (mountedRef.current && request === preferencesRequest.current) {
         const loc = localeRef.current;
@@ -242,17 +284,50 @@ export function useMonitor(options: UseMonitorOptions = {}) {
     } finally {
       if (mountedRef.current && request === preferencesRequest.current) setIsLoadingPreferences(false);
     }
-  }, [applyTheme]);
+  }, [commitPreferences]);
 
   const registryRef = useRef<Registry | null>(registry);
-  registryRef.current = registry;
-  const applyExternalRegistry = useCallback((value: Registry) => {
-    const current = registryRef.current;
-    if (current && current.revision > value.revision) return;
-    registryRef.current = value;
-    setRegistry((previous) => (previous && previous.revision > value.revision ? previous : value));
-    // A newer registry from another window resolves a stale REVISION_CONFLICT banner.
-    setRegistryError(null);
+  const latestRevisionRef = useRef(Number.NEGATIVE_INFINITY);
+  /**
+   * The single monotonic gate for every registry result (initial load, reload, save, cross-window
+   * broadcast): a response older than the newest revision seen is dropped, whatever its arrival order.
+   */
+  const applyRegistryIfNewer = useCallback((incoming: Registry): boolean => {
+    if (incoming.revision < latestRevisionRef.current) return false;
+    latestRevisionRef.current = incoming.revision;
+    registryRef.current = incoming;
+    setRegistry((previous) => (previous && previous.revision > incoming.revision ? previous : incoming));
+    return true;
+  }, []);
+  const applyExternalRegistry = useCallback(
+    (value: Registry) => {
+      // A newer registry from another window resolves a stale REVISION_CONFLICT banner.
+      if (applyRegistryIfNewer(value)) setRegistryError(null);
+    },
+    [applyRegistryIfNewer],
+  );
+
+  const applyAlertHistory = useCallback((history: readonly AlertEvent[]) => {
+    alertsEpochRef.current += 1;
+    const sorted = mergeAlerts(history, [], RECENT_ALERT_LIMIT);
+    setRecentAlerts(sorted);
+    setAlerts(sorted.slice(0, MAX_RECENT_ALERTS));
+    setUnreadAlertCount((count) => Math.min(count, sorted.length));
+  }, []);
+
+  const focusTask = useCallback((taskId: string, explicitHostId?: string) => {
+    const latest = snapshotRef.current;
+    const foundTask = latest?.tasks.find((item) => item.taskId === taskId);
+    const resolvedHostId = foundTask?.hostId ?? explicitHostId ?? null;
+    if (resolvedHostId) {
+      rememberedTasks.current.set(resolvedHostId, taskId);
+      // Not observed yet: keep the request and apply it as soon as the task appears.
+      pendingFocusRef.current = foundTask ? null : { taskId, hostId: resolvedHostId };
+      setSelection({ hostId: resolvedHostId, taskId, view: 'task' });
+    } else {
+      pendingFocusRef.current = { taskId };
+      setSelection((current) => ({ ...current, taskId, view: 'task' }));
+    }
   }, []);
 
   // Apply the newest registry buffered while an editing modal was open.
@@ -274,10 +349,7 @@ export function useMonitor(options: UseMonitorOptions = {}) {
     const stopPreferenceUpdates = window.desktop?.onPreferencesChanged((value) => {
       if (!mounted) return;
       preferencesRequest.current++;
-      localeRef.current = value.locale === 'en-US' ? 'en-US' : 'zh-CN';
-      themePreferenceRef.current = value.theme;
-      setPreferences(value);
-      applyTheme(value.theme);
+      commitPreferences(value);
       setIsLoadingPreferences(false);
       setIsSavingPreferences(false);
       setPreferencesError(null);
@@ -294,23 +366,18 @@ export function useMonitor(options: UseMonitorOptions = {}) {
     });
     const stopFocusTask = window.desktop?.onFocusTask?.((taskId, explicitHostId) => {
       if (!mounted) return;
-      const latest = snapshotRef.current;
-      const foundTask = latest?.tasks.find((item) => item.taskId === taskId);
-      const resolvedHostId = foundTask?.hostId ?? explicitHostId ?? null;
-      if (resolvedHostId) {
-        rememberedTasks.current.set(resolvedHostId, taskId);
-        pendingFocusRef.current = foundTask ? null : { taskId, hostId: resolvedHostId };
-        setSelection({ hostId: resolvedHostId, taskId, view: 'task' });
-      } else {
-        pendingFocusRef.current = { taskId };
-        setSelection((current) => ({ ...current, taskId, view: 'task' }));
-      }
+      const handler = onFocusTaskRef.current;
+      if (handler) handler(taskId, explicitHostId);
+      else focusTask(taskId, explicitHostId);
+    });
+    const stopAlertUpdates = window.desktop?.onAlertsChanged?.((history) => {
+      if (mounted) applyAlertHistory(history);
     });
 
     window.monitor
       .getRegistry()
       .then((reg) => {
-        if (mounted) setRegistry((previous) => (previous && previous.revision > reg.revision ? previous : reg));
+        if (mounted) applyRegistryIfNewer(reg);
       })
       .catch((err) => {
         if (mounted) {
@@ -323,13 +390,16 @@ export function useMonitor(options: UseMonitorOptions = {}) {
         }
       });
 
+    const hydrateEpoch = alertsEpochRef.current;
     const hydrate = window.monitor.getRecentAlerts?.();
     if (hydrate) {
       void hydrate
         .then((history) => {
-          if (!mounted || !Array.isArray(history)) return;
-          setAlerts((prev) => mergeAlerts(prev, history, MAX_RECENT_ALERTS));
-          setRecentAlerts((prev) => mergeAlerts(prev, history, RECENT_ALERT_LIMIT));
+          // A broadcast or clear that arrived meanwhile is newer than this history.
+          if (!mounted || !Array.isArray(history) || hydrateEpoch !== alertsEpochRef.current) return;
+          const kept = history.filter((alert) => !removedAlertIdsRef.current.has(alert.alertId));
+          setAlerts((prev) => mergeAlerts(prev, kept, MAX_RECENT_ALERTS));
+          setRecentAlerts((prev) => mergeAlerts(prev, kept, RECENT_ALERT_LIMIT));
         })
         .catch((err: unknown) => {
           console.warn('MONITOR_RECENT_ALERTS_UNAVAILABLE', err);
@@ -382,8 +452,17 @@ export function useMonitor(options: UseMonitorOptions = {}) {
       stopPreferenceUpdates?.();
       stopRegistryUpdates?.();
       stopFocusTask?.();
+      stopAlertUpdates?.();
     };
-  }, [applyTheme, retryPreferencesLoad, retrySnapshotLoad, applyExternalRegistry]);
+  }, [
+    commitPreferences,
+    retryPreferencesLoad,
+    retrySnapshotLoad,
+    applyExternalRegistry,
+    applyRegistryIfNewer,
+    applyAlertHistory,
+    focusTask,
+  ]);
 
   const activeHost = snapshot?.hosts.find((host) => host.hostId === selection.hostId) ?? snapshot?.hosts[0] ?? null;
   const hostTasks = snapshot?.tasks.filter((task) => task.hostId === activeHost?.hostId) ?? [];
@@ -433,18 +512,6 @@ export function useMonitor(options: UseMonitorOptions = {}) {
     [snapshot],
   );
 
-  const selectTask = useCallback(
-    (taskId: string, hostId?: string) => {
-      const task = snapshot?.tasks.find((item) => item.taskId === taskId);
-      const targetHostId = task?.hostId ?? hostId;
-      if (!targetHostId || !snapshot?.hosts.some((host) => host.hostId === targetHostId)) return;
-      pendingFocusRef.current = null;
-      rememberedTasks.current.set(targetHostId, taskId);
-      setSelection({ hostId: targetHostId, taskId, view: 'task' });
-    },
-    [snapshot],
-  );
-
   const connectHost = useCallback(
     async (hostId: string) => {
       if (connecting.current.has(hostId)) return;
@@ -473,8 +540,16 @@ export function useMonitor(options: UseMonitorOptions = {}) {
     [registry],
   );
 
+  /**
+   * Saves preferences. An updater is applied to the newest *requested* preferences (not to a render
+   * snapshot), so a delayed partial update — e.g. a group rename carrying its progress mode — keeps
+   * a theme or locale change requested meanwhile, even while that save is still in flight. Saves
+   * stay concurrent; only the newest request may commit, report errors or clear the saving state.
+   */
   const updatePreferences = useCallback(
-    async (newPrefs: Preferences) => {
+    async (update: PreferencesUpdate) => {
+      const newPrefs = typeof update === 'function' ? update(desiredPreferencesRef.current) : update;
+      desiredPreferencesRef.current = newPrefs;
       const request = ++preferencesRequest.current;
       setIsLoadingPreferences(false);
       setIsSavingPreferences(true);
@@ -482,15 +557,13 @@ export function useMonitor(options: UseMonitorOptions = {}) {
       try {
         const saved = await window.monitor.savePreferences(newPrefs);
         if (!mountedRef.current || request !== preferencesRequest.current) return;
-        const nextLocale: Locale = saved.locale === 'en-US' ? 'en-US' : 'zh-CN';
-        localeRef.current = nextLocale;
-        themePreferenceRef.current = saved.theme;
-        setPreferences(saved);
-        applyTheme(saved.theme);
+        commitPreferences(saved);
         setPreferencesError(null);
-        setAnnouncement(translate(nextLocale, 'monitor.preferencesSaved'));
+        setAnnouncement(translate(localeRef.current, 'monitor.preferencesSaved'));
       } catch (err: any) {
         if (!mountedRef.current || request !== preferencesRequest.current) return;
+        // The newest request failed: later updaters build on what is actually saved.
+        desiredPreferencesRef.current = preferencesRef.current;
         const loc = localeRef.current;
         setPreferencesSaveError(
           translate(loc, 'monitor.savePreferencesFailed', {
@@ -502,7 +575,7 @@ export function useMonitor(options: UseMonitorOptions = {}) {
         if (mountedRef.current && request === preferencesRequest.current) setIsSavingPreferences(false);
       }
     },
-    [applyTheme],
+    [commitPreferences],
   );
 
   const updateRegistry = useCallback(async (newRegistry: Registry, options?: SaveRegistryOptions) => {
@@ -511,8 +584,9 @@ export function useMonitor(options: UseMonitorOptions = {}) {
       const saved = options
         ? await window.monitor.saveRegistry(newRegistry, options)
         : await window.monitor.saveRegistry(newRegistry);
-      setRegistry(saved);
+      applyRegistryIfNewer(saved);
       setAnnouncement(translate(localeRef.current, 'monitor.registrySaved'));
+      // The persisted result (guard-refresh adoption is decided per task by the backend).
       return saved;
     } catch (err: any) {
       const loc = localeRef.current;
@@ -527,20 +601,20 @@ export function useMonitor(options: UseMonitorOptions = {}) {
       setRegistryError(message);
       throw err;
     }
-  }, []);
+  }, [applyRegistryIfNewer]);
 
   const reloadRegistry = useCallback(async () => {
     setRegistryError(null);
     try {
       const reg = await window.monitor.getRegistry();
-      setRegistry(reg);
-      return reg;
+      // A slower reload never rolls back a newer revision that arrived meanwhile.
+      return applyRegistryIfNewer(reg) ? reg : registryRef.current ?? reg;
     } catch (err: any) {
       const msg = err?.message || translate(localeRef.current, 'monitor.reloadRegistryFailed');
       setRegistryError(msg);
       throw err;
     }
-  }, []);
+  }, [applyRegistryIfNewer]);
 
   const refresh = useCallback(async () => {
     const request = ++refreshRequest.current;
@@ -565,29 +639,59 @@ export function useMonitor(options: UseMonitorOptions = {}) {
     }
   }, []);
 
+  /** Opening the bell only resets the unread badge; it never removes alerts. */
   const markAlertsRead = useCallback(() => {
     setUnreadAlertCount(0);
-    void window.desktop?.clearAlerts?.().catch(() => undefined);
+    void Promise.resolve(window.desktop?.markAlertsRead?.()).catch(() => undefined);
   }, []);
+  /** Bell "Clear": removes every alert (bell and attention strip) in every window. */
   const clearAlerts = useCallback(() => {
-    setAlerts([]);
-    markAlertsRead();
-  }, [markAlertsRead]);
-  const dismissAlerts = useCallback((alertIds: readonly string[]) => {
-    if (alertIds.length === 0) return;
+    alertsEpochRef.current += 1;
+    for (const alert of recentAlertsRef.current) removedAlertIdsRef.current.add(alert.alertId);
+    setAlerts((previous) => {
+      for (const alert of previous) removedAlertIdsRef.current.add(alert.alertId);
+      return [];
+    });
+    setRecentAlerts([]);
+    setUnreadAlertCount(0);
+    clearAlertsRemotely();
+  }, []);
+  /**
+   * Explicit dismissal of attention items / bell entries. Every key is hidden for this session;
+   * keys that are real alert IDs are also dismissed in the backend, which syncs all windows.
+   */
+  const dismissAlerts = useCallback((keys: readonly string[]) => {
+    if (keys.length === 0) return;
     setDismissedAlertIds((previous) => {
       const next = new Set(previous);
-      for (const id of alertIds) next.add(id);
+      for (const key of keys) next.add(key);
+      return next;
+    });
+    const known = new Set(recentAlertsRef.current.map((alert) => alert.alertId));
+    const alertIds = new Set(keys.filter((key) => known.has(key)));
+    if (alertIds.size === 0) return;
+    for (const id of alertIds) removedAlertIdsRef.current.add(id);
+    setAlerts((previous) => previous.filter((alert) => !alertIds.has(alert.alertId)));
+    setRecentAlerts((previous) => previous.filter((alert) => !alertIds.has(alert.alertId)));
+    for (const id of alertIds) dismissAlertRemotely(id);
+  }, []);
+  const dismissAlert = useCallback((alertId: string) => dismissAlerts([alertId]), [dismissAlerts]);
+  /** Re-shows session dismissals whose incident ended (e.g. a failed task recovered). */
+  const restoreDismissals = useCallback((keys: readonly string[]) => {
+    if (keys.length === 0) return;
+    setDismissedAlertIds((previous) => {
+      if (!keys.some((key) => previous.has(key))) return previous;
+      const next = new Set(previous);
+      for (const key of keys) next.delete(key);
       return next;
     });
   }, []);
-  const dismissAlert = useCallback((alertId: string) => dismissAlerts([alertId]), [dismissAlerts]);
 
   return {
     snapshot,
     activeTask,
     activeTaskId: activeTask?.taskId ?? null,
-    setActiveTaskId: selectTask,
+    setActiveTaskId: focusTask,
     activeHost,
     activeHostId: activeHost?.hostId ?? null,
     selectHost,
@@ -622,6 +726,7 @@ export function useMonitor(options: UseMonitorOptions = {}) {
     dismissedAlertIds,
     dismissAlert,
     dismissAlerts,
+    restoreDismissals,
     unreadAlertCount,
     markAlertsRead,
     clearAlerts,

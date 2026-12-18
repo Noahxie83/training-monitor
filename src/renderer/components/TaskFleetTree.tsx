@@ -209,6 +209,8 @@ type FleetItem =
   | { kind: 'task'; task: TaskSnapshot }
   | { kind: 'cluster'; key: string; group: TaskGroupProjection; tasks: TaskSnapshot[] };
 
+const EMPTY_SET: ReadonlySet<string> = new Set();
+
 function placeholderHost(hostId: string): HostSnapshot {
   return {
     version: 1,
@@ -244,7 +246,8 @@ function buildSections(
   const groupByTask = new Map<string, TaskGroupProjection>();
   for (const group of groups) for (const member of group.members) groupByTask.set(member.task.taskId, group);
 
-  if (viewMode === 'group' && groups.length > 0) {
+  // Group mode always renders group sections plus the standalone section, even with zero named groups.
+  if (viewMode === 'group') {
     const sections: FleetSection[] = groups.map((group) => ({
       key: `group:${group.groupId}`,
       kind: 'group',
@@ -288,18 +291,29 @@ function buildSections(
   });
 }
 
+/** Sidebar mode actually rendered: group mode needs the view-mode switch (a loaded registry). */
+export function effectiveFleetViewMode(viewMode: SidebarViewMode | undefined, canChangeViewMode: boolean): SidebarViewMode {
+  return viewMode === 'group' && canChangeViewMode ? 'group' : 'host';
+}
+
 /**
- * Flattened task order exactly as rendered in the sidebar (ignoring collapsed sections).
- * App uses it so Ctrl+1~9 always matches the visible order.
+ * Flattened task order exactly as rendered in the sidebar. With `collapsed` (the sidebar's collapsed
+ * group/cluster keys) hidden tasks are skipped, so `Ctrl+1~9` targets, the shortcut hints and Shift
+ * range selection all walk the same visible list.
  */
 export function fleetTaskOrder(
   viewMode: SidebarViewMode,
   hosts: HostSnapshot[],
   tasks: TaskSnapshot[],
   groups: readonly TaskGroupProjection[] = [],
+  collapsed: ReadonlySet<string> = EMPTY_SET,
 ): TaskSnapshot[] {
   return buildSections(viewMode, hosts, tasks, groups).flatMap((section) =>
-    section.items.flatMap((item) => (item.kind === 'task' ? [item.task] : item.tasks)),
+    section.kind === 'group' && collapsed.has(section.key)
+      ? []
+      : section.items.flatMap((item) =>
+          item.kind === 'task' ? [item.task] : collapsed.has(item.key) ? [] : item.tasks,
+        ),
   );
 }
 
@@ -331,6 +345,9 @@ interface TaskFleetTreeProps {
   onToggleSelectionMode?: () => void;
   onToggleTaskSelection?: (taskId: string, opts?: { shiftKey?: boolean; orderedVisibleIds?: string[] }) => void;
   onQuickSelect?: (preset: QuickSelectPreset, scopeId?: string) => void;
+  /** Controlled collapsed group/cluster keys (lets the window share the visible order). */
+  collapsedKeys?: ReadonlySet<string>;
+  onToggleCollapsed?: (key: string) => void;
 }
 
 function GroupChips({ group, compact = false }: { group: TaskGroupProjection; compact?: boolean }) {
@@ -385,34 +402,38 @@ export function TaskFleetTree({
   onToggleSelectionMode,
   onToggleTaskSelection,
   onQuickSelect,
+  collapsedKeys,
+  onToggleCollapsed,
 }: TaskFleetTreeProps) {
   const { locale, t } = useI18n();
-  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
-  const effectiveMode: SidebarViewMode = viewMode === 'group' && onChangeViewMode ? 'group' : 'host';
+  const [ownCollapsed, setOwnCollapsed] = useState<ReadonlySet<string>>(() => new Set());
+  const collapsed = collapsedKeys ?? ownCollapsed;
+  const effectiveMode = effectiveFleetViewMode(viewMode, Boolean(onChangeViewMode));
   const sections = useMemo(() => buildSections(effectiveMode, hosts, tasks, groups), [effectiveMode, hosts, tasks, groups]);
   const hostLabels = useMemo(() => new Map(hostRegistrations.map((host) => [host.hostId, host.label || host.hostId])), [hostRegistrations]);
   const registrationById = useMemo(() => new Map(registrations.map((item) => [item.taskId, item])), [registrations]);
   const selected = selectedTaskIds ?? EMPTY_SET;
   const canSelect = Boolean(onToggleTaskSelection);
 
-  const toggleCollapsed = (key: string) =>
-    setCollapsed((previous) => {
-      const next = new Set(previous);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
-      return next;
-    });
-
-  const orderedVisibleIds: string[] = [];
-  for (const section of sections) {
-    if (section.kind === 'group' && collapsed.has(section.key)) continue;
-    for (const item of section.items) {
-      if (item.kind === 'task') orderedVisibleIds.push(item.task.taskId);
-      else if (!collapsed.has(item.key)) orderedVisibleIds.push(...item.tasks.map((task) => task.taskId));
+  const toggleCollapsed = (key: string) => {
+    if (onToggleCollapsed) {
+      onToggleCollapsed(key);
+      return;
     }
-  }
+    setOwnCollapsed((previous) => toggleKey(previous, key));
+  };
 
-  let taskGlobalIndex = 0;
+  // One visible order for Shift ranges and the Ctrl+1~9 hints (App derives its shortcut targets
+  // from the same `fleetTaskOrder(..., collapsed)` call).
+  const orderedVisibleIds = useMemo(
+    () => fleetTaskOrder(effectiveMode, hosts, tasks, groups, collapsed).map((task) => task.taskId),
+    [effectiveMode, hosts, tasks, groups, collapsed],
+  );
+  const shortcutIndexById = useMemo(
+    () => new Map(orderedVisibleIds.slice(0, 9).map((taskId, index) => [taskId, index + 1])),
+    [orderedVisibleIds],
+  );
+
   const onlineCount = hosts.filter((h) => h.connection === 'connected').length;
   const runningCount = tasks.filter((item) => item.lifecycle === 'running').length;
   const activeTaskGroupId = activeTaskId
@@ -421,8 +442,8 @@ export function TaskFleetTree({
   const scopeGroupId = activeGroupId ?? activeTaskGroupId;
 
   const renderTask = (task: TaskSnapshot, options: { showHost?: boolean } = {}) => {
-    taskGlobalIndex += 1;
-    const shortcutHint = taskGlobalIndex <= 9 ? `Ctrl+${taskGlobalIndex}` : null;
+    const shortcutIndex = shortcutIndexById.get(task.taskId);
+    const shortcutHint = shortcutIndex !== undefined ? `Ctrl+${shortcutIndex}` : null;
     const isActive = task.taskId === activeTaskId && !activeGroupId;
     const badge = getLifecycleBadge(task.lifecycle, locale);
     const isStale = task.freshness === 'stale';
@@ -818,4 +839,10 @@ export function TaskFleetTree({
   );
 }
 
-const EMPTY_SET: ReadonlySet<string> = new Set();
+/** Toggles one collapsed key, returning a new set. */
+export function toggleKey(previous: ReadonlySet<string>, key: string): ReadonlySet<string> {
+  const next = new Set(previous);
+  if (next.has(key)) next.delete(key);
+  else next.add(key);
+  return next;
+}

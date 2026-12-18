@@ -1,6 +1,7 @@
 import React from 'react';
 import type { AutoStartConfig, HostSnapshot, TaskRegistration } from '../../shared/contracts';
 import { translate, useI18n, type Locale } from '../i18n';
+import { effectiveAutoStartKey } from '../utils/auto-start-equality';
 import { Icon } from './Icon';
 
 export interface EnvKvPair {
@@ -399,35 +400,13 @@ export function buildAutoStartPayload(
   };
 }
 
+/**
+ * Semantic equality of two auto-start payloads. Defaults are normalized first (e.g. an omitted
+ * `launch.mode` equals an explicit `'python_script'`), so a form round-trip of an unchanged rule
+ * never looks like an edit.
+ */
 export function sameAutoStartPayload(a: AutoStartPayload, b: AutoStartPayload): boolean {
-  return (
-    a.execution === b.execution &&
-    a.gpuDeviceIds.join(',') === b.gpuDeviceIds.join(',') &&
-    (a.gpuExcludeIds ?? []).join(',') === (b.gpuExcludeIds ?? []).join(',') &&
-    (a.requiredGpuCount ?? 1) === (b.requiredGpuCount ?? 1) &&
-    (a.cudaVisibleDevicesMode ?? 'index') === (b.cudaVisibleDevicesMode ?? 'index') &&
-    a.idleSeconds === b.idleSeconds &&
-    a.maxUtilizationPercent === b.maxUtilizationPercent &&
-    a.maxMemoryMiB === b.maxMemoryMiB &&
-    (a.minFreeMemoryMiB ?? 0) === (b.minFreeMemoryMiB ?? 0) &&
-    (a.minFreeDiskMiB ?? 0) === (b.minFreeDiskMiB ?? 0) &&
-    JSON.stringify(a.gpuSharing) === JSON.stringify(b.gpuSharing) &&
-    !!a.retryOnExit === !!b.retryOnExit &&
-    (a.maxRetries ?? 3) === (b.maxRetries ?? 3) &&
-    (a.retryBackoffSeconds ?? 10) === (b.retryBackoffSeconds ?? 10) &&
-    a.launch.mode === b.launch.mode &&
-    a.launch.pythonPath === b.launch.pythonPath &&
-    a.launch.entryPath === b.launch.entryPath &&
-    a.launch.moduleName === b.launch.moduleName &&
-    JSON.stringify(a.launch.command ?? null) === JSON.stringify(b.launch.command ?? null) &&
-    a.launch.cwd === b.launch.cwd &&
-    a.launch.arguments === b.launch.arguments &&
-    a.launch.logSourceId === b.launch.logSourceId &&
-    a.launch.condaEnv === b.launch.condaEnv &&
-    a.launch.venvPath === b.launch.venvPath &&
-    JSON.stringify(a.launch.modules ?? null) === JSON.stringify(b.launch.modules ?? null) &&
-    JSON.stringify(a.launch.env ?? null) === JSON.stringify(b.launch.env ?? null)
-  );
+  return effectiveAutoStartKey(a) === effectiveAutoStartKey(b);
 }
 
 export function autoStartScopeKey(

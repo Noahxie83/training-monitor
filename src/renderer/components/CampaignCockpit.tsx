@@ -1,13 +1,20 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import type { GroupProgressMode, HostRegistration, LogSourceSnapshot } from '../../shared/contracts';
-import type { GroupAttentionItem, GroupMemberView, TaskGroupProjection } from '../../shared/groups';
+import type { GroupProgressMode, HostRegistration, LogSourceSnapshot, ProgressUnit } from '../../shared/contracts';
+import {
+  resolveTaskDisplayProgress,
+  type GroupAttentionItem,
+  type GroupMemberView,
+  type GroupProgressBucket,
+  type TaskGroupProjection,
+  type TaskProgressScope,
+} from '../../shared/groups';
 import { validateGroupId } from '../../shared/validate';
 import { useLogBuffer } from '../hooks/useLogBuffer';
 import type { ToggleSelectionOptions } from '../hooks/useTaskSelection';
 import { useFocusTrap } from '../hooks/useFocusTrap';
 import { useI18n } from '../i18n';
-import { lifecycleBucket, type LifecycleBucket } from '../utils/batch-registry';
-import { attentionDismissKey, formatCount, visibleAttentionItems } from '../utils/campaign';
+import { isAutoStartWaiting, lifecycleBucket, type LifecycleBucket } from '../utils/batch-registry';
+import { formatCount, groupAttentionKey, visibleAttentionItems } from '../utils/campaign';
 import { formatEta, formatRate } from '../utils/format';
 import { getLifecycleBadge } from '../utils/lifecycle';
 import { CampaignGpuMatrix, formatGiB } from './CampaignGpuMatrix';
@@ -53,6 +60,34 @@ function progressModeLabel(mode: GroupProgressMode, t: (key: string) => string):
   if (mode === 'max') return t('campaign.modeMax');
   if (mode === 'tasks') return t('campaign.modeTasks');
   return t('campaign.modeAuto');
+}
+
+type Translate = (key: string, params?: Record<string, string | number | null | undefined>) => string;
+
+const UNIT_KEYS: Partial<Record<ProgressUnit, string>> = {
+  step: 'campaign.unit_step',
+  epoch: 'campaign.unit_epoch',
+  token: 'campaign.unit_token',
+  sample: 'campaign.unit_sample',
+};
+
+/** Unit suffix for a progress count (`steps`, `epochs`…); empty when the unit is unknown. */
+function unitLabel(unit: ProgressUnit | null | undefined, t: Translate): string {
+  if (unit === 'percent') return '%';
+  const key = unit ? UNIT_KEYS[unit] : undefined;
+  return key ? t(key) : '';
+}
+
+function scopeLabel(scope: TaskProgressScope | 'tasks' | null | undefined, t: Translate): string | null {
+  if (scope === 'session') return t('campaign.scope_session');
+  if (scope === 'current') return t('campaign.scope_current');
+  return null;
+}
+
+function countPair(current: number | null, total: number | null, unit: ProgressUnit | null | undefined, t: Translate): string {
+  const suffix = unitLabel(unit, t);
+  const pair = `${formatCount(current)}${total !== null ? ` / ${formatCount(total)}` : ''}`;
+  return suffix ? `${pair} ${suffix}` : pair;
 }
 
 function attentionKindLabel(kind: GroupAttentionItem['kind'], t: (key: string) => string): string {
@@ -350,19 +385,24 @@ export function CampaignCockpit({
     for (const member of group.members) map.set(member.task.taskId, lifecycleBucket(member.task));
     return map;
   }, [group.members]);
+  // Lifecycle filters are exclusive; "waiting" is the shared non-running waiter predicate (the same
+  // one behind the KPI waiting count), so a failed worker waiting to retry shows under both.
+  const matchesFilter = (member: GroupMemberView, key: WorkerFilter): boolean =>
+    key === 'all' || (key === 'waiting' ? isAutoStartWaiting(member.task) : buckets.get(member.task.taskId) === key);
   const filterCounts: Record<WorkerFilter, number> = {
     all: group.members.length,
-    running: group.members.filter((m) => buckets.get(m.task.taskId) === 'running').length,
-    waiting: group.members.filter((m) => buckets.get(m.task.taskId) === 'waiting').length,
-    completed: group.members.filter((m) => buckets.get(m.task.taskId) === 'completed').length,
-    failed: group.members.filter((m) => buckets.get(m.task.taskId) === 'failed').length,
+    running: group.members.filter((m) => matchesFilter(m, 'running')).length,
+    waiting: group.members.filter((m) => matchesFilter(m, 'waiting')).length,
+    completed: group.members.filter((m) => matchesFilter(m, 'completed')).length,
+    failed: group.members.filter((m) => matchesFilter(m, 'failed')).length,
   };
-  const visibleMembers = group.members.filter((member) => filter === 'all' || buckets.get(member.task.taskId) === filter);
+  const visibleMembers = group.members.filter((member) => matchesFilter(member, filter));
   const visibleIds = visibleMembers.map((member) => member.task.taskId);
   const selectedVisible = visibleIds.filter((id) => selectedTaskIds.has(id)).length;
   const allVisibleSelected = visibleIds.length > 0 && selectedVisible === visibleIds.length;
 
-  const attention = visibleAttentionItems(group.attentionItems, dismissedAttentionIds);
+  const attentionKey = groupAttentionKey(group);
+  const attention = visibleAttentionItems(group.attentionItems, dismissedAttentionIds, attentionKey);
   const rearmIds = [...new Set(attention.filter((item) => item.canRearm).map((item) => item.taskId))];
   const completedIds = group.members.filter((m) => m.task.lifecycle === 'completed').map((m) => m.task.taskId);
   const previewMember = previewTaskId ? group.members.find((member) => member.task.taskId === previewTaskId) ?? null : null;
@@ -413,18 +453,38 @@ export function CampaignCockpit({
   const hasTerminal = Boolean(window.desktop?.openSshTerminal || window.desktop?.copyCommand);
 
   const progress = group.progress;
-  const fraction = progress.fraction;
+  // Workers report incompatible units/scopes (e.g. epochs and steps): summing them would mislead,
+  // so the overview falls back to completed tasks and lists each bucket with its own unit.
+  const mixedUnits = progress.mode !== 'tasks' && !progress.compatible;
+  const taskFraction = group.counts.total > 0 ? group.counts.completed / group.counts.total : null;
+  const fraction = mixedUnits ? taskFraction : progress.fraction;
   const measuredBuckets = progress.buckets.filter((bucket) => bucket.targetCount !== null && bucket.targetCount > 0);
+  // Each distinct unit/scope pair, e.g. "steps, epochs" or "steps, steps · session".
+  const mixedUnitNames = [
+    ...new Set(
+      measuredBuckets.map((bucket) => {
+        const scope = scopeLabel(bucket.progressScope, t);
+        return `${unitLabel(bucket.unit, t) || t('campaign.unit_unknown')}${scope ? ` · ${scope}` : ''}`;
+      }),
+    ),
+  ].join(', ');
   const memberLabel = new Map(group.members.map((m) => [m.task.taskId, m.registration.label || m.task.taskId]));
-  const bucketLabel = (bucket: (typeof measuredBuckets)[number]) =>
+  const bucketLabel = (bucket: GroupProgressBucket) =>
     bucket.taskIds.length === 1
       ? `${memberLabel.get(bucket.taskIds[0]!) ?? bucket.taskIds[0]} (${bucket.label})`
       : t('campaign.bucketLabel', { host: bucket.label, count: bucket.taskIds.length });
-  const showSegments = progress.mode !== 'tasks' && measuredBuckets.length > 1 && measuredBuckets.length <= 24;
-  const vramPct =
-    group.gpuSummary.involvedCardsTotalBytes !== null && group.gpuSummary.involvedCardsTotalBytes > 0
-      ? Math.round((group.gpuSummary.groupVramUsedBytes / group.gpuSummary.involvedCardsTotalBytes) * 100)
-      : null;
+  const bucketCounts = (bucket: GroupProgressBucket) => {
+    const scope = scopeLabel(bucket.progressScope, t);
+    return `${countPair(bucket.completedCount, bucket.targetCount, bucket.unit, t)}${scope ? ` · ${scope}` : ''}`;
+  };
+  const overviewScope = mixedUnits ? null : scopeLabel(progress.progressScope, t);
+  const showSegments = progress.mode !== 'tasks' && !mixedUnits && measuredBuckets.length > 1 && measuredBuckets.length <= 24;
+  // Only a complete capacity reading yields a percentage (never >100% from partial telemetry).
+  const { gpuSummary } = group;
+  const vramCapacityKnown =
+    gpuSummary.capacityComplete && gpuSummary.involvedCardsTotalBytes !== null && gpuSummary.memoryUsageFraction !== null;
+  const vramPct = vramCapacityKnown ? Math.round(Math.min(1, gpuSummary.memoryUsageFraction!) * 100) : null;
+  const vramPartial = gpuSummary.activeGpuCount > 0 && !vramCapacityKnown;
 
   return (
     <main className={`campaign-container ${isPopup ? 'is-popup' : ''}`} role="main" aria-label={t('campaign.mainAria', { label: group.label })}>
@@ -605,7 +665,7 @@ export function CampaignCockpit({
               <button
                 type="button"
                 className="btn btn-ghost btn-xs"
-                onClick={() => onDismissAttention(attention.map(attentionDismissKey))}
+                onClick={() => onDismissAttention(attention.map(attentionKey))}
               >
                 {t('campaign.attentionDismissAll')}
               </button>
@@ -635,7 +695,7 @@ export function CampaignCockpit({
                     className="btn btn-ghost btn-icon-only btn-xs"
                     aria-label={t('campaign.attentionDismissAria', { label: item.taskLabel })}
                     title={t('campaign.attentionDismiss')}
-                    onClick={() => onDismissAttention([attentionDismissKey(item)])}
+                    onClick={() => onDismissAttention([attentionKey(item)])}
                   >
                     <Icon name="close" size={12} />
                   </button>
@@ -682,31 +742,53 @@ export function CampaignCockpit({
         </div>
         <div className="campaign-kpi">
           <span className="campaign-kpi-label">{t('campaign.kpiVram')}</span>
-          <strong className="campaign-kpi-value tabular-num">{formatGiB(group.gpuSummary.groupVramUsedBytes)}</strong>
+          <strong className="campaign-kpi-value tabular-num">{formatGiB(gpuSummary.groupVramUsedBytes)}</strong>
           <span className="campaign-kpi-breakdown tabular-num">
-            {`/ ${formatGiB(group.gpuSummary.involvedCardsTotalBytes)}`}
-            {vramPct !== null ? ` · ${vramPct}%` : ''}
+            {vramPartial ? (
+              <span className="campaign-kpi-partial" title={t('campaign.kpiVramPartialHint')}>
+                {t('campaign.kpiVramPartial')}
+              </span>
+            ) : (
+              <>
+                {`/ ${formatGiB(gpuSummary.involvedCardsTotalBytes)}`}
+                {vramPct !== null ? ` · ${vramPct}%` : ''}
+              </>
+            )}
           </span>
         </div>
         <div className="campaign-kpi">
           <span className="campaign-kpi-label">
             {t('campaign.kpiProgress')}
-            <span className="campaign-kpi-mode">{progressModeLabel(progress.mode, t)}</span>
+            <span className="campaign-kpi-mode">
+              {mixedUnits ? t('campaign.modeTasksFallback') : progressModeLabel(progress.mode, t)}
+            </span>
+            {overviewScope && <span className="campaign-kpi-mode is-scope">{overviewScope}</span>}
           </span>
           <strong className="campaign-kpi-value tabular-num">
             {fraction !== null ? `${(fraction * 100).toFixed(1)}%` : '—'}
           </strong>
           <span className="campaign-kpi-breakdown tabular-num">
-            {progress.completedCount !== null && progress.targetCount !== null
-              ? `${formatCount(progress.completedCount)} / ${formatCount(progress.targetCount)}${progress.mode === 'tasks' ? ` ${t('campaign.kpiTasksUnit')}` : ''}`
-              : t('campaign.noProgress')}
+            {mixedUnits
+              ? `${formatCount(group.counts.completed)} / ${formatCount(group.counts.total)} ${t('campaign.kpiTasksUnit')}`
+              : progress.completedCount !== null && progress.targetCount !== null
+                ? progress.mode === 'tasks'
+                  ? `${formatCount(progress.completedCount)} / ${formatCount(progress.targetCount)} ${t('campaign.kpiTasksUnit')}`
+                  : countPair(progress.completedCount, progress.targetCount, progress.unit, t)
+                : t('campaign.noProgress')}
           </span>
-          {progress.mode !== 'tasks' && (
-            <span className="campaign-kpi-breakdown tabular-num">
-              {progress.iterationsPerSecond !== null
-                ? `${t('campaign.kpiRate', { rate: formatRate(progress.iterationsPerSecond) })} · ${t('campaign.kpiEta', { eta: formatEta(progress.etaSeconds, locale) })}`
-                : t('campaign.kpiEtaPending')}
+          {mixedUnits ? (
+            <span className="campaign-kpi-breakdown campaign-kpi-warning" role="note">
+              <Icon name="warning" size={11} />
+              {t('campaign.progressMixedUnits', { units: mixedUnitNames })}
             </span>
+          ) : (
+            progress.mode !== 'tasks' && (
+              <span className="campaign-kpi-breakdown tabular-num">
+                {progress.iterationsPerSecond !== null
+                  ? `${t('campaign.kpiRate', { rate: formatRate(progress.iterationsPerSecond) })} · ${t('campaign.kpiEta', { eta: formatEta(progress.etaSeconds, locale) })}`
+                  : t('campaign.kpiEtaPending')}
+              </span>
+            )
           )}
         </div>
       </section>
@@ -719,7 +801,7 @@ export function CampaignCockpit({
                 key={bucket.bucketKey}
                 className="campaign-progress-segment"
                 style={{ flexGrow: bucket.targetCount ?? 1 }}
-                title={`${bucketLabel(bucket)}: ${formatCount(bucket.completedCount)} / ${formatCount(bucket.targetCount)}`}
+                title={`${bucketLabel(bucket)}: ${bucketCounts(bucket)}`}
               >
                 <span className="campaign-progress-fill" style={{ width: `${Math.round((bucket.fraction ?? 0) * 1000) / 10}%` }} />
               </span>
@@ -737,12 +819,12 @@ export function CampaignCockpit({
             <span className="campaign-progress-fill" style={{ width: `${Math.round((fraction ?? 0) * 1000) / 10}%` }} />
           </div>
         )}
-        {measuredBuckets.length > 1 && progress.mode !== 'tasks' && (
+        {(measuredBuckets.length > 1 || (mixedUnits && measuredBuckets.length > 0)) && progress.mode !== 'tasks' && (
           <div className="campaign-progress-buckets tabular-num">
             {measuredBuckets.slice(0, 6).map((bucket) => (
               <span key={bucket.bucketKey} className="campaign-progress-bucket">
                 <span className="campaign-progress-bucket-label">{bucketLabel(bucket)}</span>
-                {`: ${formatCount(bucket.completedCount)} / ${formatCount(bucket.targetCount)}`}
+                {`: ${bucketCounts(bucket)}`}
               </span>
             ))}
             {measuredBuckets.length > 6 && (
@@ -820,8 +902,10 @@ export function CampaignCockpit({
                   const badge = getLifecycleBadge(task.lifecycle, locale);
                   const waiting = getWaitingBadge(task, registration, t);
                   const checked = selectedTaskIds.has(task.taskId);
-                  const global = task.progress.global;
-                  const rowFraction = global.fraction;
+                  // Global progress when known, else the resumed session / current segment (labelled).
+                  const display = resolveTaskDisplayProgress(task.progress);
+                  const rowFraction = display?.ratio ?? null;
+                  const rowScope = display ? scopeLabel(display.scope, t) : null;
                   const status = task.autoStart;
                   const retries =
                     status && (status.retryCount !== undefined || status.maxRetries !== undefined)
@@ -887,10 +971,13 @@ export function CampaignCockpit({
                       <td>
                         <span className="campaign-cell-progress tabular-num">
                           <span>
-                            {global.completedCount !== null
-                              ? `${formatCount(global.completedCount)}${global.targetCount !== null ? ` / ${formatCount(global.targetCount)}` : ''}`
-                              : '—'}
+                            {display && display.current !== null ? countPair(display.current, display.total, display.unit, t) : '—'}
                           </span>
+                          {rowScope && (
+                            <span className="campaign-progress-scope" title={t('campaign.scopeHint')}>
+                              {rowScope}
+                            </span>
+                          )}
                           {rowFraction !== null && (
                             <span className="campaign-mini-bar" aria-hidden="true">
                               <span style={{ width: `${Math.round(rowFraction * 100)}%` }} />

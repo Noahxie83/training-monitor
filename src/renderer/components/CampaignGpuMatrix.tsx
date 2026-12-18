@@ -53,14 +53,19 @@ function GpuCard({
 }) {
   const { t } = useI18n();
   const tier = getLoadTier(card.utilPct);
-  const total = card.totalBytes ?? (card.freeBytes === null ? 0 : card.groupUsedBytes + card.otherUsedBytes + card.freeBytes);
+  // Free memory is only ever drawn from a real reading: an unknown remainder is hatched and
+  // labelled "unknown", never shown as free.
+  const freeKnown = card.freeBytes !== null && Number.isFinite(card.freeBytes);
+  const total = card.totalBytes ?? (freeKnown ? card.groupUsedBytes + card.otherUsedBytes + card.freeBytes! : 0);
   const groupPct = percentOf(card.groupUsedBytes, total);
   const otherPct = percentOf(card.otherUsedBytes, total);
+  const unknownPct = freeKnown ? 0 : Math.max(0, 100 - groupPct - otherPct);
+  const freeText = freeKnown ? formatGiB(card.freeBytes) : t('campaign.gpuUnknown');
   const readout = t('campaign.gpuReadout', {
     group: formatGiB(card.groupUsedBytes),
     other: formatGiB(card.otherUsedBytes),
-    free: formatGiB(card.freeBytes),
-    total: formatGiB(card.totalBytes),
+    free: freeText,
+    total: formatGiB(card.totalBytes, t('campaign.gpuUnknown')),
   });
   const model = card.name ? card.name.replace(/^NVIDIA\s+(GeForce\s+)?/i, '') : null;
 
@@ -103,6 +108,7 @@ function GpuCard({
       <div className="vram-segment-bar" role="img" aria-label={readout}>
         <span className="vram-segment is-group" style={{ width: `${groupPct}%` }} />
         <span className="vram-segment is-other" style={{ width: `${otherPct}%` }} />
+        {unknownPct > 0 && <span className="vram-segment is-unknown" style={{ width: `${unknownPct}%` }} />}
       </div>
       <div className="vram-legend tabular-num">
         <span className="vram-legend-item is-group">
@@ -113,11 +119,11 @@ function GpuCard({
           <span className="vram-swatch is-other" />
           {t('campaign.gpuOtherSeg')} {formatGiB(card.otherUsedBytes)}
         </span>
-        <span className="vram-legend-item is-free">
-          <span className="vram-swatch is-free" />
-          {t('campaign.gpuFreeSeg')} {formatGiB(card.freeBytes)}
+        <span className={`vram-legend-item ${freeKnown ? 'is-free' : 'is-unknown'}`} title={freeKnown ? undefined : t('campaign.gpuFreeUnknownHint')}>
+          <span className={`vram-swatch ${freeKnown ? 'is-free' : 'is-unknown'}`} />
+          {t('campaign.gpuFreeSeg')} {freeText}
         </span>
-        <span className="vram-legend-total">/ {formatGiB(card.totalBytes)}</span>
+        <span className="vram-legend-total">/ {formatGiB(card.totalBytes, t('campaign.gpuUnknown'))}</span>
       </div>
 
       {(card.workers.length > 0 || card.estimatedByCard) && (

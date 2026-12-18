@@ -675,11 +675,13 @@ describe('Phase 5b Polish & Wiring Verification', () => {
     await screen.findByRole('button', { name: 'Copied' });
   });
 
-  it('P1.7 & P2.3: cross-host onFocusTask switches host + task atomically, clearAlerts syncs tray, and disabled host opens Hosts settings tab', async () => {
+  it('P1.7 & P2.3: cross-host onFocusTask switches host + task atomically, opening the bell marks the tray read, and disabled host opens Hosts settings tab', async () => {
     let focusHandler: ((taskId: string, hostId?: string) => void) | null = null;
     const clearAlerts = vi.fn().mockResolvedValue(undefined);
+    const markAlertsRead = vi.fn().mockResolvedValue(undefined);
     window.desktop = createMockDesktop({
       clearAlerts,
+      markAlertsRead,
       onFocusTask: vi.fn((cb) => {
         focusHandler = cb;
         return () => {
@@ -742,9 +744,11 @@ describe('Phase 5b Polish & Wiring Verification', () => {
     });
     await screen.findByRole('heading', { name: 'WSL Diffusion Run' });
 
-    // Opening alerts popover calls window.desktop.clearAlerts()
+    // Opening the alerts popover only marks the tray read: clearing (which deletes the shared alert
+    // history) is reserved for the explicit Clear button.
     fireEvent.click(screen.getByRole('button', { name: 'Alert notifications' }));
-    await waitFor(() => expect(clearAlerts).toHaveBeenCalled());
+    await waitFor(() => expect(markAlertsRead).toHaveBeenCalled());
+    expect(clearAlerts).not.toHaveBeenCalled();
   });
 
   it('P2.4: TaskFleetTree has no nested role="treeitem" and Sparkline anchors areaPath to valid non-null x range', () => {

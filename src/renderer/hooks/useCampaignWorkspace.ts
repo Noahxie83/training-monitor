@@ -12,7 +12,8 @@ import { projectTaskGroups, type TaskGroupProjection } from '../../shared/groups
 import type { BatchRequest } from '../components/BatchActionBar';
 import type { QuickSelectPreset } from '../components/TaskFleetTree';
 import { buildBatchGroupRegistry, buildBatchRearmRegistry, snapshotLookup } from '../utils/batch-registry';
-import { applyAttentionDismissals, quickSelectTaskIds, withProgressMode } from '../utils/campaign';
+import { applyAttentionDismissals, quickSelectTaskIds, recoveredFailureDismissals, withProgressMode } from '../utils/campaign';
+import type { PreferencesUpdate } from './useMonitor';
 import { useRegistryMutation, type RegistryMutationController } from './useRegistryMutation';
 import { useTaskSelection, type TaskSelectionController } from './useTaskSelection';
 
@@ -22,11 +23,14 @@ export interface CampaignWorkspaceInput {
   snapshot: MonitorSnapshot | null;
   registry: Registry | null;
   preferences: Preferences;
-  updatePreferences: (next: Preferences) => Promise<void>;
+  /** Accepts updaters so delayed partial updates apply on top of the latest saved preferences. */
+  updatePreferences: (update: PreferencesUpdate) => Promise<void>;
   updateRegistry: (registry: Registry, options?: SaveRegistryOptions) => Promise<Registry>;
   recentAlerts: AlertEvent[];
   dismissedAlertIds: ReadonlySet<string>;
   dismissAlerts: (ids: readonly string[]) => void;
+  /** Re-shows dismissed attention items whose incident ended. */
+  restoreDismissals?: (ids: readonly string[]) => void;
   /**
    * When defined, only members of this group are selectable (the pop-out window manages just the
    * group it shows; `null` there means no group is shown, so nothing is selectable).
@@ -66,6 +70,7 @@ export function useCampaignWorkspace(input: CampaignWorkspaceInput): CampaignWor
     recentAlerts,
     dismissedAlertIds,
     dismissAlerts,
+    restoreDismissals,
     scopeGroupId,
   } = input;
   const [tick, setTick] = useState(0);
@@ -92,6 +97,14 @@ export function useCampaignWorkspace(input: CampaignWorkspaceInput): CampaignWor
     [projection.groups, dismissedAlertIds],
   );
 
+  // A dismissed failure stays hidden across fresh polls; once the task recovers the dismissal is
+  // dropped so its next failure resurfaces.
+  useEffect(() => {
+    if (!restoreDismissals || !snapshot || dismissedAlertIds.size === 0) return;
+    const recovered = recoveredFailureDismissals(dismissedAlertIds, snapshot.tasks);
+    if (recovered.length > 0) restoreDismissals(recovered);
+  }, [snapshot, dismissedAlertIds, restoreDismissals]);
+
   const allTaskIds = useMemo(() => {
     const ids = snapshot?.tasks.map((task) => task.taskId) ?? [];
     if (scopeGroupId === undefined) return ids;
@@ -104,10 +117,17 @@ export function useCampaignWorkspace(input: CampaignWorkspaceInput): CampaignWor
   const mutation = useRegistryMutation(updateRegistry);
   const [batchRequest, setBatchRequest] = useState<BatchRequest | null>(null);
 
-  const openBatch = useCallback((request: BatchRequest) => {
-    if (request.taskIds.length === 0) return;
-    setBatchRequest(request);
-  }, []);
+  const openBatch = useCallback(
+    (request: BatchRequest) => {
+      if (request.taskIds.length === 0) return;
+      mutation.setNotice(null);
+      // A group-scoped window binds every request to the group it shows.
+      setBatchRequest(
+        scopeGroupId !== undefined && request.sourceGroupId === undefined ? { ...request, sourceGroupId: scopeGroupId } : request,
+      );
+    },
+    [scopeGroupId, mutation.setNotice],
+  );
   const closeBatch = useCallback(() => setBatchRequest(null), []);
 
   const quickSelect = useCallback(
@@ -135,19 +155,19 @@ export function useCampaignWorkspace(input: CampaignWorkspaceInput): CampaignWor
 
   const changeProgressMode = useCallback(
     (groupId: string, mode: GroupProgressMode) => {
-      void updatePreferences({
-        ...preferences,
-        groupProgressModes: withProgressMode(preferences.groupProgressModes, groupId, mode),
-      }).catch(() => undefined);
+      void updatePreferences((current) => ({
+        ...current,
+        groupProgressModes: withProgressMode(current.groupProgressModes, groupId, mode),
+      })).catch(() => undefined);
     },
-    [preferences, updatePreferences],
+    [updatePreferences],
   );
 
   const changeSidebarViewMode = useCallback(
     (mode: SidebarViewMode) => {
-      void updatePreferences({ ...preferences, sidebarViewMode: mode }).catch(() => undefined);
+      void updatePreferences((current) => ({ ...current, sidebarViewMode: mode })).catch(() => undefined);
     },
-    [preferences, updatePreferences],
+    [updatePreferences],
   );
 
   const renameGroup = useCallback(
@@ -170,10 +190,12 @@ export function useCampaignWorkspace(input: CampaignWorkspaceInput): CampaignWor
         onSuccess: () => {
           onRenamed?.(label);
           if (previousMode && previousMode !== 'auto') {
-            void updatePreferences({
-              ...preferences,
-              groupProgressModes: withProgressMode(preferences.groupProgressModes, label, previousMode),
-            }).catch(() => undefined);
+            // Applied to the latest preferences: a theme/locale change made while the rename was
+            // saving must survive.
+            void updatePreferences((current) => ({
+              ...current,
+              groupProgressModes: withProgressMode(current.groupProgressModes, label, previousMode),
+            })).catch(() => undefined);
           }
         },
       });

@@ -1,7 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import type { Registry, TaskSnapshot } from '../../shared/contracts';
-import type { RegistryMutationController } from '../hooks/useRegistryMutation';
+import type { RegistryMutationController, RegistryMutationNotice } from '../hooks/useRegistryMutation';
 import { useI18n } from '../i18n';
+import { guardRefreshSkippedIds } from '../utils/batch-registry';
 import { BatchAutoStartModal } from './BatchAutoStartModal';
 import { BatchConfirmModal } from './BatchConfirmModal';
 import { BatchGroupModal } from './BatchGroupModal';
@@ -14,6 +15,22 @@ export type BatchActionKind = 'delete' | 'group' | 'rearm' | 'disable_autostart'
 export interface BatchRequest {
   kind: BatchActionKind;
   taskIds: string[];
+  /**
+   * Group the request was opened for (cockpit actions, pop-out window). `undefined` marks a
+   * selection-scoped request. A scoped request is only submitted while that group is still shown.
+   */
+  sourceGroupId?: string | null;
+}
+
+/** Extra plan output a batch modal hands to the host along with the next registry. */
+export interface BatchConfirmMeta {
+  updatedIds: string[];
+  /** Running tasks whose remote guard is refreshed instead of re-launched (re-arm only). */
+  guardRefreshTaskIds?: string[];
+}
+
+export function batchRequestInScope(request: BatchRequest, scopeGroupId: string | null | undefined): boolean {
+  return request.sourceGroupId === undefined || request.sourceGroupId === (scopeGroupId ?? null);
 }
 
 export interface BatchActionBarProps {
@@ -157,24 +174,75 @@ export interface BatchModalHostProps {
   registry: Registry | null;
   snapshotTasks: readonly TaskSnapshot[];
   mutation: RegistryMutationController;
+  /** Group currently shown by the window; scoped requests are re-verified against it on submit. */
+  scopeGroupId?: string | null;
   onClose: () => void;
   /** Runs after the registry was saved (directly or after the force-local confirmation). */
-  onCompleted: (request: BatchRequest, meta: { updatedIds: string[] }) => void;
+  onCompleted: (request: BatchRequest, meta: BatchConfirmMeta) => void;
+}
+
+function guardRefreshNotice(previous: Registry, saved: Registry, guardIds: readonly string[]): RegistryMutationNotice | null {
+  const skippedIds = guardRefreshSkippedIds(previous, saved, guardIds);
+  if (skippedIds.length === 0) return null;
+  const tasks = new Map(previous.tasks.map((task) => [task.taskId, task]));
+  const hosts = new Map(previous.hosts.map((host) => [host.hostId, host.label || host.hostId]));
+  return {
+    kind: 'guard_refresh_skipped',
+    requestedCount: guardIds.length,
+    tasks: skippedIds.map((taskId) => {
+      const task = tasks.get(taskId);
+      return { taskId, label: task?.label || taskId, hostLabel: task ? hosts.get(task.hostId) ?? task.hostId : '' };
+    }),
+  };
 }
 
 /** Renders the batch modal for `request` plus the shared offline force-local confirmation. */
-export function BatchModalHost({ request, registry, snapshotTasks, mutation, onClose, onCompleted }: BatchModalHostProps) {
+export function BatchModalHost({ request, registry, snapshotTasks, mutation, scopeGroupId, onClose, onCompleted }: BatchModalHostProps) {
+  const { t } = useI18n();
   const { setError } = mutation;
+  // The request whose save is parked behind the force-local confirmation.
+  const forceLocalRequest = useRef<BatchRequest | null>(null);
+  // A newly opened dialog starts clean; closing keeps a stale-scope message visible to the window.
   useEffect(() => {
-    setError(null);
+    if (request) setError(null);
   }, [request, setError]);
 
-  const confirm = async (next: Registry, meta: { updatedIds: string[] }) => {
-    if (!request) return;
+  const rejectStale = () => {
+    onClose();
+    setError(t('batch.scopeChanged'));
+  };
+
+  const confirm = async (next: Registry, meta: BatchConfirmMeta) => {
+    if (!request || !registry) return;
     const current = request;
-    const outcome = await mutation.mutate(next, { onSuccess: () => onCompleted(current, meta) });
+    // Never apply a dialog opened for one group while another group is shown.
+    if (!batchRequestInScope(current, scopeGroupId)) {
+      rejectStale();
+      return;
+    }
+    const previous = registry;
+    const guardIds = meta.guardRefreshTaskIds ?? [];
+    mutation.setNotice(null);
+    const outcome = await mutation.mutate(next, {
+      saveOptions: guardIds.length > 0 ? { guardRefreshTaskIds: guardIds } : undefined,
+      onSuccess: (saved) => {
+        mutation.setNotice(guardRefreshNotice(previous, saved, guardIds));
+        onCompleted(current, meta);
+      },
+    });
+    if (outcome === 'force_local_pending') forceLocalRequest.current = current;
     // A force-local prompt replaces the batch modal; it completes (or cancels) on its own.
     if (outcome !== 'failed') onClose();
+  };
+
+  const confirmForceLocal = () => {
+    const parked = forceLocalRequest.current;
+    if (parked && !batchRequestInScope(parked, scopeGroupId)) {
+      mutation.cancelForceLocal();
+      setError(t('batch.scopeChanged'));
+      return;
+    }
+    void mutation.confirmForceLocal();
   };
 
   let modal: React.ReactNode = null;
@@ -184,8 +252,11 @@ export function BatchModalHost({ request, registry, snapshotTasks, mutation, onC
       registry,
       busy: mutation.busy,
       error: mutation.error,
-      onCancel: onClose,
-      onConfirm: (next: Registry, meta: { updatedIds: string[] }) => void confirm(next, meta),
+      onCancel: () => {
+        setError(null);
+        onClose();
+      },
+      onConfirm: (next: Registry, meta: BatchConfirmMeta) => void confirm(next, meta),
     };
     if (request.kind === 'group') modal = <BatchGroupModal {...common} />;
     else if (request.kind === 'autostart') modal = <BatchAutoStartModal {...common} />;
@@ -201,9 +272,50 @@ export function BatchModalHost({ request, registry, snapshotTasks, mutation, onC
           busy={mutation.forceLocalBusy}
           error={mutation.forceLocalError}
           onCancel={mutation.cancelForceLocal}
-          onConfirm={() => void mutation.confirmForceLocal()}
+          onConfirm={confirmForceLocal}
         />
       )}
     </>
+  );
+}
+
+/** Batch error shown at window level when no group cockpit is on screen to display it. */
+export function BatchErrorBanner({ error, onDismiss }: { error: string | null; onDismiss: () => void }) {
+  const { t } = useI18n();
+  if (!error) return null;
+  return (
+    <div className="global-error-banner alert alert-danger" role="alert">
+      <span>{error}</span>
+      <button type="button" className="btn btn-secondary btn-xs" onClick={onDismiss}>
+        {t('batch.noticeDismiss')}
+      </button>
+    </div>
+  );
+}
+
+/** Persistent banner for a batch save that did not fully apply (e.g. guard refreshes skipped). */
+export function BatchResultNotice({ notice, onDismiss }: { notice: RegistryMutationNotice | null; onDismiss: () => void }) {
+  const { t } = useI18n();
+  if (!notice) return null;
+  return (
+    <div className="alert alert-warning batch-result-notice" role="alert">
+      <Icon name="warning" size={14} />
+      <div className="batch-result-copy">
+        <strong>{t('batch.guardSkippedTitle', { count: notice.tasks.length, total: notice.requestedCount })}</strong>
+        <span>{t('batch.guardSkippedBody')}</span>
+        <ul className="batch-result-list" aria-label={t('batch.guardSkippedListAria')}>
+          {notice.tasks.map((task) => (
+            <li key={task.taskId}>
+              <span className="batch-task-name">{task.label}</span>
+              {task.label !== task.taskId && <code className="batch-task-id">{task.taskId}</code>}
+              {task.hostLabel && <span className="batch-task-host">{task.hostLabel}</span>}
+            </li>
+          ))}
+        </ul>
+      </div>
+      <button type="button" className="btn btn-ghost btn-xs" onClick={onDismiss}>
+        {t('batch.noticeDismiss')}
+      </button>
+    </div>
   );
 }

@@ -33,6 +33,8 @@ interface HeaderProps {
   unreadAlertCount?: number;
   onMarkAlertsRead?: () => void;
   onClearAlerts?: () => void;
+  /** Explicitly dismisses one alert in every window (separate from marking the bell read). */
+  onDismissAlert?: (alertId: string) => void;
   onSelectAlertTask?: (taskId: string, hostId: string) => void;
   onSelectAlertGroup?: (groupId: string) => void;
 }
@@ -65,6 +67,7 @@ export function Header({
   unreadAlertCount = 0,
   onMarkAlertsRead,
   onClearAlerts,
+  onDismissAlert,
   onSelectAlertTask,
   onSelectAlertGroup,
 }: HeaderProps) {
@@ -382,27 +385,39 @@ export function Header({
                   <div className="alert-popover-empty">{t('header.alertsEmpty')}</div>
                 ) : (
                   alerts.map((alert) => (
-                    <button
-                      key={alert.alertId}
-                      type="button"
-                      className="alert-popover-item"
-                      onClick={() => {
-                        setAlertsOpen(false);
-                        if (alert.groupId && (alert.kind === 'group_completed' || !alert.taskId) && onSelectAlertGroup) {
-                          onSelectAlertGroup(alert.groupId);
-                        } else if (alert.taskId) onSelectAlertTask?.(alert.taskId, alert.hostId);
-                        else onSelectHost?.(alert.hostId);
-                      }}
-                    >
-                      <div className="alert-popover-item-head">
-                        <span className={alert.severity === 'critical' ? 'text-danger' : alert.severity === 'warning' ? 'text-warning' : 'text-info'}>
-                          {alert.kind === 'group_completed' && <Icon name="layers" size={12} className="alert-group-icon" />}
-                          {alert.title}
-                        </span>
-                        <span className="tabular-num text-muted">{formatTimeOnly(alert.observedAt)}</span>
-                      </div>
-                      <span className="text-secondary">{alert.message}</span>
-                    </button>
+                    <div key={alert.alertId} className={`alert-popover-entry ${onDismissAlert ? 'has-dismiss' : ''}`}>
+                      <button
+                        type="button"
+                        className="alert-popover-item"
+                        onClick={() => {
+                          setAlertsOpen(false);
+                          if (alert.groupId && (alert.kind === 'group_completed' || !alert.taskId) && onSelectAlertGroup) {
+                            onSelectAlertGroup(alert.groupId);
+                          } else if (alert.taskId) onSelectAlertTask?.(alert.taskId, alert.hostId);
+                          else onSelectHost?.(alert.hostId);
+                        }}
+                      >
+                        <div className="alert-popover-item-head">
+                          <span className={alert.severity === 'critical' ? 'text-danger' : alert.severity === 'warning' ? 'text-warning' : 'text-info'}>
+                            {alert.kind === 'group_completed' && <Icon name="layers" size={12} className="alert-group-icon" />}
+                            {alert.title}
+                          </span>
+                          <span className="tabular-num text-muted">{formatTimeOnly(alert.observedAt)}</span>
+                        </div>
+                        <span className="text-secondary">{alert.message}</span>
+                      </button>
+                      {onDismissAlert && (
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-icon-only btn-xs alert-popover-dismiss"
+                          aria-label={t('header.alertDismissAria', { title: alert.title })}
+                          title={t('header.alertDismiss')}
+                          onClick={() => onDismissAlert(alert.alertId)}
+                        >
+                          <Icon name="close" size={12} />
+                        </button>
+                      )}
+                    </div>
                   ))
                 )}
               </div>

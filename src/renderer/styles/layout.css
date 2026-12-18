@@ -402,6 +402,26 @@ html.platform-darwin {
   background-color: var(--bg-surface-hover);
 }
 
+.alert-popover-entry {
+  position: relative;
+}
+
+.alert-popover-entry.has-dismiss .alert-popover-item {
+  padding-right: 34px;
+}
+
+.alert-popover-dismiss {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  color: var(--text-muted);
+}
+
+.alert-popover-dismiss:hover,
+.alert-popover-dismiss:focus-visible {
+  color: var(--text-primary);
+}
+
 .alert-popover-item-head {
   display: flex;
   align-items: center;

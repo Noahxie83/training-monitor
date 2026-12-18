@@ -226,6 +226,26 @@ describe('campaign cockpit', () => {
 });
 
 describe('pop-out group window', () => {
+  it('offers "Open full details" that focuses the task in the main window when the bridge supports it', async () => {
+    const focusTaskInMain = vi.fn().mockResolvedValue(undefined);
+    window.desktop = mockDesktop({ focusTaskInMain });
+    const input = buildCampaign();
+    window.monitor = createControlledMockApi({ registry: input.registry, snapshot: input.snapshot, preferences: { theme: 'light', locale: 'en-US' } });
+    window.history.replaceState(null, '', `/?view=group&groupId=${encodeURIComponent(CAMPAIGN_GROUP)}`);
+    render(<GroupMonitor />);
+
+    const main = await screen.findByRole('main', { name: `Training group ${CAMPAIGN_GROUP}` });
+    expect(within(main).getAllByRole('button', { name: /^Open full details of / })).toHaveLength(16);
+    fireEvent.click(within(main).getByRole('button', { name: 'Open full details of A Worker 2' }));
+    expect(focusTaskInMain).toHaveBeenCalledWith(`${HOST_A}-2`);
+
+    // The inline log drawer offers the same jump.
+    fireEvent.click(within(main).getByRole('button', { name: 'Preview logs of B Worker 3' }));
+    const drawer = within(main).getByRole('region', { name: 'B Worker 3 log preview' });
+    fireEvent.click(within(drawer).getByRole('button', { name: 'Open full details' }));
+    expect(focusTaskInMain).toHaveBeenLastCalledWith(`${HOST_B}-3`);
+  });
+
   it('renders the selected group without popout/detail jumps and follows onGroupSelected', async () => {
     let selectGroup: ((groupId: string) => void) | null = null;
     window.desktop = mockDesktop({

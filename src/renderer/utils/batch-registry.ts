@@ -9,6 +9,7 @@ import type {
 import { validateAutoStartConfig } from '../../shared/auto-start';
 import { validateGroupId } from '../../shared/validate';
 import { newAutoStartArmId } from '../components/AutoStartFields';
+import { effectiveAutoStartKey } from './auto-start-equality';
 
 /**
  * Pure registry patchers for multi-task batch operations.
@@ -73,6 +74,12 @@ export interface BatchRearmPlan {
   skippedRunningIds: string[];
   skippedIneligibleIds: string[];
   skipped: BatchSkippedTask[];
+  /**
+   * Running tasks whose remote guard is refreshed (`includeRunning`). They must be sent as
+   * `SaveRegistryOptions.guardRefreshTaskIds` so the backend adopts the live attempt instead of
+   * cancelling it; when adoption is unavailable it keeps the previous `armId`.
+   */
+  guardRefreshTaskIds: string[];
 }
 
 function rearmEligibility(task: TaskRegistration, hosts: Map<string, HostRegistration>): BatchSkipReason | null {
@@ -98,6 +105,7 @@ export function buildBatchRearmRegistry(
   const updatedIds: string[] = [];
   const reenabledIds: string[] = [];
   const skippedRunningIds: string[] = [];
+  const guardRefreshTaskIds: string[] = [];
   const skipped: BatchSkippedTask[] = [...ids].filter((id) => !present.has(id)).map((taskId) => ({ taskId, reason: 'missing' as const }));
   const tasks = registry.tasks.map((task) => {
     if (!ids.has(task.taskId)) return task;
@@ -106,7 +114,8 @@ export function buildBatchRearmRegistry(
       skipped.push({ taskId: task.taskId, reason: ineligible });
       return task;
     }
-    if (snapshots.get(task.taskId)?.lifecycle === 'running' && !opts.includeRunning) {
+    const running = snapshots.get(task.taskId)?.lifecycle === 'running';
+    if (running && !opts.includeRunning) {
       skippedRunningIds.push(task.taskId);
       skipped.push({ taskId: task.taskId, reason: 'running' });
       return task;
@@ -121,6 +130,7 @@ export function buildBatchRearmRegistry(
       const autoStart = validateAutoStartConfig(candidate, task);
       if (!task.autoStart!.enabled) reenabledIds.push(task.taskId);
       updatedIds.push(task.taskId);
+      if (running) guardRefreshTaskIds.push(task.taskId);
       return { ...task, autoStart };
     } catch {
       skipped.push({ taskId: task.taskId, reason: 'invalid' });
@@ -134,7 +144,21 @@ export function buildBatchRearmRegistry(
     skippedRunningIds,
     skippedIneligibleIds: skipped.filter((item) => item.reason !== 'running').map((item) => item.taskId),
     skipped,
+    guardRefreshTaskIds,
   };
+}
+
+/**
+ * Guard-refresh tasks the backend could not adopt safely: it keeps their previous `armId` in the
+ * saved registry instead of the proposed one. Returns them in request order.
+ */
+export function guardRefreshSkippedIds(previous: Registry, saved: Registry, guardRefreshTaskIds: readonly string[]): string[] {
+  const before = new Map(previous.tasks.map((task) => [task.taskId, task.autoStart?.armId]));
+  const after = new Map(saved.tasks.map((task) => [task.taskId, task.autoStart?.armId]));
+  return guardRefreshTaskIds.filter((taskId) => {
+    const priorArm = before.get(taskId);
+    return priorArm !== undefined && after.has(taskId) && after.get(taskId) === priorArm;
+  });
 }
 
 export interface BatchDisablePlan {
@@ -143,24 +167,31 @@ export interface BatchDisablePlan {
   skipped: BatchSkippedTask[];
 }
 
-/** Disables auto-start (`enabled: false`) on every selected task that currently has it enabled. */
+/**
+ * Disables auto-start (`enabled: false`) on every selected SSH task that currently has it enabled.
+ * Local/WSL registrations use the same eligibility gate as re-arm and patch: they stay untouched.
+ */
 export function buildBatchDisableAutoStartRegistry(registry: Registry, taskIds: Iterable<string>): BatchDisablePlan {
   const ids = idSet(taskIds);
+  const hosts = hostById(registry);
   const present = new Set(registry.tasks.map((task) => task.taskId));
   const updatedIds: string[] = [];
   const skipped: BatchSkippedTask[] = [...ids].filter((id) => !present.has(id)).map((taskId) => ({ taskId, reason: 'missing' as const }));
   const tasks = registry.tasks.map((task) => {
     if (!ids.has(task.taskId)) return task;
-    if (!task.autoStart) {
-      skipped.push({ taskId: task.taskId, reason: 'no_autostart' });
+    const ineligible = rearmEligibility(task, hosts);
+    if (ineligible) {
+      skipped.push({ taskId: task.taskId, reason: ineligible });
       return task;
     }
-    if (!task.autoStart.enabled) {
+    // `rearmEligibility` already rejected tasks without auto-start.
+    const autoStart = task.autoStart!;
+    if (!autoStart.enabled) {
       skipped.push({ taskId: task.taskId, reason: 'already_disabled' });
       return task;
     }
     updatedIds.push(task.taskId);
-    return { ...task, autoStart: { ...task.autoStart, enabled: false } };
+    return { ...task, autoStart: { ...autoStart, enabled: false } };
   });
   return { registry: { ...registry, tasks }, updatedIds, skipped };
 }
@@ -199,7 +230,7 @@ export interface BatchAutoStartPlan {
   unchangedIds: string[];
   skippedIneligibleIds: string[];
   skipped: BatchSkippedTask[];
-  /** Tasks where `maxUtilizationPercent` was raised to 100 because `minFreeMemoryMiB` was set. */
+  /** Idle-cap tasks switched to a free-memory gate whose `maxUtilizationPercent` was raised to 100. */
   utilizationRaisedIds: string[];
   /** Tasks that received the non-sharing fields but had no `gpuSharing` for the sharing fields. */
   sharingSkippedIds: string[];
@@ -212,32 +243,17 @@ export function patchHasChanges(patch: BatchAutoStartPatch): boolean {
   return Object.values(patch).some((value) => value !== undefined);
 }
 
-function stableKey(config: AutoStartConfig): string {
-  const { armId: _armId, ...rest } = config;
-  const sort = (value: unknown): unknown => {
-    if (Array.isArray(value)) return value.map(sort);
-    if (value && typeof value === 'object') {
-      return Object.fromEntries(
-        Object.keys(value as Record<string, unknown>)
-          .sort()
-          .filter((key) => (value as Record<string, unknown>)[key] !== undefined)
-          .map((key) => [key, sort((value as Record<string, unknown>)[key])]),
-      );
-    }
-    return value;
-  };
-  return JSON.stringify(sort(rest));
-}
-
 /**
  * Applies a tri-state auto-start patch to every eligible selected task.
  *
  * Invariants (Review Focus #4):
- * - Setting `minFreeMemoryMiB` raises `maxUtilizationPercent` to 100 on tasks below 100 so an old
- *   idle-cap threshold cannot deadlock the free-memory gate on shared GPUs.
+ * - Setting `minFreeMemoryMiB` on an idle-cap task (no previous `minFreeMemoryMiB`) raises
+ *   `maxUtilizationPercent` to 100 so the old idle-cap threshold cannot deadlock the new free-memory
+ *   gate on shared GPUs. Existing free-memory rules keep their explicit `maxUtilizationPercent`.
  * - Non-SSH hosts and tasks without auto-start are skipped; sharing-only patches skip tasks
  *   without `gpuSharing` instead of failing the whole batch.
- * - `enabled` is preserved; `armId` is refreshed only for tasks whose payload actually changed.
+ * - `enabled` is preserved. A task whose *effective* config (defaults normalized) is unchanged is
+ *   left byte-for-byte untouched; only real changes are written and receive a fresh `armId`.
  * - Every modified task is validated with `validateAutoStartConfig`; failures are skipped as `invalid`.
  */
 export function buildBatchPatchAutoStartRegistry(
@@ -275,11 +291,13 @@ export function buildBatchPatchAutoStartRegistry(
       return task;
     }
     const next: AutoStartConfig = { ...prior };
+    let raisesUtilization = false;
     if (patch.minFreeMemoryMiB !== undefined) {
       next.minFreeMemoryMiB = patch.minFreeMemoryMiB;
-      if (next.maxUtilizationPercent < 100) {
+      // Only the idle_cap -> free_memory transition lifts the utilization cap.
+      if (!prior.minFreeMemoryMiB && prior.maxUtilizationPercent < 100) {
         next.maxUtilizationPercent = 100;
-        if (prior.maxUtilizationPercent < 100) utilizationRaisedIds.push(task.taskId);
+        raisesUtilization = true;
       }
     }
     if (patch.minFreeDiskMiB !== undefined) next.minFreeDiskMiB = patch.minFreeDiskMiB;
@@ -298,17 +316,18 @@ export function buildBatchPatchAutoStartRegistry(
         sharingSkippedIds.push(task.taskId);
       }
     }
-    if (stableKey(next) === stableKey(prior)) {
+    if (effectiveAutoStartKey(next) === effectiveAutoStartKey(prior)) {
+      const sharing = sharingSkippedIds.indexOf(task.taskId);
+      if (sharing >= 0) sharingSkippedIds.splice(sharing, 1);
       unchangedIds.push(task.taskId);
       return task;
     }
     try {
       const autoStart = validateAutoStartConfig({ ...next, armId: newAutoStartArmId() }, task);
       updatedIds.push(task.taskId);
+      if (raisesUtilization) utilizationRaisedIds.push(task.taskId);
       return { ...task, autoStart };
     } catch {
-      const raised = utilizationRaisedIds.indexOf(task.taskId);
-      if (raised >= 0) utilizationRaisedIds.splice(raised, 1);
       const sharing = sharingSkippedIds.indexOf(task.taskId);
       if (sharing >= 0) sharingSkippedIds.splice(sharing, 1);
       skipped.push({ taskId: task.taskId, reason: 'invalid' });
@@ -356,16 +375,25 @@ export function commonAutoStartValue<T>(
 
 export type LifecycleBucket = 'completed' | 'failed' | 'running' | 'waiting' | 'other';
 
-/** Coarse status bucket used by batch previews and quick-select presets. */
+/**
+ * Non-running task whose server-hosted waiter is queued (waiting / countdown / starting). This is
+ * the same predicate as the campaign `counts.waiting` summary and is independent of the lifecycle:
+ * a failed worker that is waiting to retry is both failed and waiting.
+ */
+export function isAutoStartWaiting(task: Pick<TaskSnapshot, 'lifecycle' | 'autoStart'> | undefined): boolean {
+  if (!task || task.lifecycle === 'running') return false;
+  const phase = task.autoStart?.phase;
+  return phase === 'waiting' || phase === 'countdown' || phase === 'starting';
+}
+
+/** Exclusive status bucket used by batch previews (deletion summaries) and quick-select presets. */
 export function lifecycleBucket(task: Pick<TaskSnapshot, 'lifecycle' | 'autoStart'> | undefined): LifecycleBucket {
   if (!task) return 'other';
   const lifecycle: Lifecycle = task.lifecycle;
   if (lifecycle === 'running') return 'running';
   if (lifecycle === 'completed') return 'completed';
   if (lifecycle === 'failed') return 'failed';
-  const phase = task.autoStart?.phase;
-  if (phase === 'waiting' || phase === 'countdown' || phase === 'starting') return 'waiting';
-  return 'other';
+  return isAutoStartWaiting(task) ? 'waiting' : 'other';
 }
 
 export function countLifecycleBuckets(

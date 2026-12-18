@@ -122,6 +122,8 @@ export function TaskEditor({
       hasStatusSource: task?.sources.some((source) => source.kind === 'status_json') ?? false,
     }),
   );
+  // The draft as first derived from the stored rule: an equal draft means the user never edited it.
+  const initialAutoStartDraft = useRef(autoStartDraft);
   const [enabled, setEnabled] = useState(task?.enabled ?? true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -214,6 +216,28 @@ export function TaskEditor({
       hasStatusSource: parsedTask.sources.some((source) => source.kind === 'status_json'),
     };
     const resolvedDraft = resolveAutoStartDraft(draft, taskContext);
+    const priorScope = priorTask ? autoStartScopeKey(priorTask) : null;
+    const sameScope = priorScope !== null && priorScope === autoStartScopeKey(parsedTask);
+    // Keeps the stored rule byte-for-byte (armId, launch.mode, key order): any rewrite would change
+    // the launch hash and cancel or re-arm a live remote waiter.
+    const keepPrior = (): { config: AutoStartConfig } | null => {
+      if (!prior || !sameScope) return null;
+      try {
+        return { config: validateAutoStartConfig(structuredClone(prior), parsedTask) };
+      } catch {
+        return null;
+      }
+    };
+    // An untouched auto-start section on an unchanged launch scope (e.g. a group-only edit). A
+    // legacy desktop rule still goes through the explicit conversion below (fresh arm).
+    if (
+      prior &&
+      (prior.execution === 'server_tmux' || !prior.enabled) &&
+      JSON.stringify(draft) === JSON.stringify(initialAutoStartDraft.current)
+    ) {
+      const kept = keepPrior();
+      if (kept) return { ...kept, error: null };
+    }
     if (!draft.enabled) {
       if (!prior) return { config: undefined, error: null };
       const entryPath =
@@ -242,13 +266,10 @@ export function TaskEditor({
     }
     const { payload, error: payloadErr } = buildAutoStartPayload(resolvedDraft, taskContext, locale);
     if (!payload) return { config: undefined, error: payloadErr };
-    const priorScope = priorTask ? autoStartScopeKey(priorTask) : null;
-    const nextScope = autoStartScopeKey(parsedTask);
     const unchanged =
       prior?.execution === 'server_tmux' &&
       prior?.enabled === true &&
-      priorScope !== null &&
-      priorScope === nextScope &&
+      sameScope &&
       sameAutoStartPayload(payload, {
         execution: prior.execution,
         gpuDeviceIds: prior.gpuDeviceIds,
@@ -266,6 +287,10 @@ export function TaskEditor({
         retryBackoffSeconds: prior.retryBackoffSeconds,
         launch: prior.launch,
       });
+    if (unchanged) {
+      const kept = keepPrior();
+      if (kept) return { ...kept, error: null };
+    }
     const candidate: AutoStartConfig = {
       enabled: true,
       armId: unchanged ? prior.armId : newAutoStartArmId(),

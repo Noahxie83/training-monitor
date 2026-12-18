@@ -343,6 +343,29 @@ button.campaign-host-pill:hover {
   overflow-wrap: anywhere;
 }
 
+.campaign-kpi-mode.is-scope {
+  color: var(--status-warning);
+  background-color: var(--status-warning-bg);
+}
+
+.campaign-kpi-partial {
+  font-family: var(--font-sans);
+  color: var(--text-muted);
+}
+
+.campaign-kpi-warning {
+  flex-wrap: nowrap;
+  align-items: flex-start;
+  gap: 4px;
+  font-family: inherit;
+  color: var(--status-warning);
+}
+
+.campaign-kpi-warning > svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
 .campaign-kpi-breakdown .is-running {
   color: var(--status-running);
 }
@@ -571,6 +594,24 @@ button.campaign-host-pill:hover {
 .vram-swatch.is-free {
   background-color: var(--bg-inset);
   border: 1px solid var(--border-strong);
+}
+
+/* Unreported free memory: hatched, never drawn as free. */
+.vram-segment.is-unknown,
+.vram-swatch.is-unknown {
+  background-image: repeating-linear-gradient(
+    135deg,
+    var(--border-strong) 0 2px,
+    transparent 2px 5px
+  );
+}
+
+.vram-swatch.is-unknown {
+  border: 1px solid var(--border-strong);
+}
+
+.vram-legend-item.is-unknown {
+  color: var(--text-muted);
 }
 
 .vram-legend {
@@ -806,6 +847,15 @@ button.campaign-host-pill:hover {
   align-items: center;
   flex-wrap: wrap;
   gap: 4px;
+}
+
+.campaign-progress-scope {
+  padding: 0 5px;
+  border-radius: var(--radius-pill);
+  font-family: inherit;
+  font-size: 10.5px;
+  color: var(--status-warning);
+  background-color: var(--status-warning-bg);
 }
 
 .campaign-mini-bar {
@@ -1049,12 +1099,148 @@ button.campaign-host-pill:hover {
   font-size: var(--text-meta);
 }
 
+.batch-task-ident {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+
 .batch-task-name {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--text-primary);
+}
+
+.batch-task-id {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+/* Expandable exact-task lists in batch previews and skip reasons. */
+.batch-details {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.batch-details-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  width: fit-content;
+  max-width: 100%;
+  padding: 1px 4px 1px 2px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  list-style: none;
+  font-weight: 500;
+}
+
+.batch-details-summary::-webkit-details-marker {
+  display: none;
+}
+
+.batch-details-summary:hover {
+  background-color: var(--bg-surface-hover);
+}
+
+.batch-details-chevron {
+  flex-shrink: 0;
+  transition: transform var(--transition-fast);
+}
+
+.batch-details[open] > .batch-details-summary .batch-details-chevron {
+  transform: rotate(90deg);
+}
+
+.batch-details-count {
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  background-color: var(--bg-inset);
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.batch-details > .batch-task-list {
+  margin-top: 2px;
+}
+
+.batch-preview-list > li {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.batch-preview-list > li .batch-details,
+.batch-preview-list > li .batch-task-list {
+  font-weight: 400;
+  color: var(--text-secondary);
+}
+
+.batch-note-with-list {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.batch-safety-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.batch-safety-waits {
+  font-weight: 600;
+}
+
+.batch-result-notice {
+  align-items: flex-start;
+  gap: 10px;
+  margin: 8px 16px 0;
+}
+
+.batch-result-notice > svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.batch-result-copy {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.batch-result-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 140px;
+  margin: 2px 0 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+  font-size: var(--text-meta);
+}
+
+.batch-result-list li {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
 }
 
 .batch-task-host {
@@ -1079,10 +1265,11 @@ button.campaign-host-pill:hover {
   color: var(--text-secondary);
 }
 
-.batch-skip-list li {
+.batch-skip-list > li {
   display: flex;
-  align-items: center;
-  gap: 6px;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
 }
 
 .batch-preview-list li.is-strong {
@@ -1196,6 +1383,14 @@ button.campaign-host-pill:hover {
   max-width: 420px;
   text-align: center;
   color: var(--text-secondary);
+}
+
+.group-monitor-empty.is-error > svg {
+  color: var(--status-danger);
+}
+
+.group-monitor-empty.is-error p {
+  overflow-wrap: anywhere;
 }
 
 /* ---------- Responsive ---------- */

@@ -8,7 +8,8 @@ import {
   patchHasChanges,
   type BatchAutoStartPatch,
 } from '../utils/batch-registry';
-import { BatchDialogShell, SkipSummary } from './BatchConfirmModal';
+import type { BatchConfirmMeta } from './BatchActionBar';
+import { BatchDialogShell, BatchTaskList, SkipSummary, registryHostLabel } from './BatchConfirmModal';
 
 type NumericField = Exclude<keyof BatchAutoStartPatch, 'retryOnExit'>;
 
@@ -44,7 +45,7 @@ export interface BatchAutoStartModalProps {
   busy: boolean;
   error: string | null;
   onCancel: () => void;
-  onConfirm: (next: Registry, meta: { updatedIds: string[] }) => void;
+  onConfirm: (next: Registry, meta: BatchConfirmMeta) => void;
 }
 
 /**
@@ -65,6 +66,7 @@ export function BatchAutoStartModal({ taskIds, registry, busy, error, onCancel, 
   const [retryOnExit, setRetryOnExit] = useState<'keep' | 'on' | 'off'>('keep');
 
   const hostKinds = new Map(registry.hosts.map((host) => [host.hostId, host.target.kind]));
+  const hostLabel = registryHostLabel(registry);
   const ids = taskIds.filter((id) => registry.tasks.some((task) => task.taskId === id));
   const eligible = registry.tasks.filter(
     (task) => ids.includes(task.taskId) && task.autoStart && hostKinds.get(task.hostId) === 'ssh',
@@ -187,17 +189,55 @@ export function BatchAutoStartModal({ taskIds, registry, busy, error, onCancel, 
           <p className="form-field-error">{t('batch.fixErrors')}</p>
         ) : plan ? (
           <ul className="batch-preview-list">
-            <li className="is-strong">{t('batch.previewUpdated', { count: plan.updatedIds.length })}</li>
-            {plan.unchangedIds.length > 0 && <li>{t('batch.previewUnchanged', { count: plan.unchangedIds.length })}</li>}
+            <li className="is-strong">
+              <span>{t('batch.previewUpdated', { count: plan.updatedIds.length })}</span>
+              <BatchTaskList
+                taskIds={plan.updatedIds}
+                registry={registry}
+                hostLabel={hostLabel}
+                label={t('batch.affectedTasks')}
+                defaultOpen={false}
+              />
+            </li>
+            {plan.unchangedIds.length > 0 && (
+              <li>
+                <span>{t('batch.previewUnchanged', { count: plan.unchangedIds.length })}</span>
+                <BatchTaskList
+                  taskIds={plan.unchangedIds}
+                  registry={registry}
+                  hostLabel={hostLabel}
+                  label={t('batch.unchangedTasks')}
+                  defaultOpen={false}
+                />
+              </li>
+            )}
             {plan.utilizationRaisedIds.length > 0 && (
-              <li className="is-warning">{t('batch.previewUtilRaised', { count: plan.utilizationRaisedIds.length })}</li>
+              <li className="is-warning">
+                <span>{t('batch.previewUtilRaised', { count: plan.utilizationRaisedIds.length })}</span>
+                <BatchTaskList
+                  taskIds={plan.utilizationRaisedIds}
+                  registry={registry}
+                  hostLabel={hostLabel}
+                  label={t('batch.utilRaisedTasks')}
+                  defaultOpen={false}
+                />
+              </li>
             )}
             {plan.sharingSkippedIds.length > 0 && (
-              <li className="is-warning">{t('batch.previewSharingPartial', { count: plan.sharingSkippedIds.length })}</li>
+              <li className="is-warning">
+                <span>{t('batch.previewSharingPartial', { count: plan.sharingSkippedIds.length })}</span>
+                <BatchTaskList
+                  taskIds={plan.sharingSkippedIds}
+                  registry={registry}
+                  hostLabel={hostLabel}
+                  label={t('batch.partialTasks')}
+                  defaultOpen={false}
+                />
+              </li>
             )}
           </ul>
         ) : null}
-        {plan && <SkipSummary skipped={plan.skipped} />}
+        {plan && <SkipSummary skipped={plan.skipped} registry={registry} />}
         <p className="form-hint">{t('batch.previewEnabledPreserved')}</p>
       </section>
 

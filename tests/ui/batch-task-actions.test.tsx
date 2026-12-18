@@ -89,7 +89,8 @@ describe('batch registry planners', () => {
     expect(sharingOnly.updatedIds).toEqual([id(2)]);
     expect(sharingOnly.skipped).toEqual([{ taskId: id(1), reason: 'no_sharing' }]);
 
-    const mixed = buildBatchPatchAutoStartRegistry(registry, [id(1), id(2)], { maxWorkersPerDevice: 4, maxRetries: 3 });
+    // maxRetries 3 is the server default, so it would be an effective no-op: use a real change.
+    const mixed = buildBatchPatchAutoStartRegistry(registry, [id(1), id(2)], { maxWorkersPerDevice: 4, maxRetries: 5 });
     expect(mixed.updatedIds).toEqual([id(1), id(2)]);
     expect(mixed.sharingSkippedIds).toEqual([id(1)]);
   });

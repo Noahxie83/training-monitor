@@ -2,10 +2,12 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { parseHostUnreachableReconcileError, useMonitor } from './hooks/useMonitor';
 import { I18nProvider, translate } from './i18n';
 import { Header } from './components/Header';
-import { TaskFleetTree, fleetTaskOrder } from './components/TaskFleetTree';
+import { TaskFleetTree, effectiveFleetViewMode, fleetTaskOrder, toggleKey } from './components/TaskFleetTree';
 import { CampaignCockpit } from './components/CampaignCockpit';
-import { BatchActionBar, BatchModalHost } from './components/BatchActionBar';
+import { BatchActionBar, BatchErrorBanner, BatchModalHost, BatchResultNotice } from './components/BatchActionBar';
 import { useCampaignWorkspace } from './hooks/useCampaignWorkspace';
+import { useDeferredWhileBlocked } from './hooks/useDeferredWhileBlocked';
+import { useSelectionEscape } from './hooks/useSelectionEscape';
 import { existingGroupNames } from './utils/batch-registry';
 import { TaskCockpit } from './components/TaskCockpit';
 import { EvidenceDrawer } from './components/EvidenceDrawer';
@@ -38,6 +40,10 @@ export function App() {
     initialProcess?: DiscoveredProcess | null;
   } | null>(null);
   const [batchModalOpen, setBatchModalOpen] = useState(false);
+  // Desktop focus-task events (notification click, pop-out "Open full details") take the same
+  // navigation path as a sidebar click; the handler is bound below once the workspace exists.
+  const focusTaskEventRef = useRef<(taskId: string, hostId?: string) => void>(() => undefined);
+  const onFocusTaskEvent = useCallback((taskId: string, hostId?: string) => focusTaskEventRef.current(taskId, hostId), []);
   const {
     snapshot,
     activeTask,
@@ -75,10 +81,15 @@ export function App() {
     recentAlerts,
     dismissedAlertIds,
     dismissAlerts,
+    dismissAlert,
+    restoreDismissals,
     unreadAlertCount,
     markAlertsRead,
     clearAlerts,
-  } = useMonitor({ pauseRegistrySync: Boolean(taskEditor) || settingsModal.open || batchModalOpen });
+  } = useMonitor({
+    pauseRegistrySync: Boolean(taskEditor) || settingsModal.open || batchModalOpen,
+    onFocusTask: onFocusTaskEvent,
+  });
 
   useEffect(() => {
     void window.desktop?.setActiveTask?.(activeTaskId).catch((error: unknown) => {
@@ -119,14 +130,17 @@ export function App() {
     recentAlerts,
     dismissedAlertIds,
     dismissAlerts,
+    restoreDismissals,
   });
   const { groups, selection, mutation, batchRequest } = workspace;
   const activeGroup = activeGroupId ? groups.find((group) => group.groupId === activeGroupId) ?? null : null;
   const sidebarViewMode = preferences.sidebarViewMode === 'group' ? 'group' : 'host';
+  const batchBlocking = Boolean(batchRequest) || Boolean(mutation.pendingForceLocal);
   useEffect(() => {
     setBatchModalOpen(Boolean(batchRequest));
   }, [batchRequest]);
 
+  /** The one task navigation path: leaves any group cockpit, even for the already-selected task. */
   const selectTask = useCallback(
     (taskId: string, hostId?: string) => {
       setActiveGroupId(null);
@@ -134,6 +148,10 @@ export function App() {
     },
     [setActiveTaskId],
   );
+  // External navigation waits while a batch / force-local dialog is open so the dialog keeps
+  // applying to the group it was opened for (it runs right after the dialog closes).
+  const deferWhileBatchOpen = useDeferredWhileBlocked(batchBlocking);
+  focusTaskEventRef.current = (taskId, hostId) => deferWhileBatchOpen(() => selectTask(taskId, hostId));
   const selectHostView = useCallback(
     (hostId: string) => {
       setActiveGroupId(null);
@@ -146,7 +164,10 @@ export function App() {
     setActiveGroupId(groupId);
   }, []);
 
-  useEffect(() => window.desktop?.onFocusGroup?.(focusGroup), [focusGroup]);
+  useEffect(
+    () => window.desktop?.onFocusGroup?.((groupId) => deferWhileBatchOpen(() => focusGroup(groupId))),
+    [focusGroup, deferWhileBatchOpen],
+  );
 
   const activeTaskGroupId = activeTaskId
     ? groups.find((group) => group.members.some((member) => member.task.taskId === activeTaskId))?.groupId ?? null
@@ -289,9 +310,11 @@ export function App() {
     }
   };
 
-  // Flatten tasks in the exact sidebar display order for Ctrl+1~9
+  // Ctrl+1~9 targets: the exact visible sidebar order, honouring collapsed groups/clusters.
+  const [fleetCollapsed, setFleetCollapsed] = useState<ReadonlySet<string>>(() => new Set());
+  const fleetViewMode = effectiveFleetViewMode(sidebarViewMode, Boolean(registry));
   const orderedTasks: TaskSnapshot[] = snapshot
-    ? fleetTaskOrder(sidebarViewMode, snapshot.hosts, snapshot.tasks, groups)
+    ? fleetTaskOrder(fleetViewMode, snapshot.hosts, snapshot.tasks, groups, fleetCollapsed)
     : [];
 
   const shortcutState = {
@@ -304,12 +327,22 @@ export function App() {
     discoveryHostId,
     pendingForceLocal,
     forceLocalBusy,
-    selectionActive: selection.selectionMode || selection.selectedTaskIds.size > 0,
-    exitSelection: selection.exitSelection,
-    batchBlocking: Boolean(batchRequest) || Boolean(mutation.pendingForceLocal),
+    batchBlocking,
   };
   const shortcutStateRef = useRef(shortcutState);
   shortcutStateRef.current = shortcutState;
+
+  useSelectionEscape({
+    active: selection.selectionMode || selection.selectedTaskIds.size > 0,
+    blocked:
+      batchBlocking ||
+      Boolean(taskEditor) ||
+      Boolean(pendingForceLocal) ||
+      Boolean(discoveryHostId) ||
+      isEvidenceOpen ||
+      settingsModal.open,
+    onExit: selection.exitSelection,
+  });
 
   useLayoutEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -349,10 +382,7 @@ export function App() {
           setSettingsModal((prev) => ({ ...prev, open: false }));
           return;
         }
-        if (state.selectionActive && !state.batchBlocking && !state.taskEditor && !isInput) {
-          state.exitSelection();
-          return;
-        }
+        // Leaving multi-select is handled by the shared useSelectionEscape hook.
       }
 
       if (
@@ -393,7 +423,7 @@ export function App() {
 
   const handleToggleLocale = () => {
     const nextLocale = locale === 'zh-CN' ? 'en-US' : 'zh-CN';
-    void updatePreferences({ ...preferences, locale: nextLocale }).catch(() => undefined);
+    void updatePreferences((current) => ({ ...current, locale: nextLocale })).catch(() => undefined);
   };
 
   return (
@@ -401,17 +431,15 @@ export function App() {
       locale={locale}
       documentTitle={t('app.title')}
       onChangeLocale={(next) => {
-        void updatePreferences({ ...preferences, locale: next }).catch(() => undefined);
+        void updatePreferences((current) => ({ ...current, locale: next })).catch(() => undefined);
       }}
     >
       <div className="app-shell" data-theme={resolvedTheme}>
         <Header
           theme={resolvedTheme}
           onToggleTheme={() => {
-            void updatePreferences({
-              ...preferences,
-              theme: resolvedTheme === 'light' ? 'dark' : 'light',
-            }).catch(() => undefined);
+            const theme = resolvedTheme === 'light' ? 'dark' : 'light';
+            void updatePreferences((current) => ({ ...current, theme })).catch(() => undefined);
           }}
           isSavingTheme={isSavingPreferences}
           onToggleLocale={handleToggleLocale}
@@ -438,6 +466,7 @@ export function App() {
           unreadAlertCount={unreadAlertCount}
           onMarkAlertsRead={markAlertsRead}
           onClearAlerts={clearAlerts}
+          onDismissAlert={dismissAlert}
           onSelectAlertTask={(taskId, hostId) => selectTask(taskId, hostId)}
           onSelectAlertGroup={focusGroup}
         />
@@ -486,6 +515,11 @@ export function App() {
               {t('app.reloadConfig')}
             </button>
           </div>
+        )}
+
+        <BatchResultNotice notice={mutation.notice} onDismiss={() => mutation.setNotice(null)} />
+        {!activeGroup && !batchRequest && (
+          <BatchErrorBanner error={mutation.error} onDismiss={() => mutation.setError(null)} />
         )}
 
         {groupWindowError && (
@@ -546,6 +580,8 @@ export function App() {
                 hostId: preset === 'host' ? scopeId ?? activeHostId : null,
               })
             }
+            collapsedKeys={fleetCollapsed}
+            onToggleCollapsed={(key) => setFleetCollapsed((previous) => toggleKey(previous, key))}
           />
 
           <div className="host-workspace">
@@ -577,10 +613,14 @@ export function App() {
                 onSelectHost={selectHostView}
                 onRenameGroup={(label) => workspace.renameGroup(activeGroup, label, (next) => setActiveGroupId(next))}
                 onUngroupTasks={(taskIds) => workspace.ungroupTasks(taskIds, () => setActiveGroupId(null))}
-                onOpenBatchAutoStart={(taskIds) => workspace.openBatch({ kind: 'autostart', taskIds })}
+                onOpenBatchAutoStart={(taskIds) =>
+                  workspace.openBatch({ kind: 'autostart', taskIds, sourceGroupId: activeGroup.groupId })
+                }
                 onOpenPopout={window.desktop?.openGroupWindow ? () => openGroupWindow(activeGroup.groupId) : undefined}
                 onRearmTasks={workspace.rearmTasks}
-                onCleanupCompleted={(taskIds) => workspace.openBatch({ kind: 'delete', taskIds })}
+                onCleanupCompleted={(taskIds) =>
+                  workspace.openBatch({ kind: 'delete', taskIds, sourceGroupId: activeGroup.groupId })
+                }
                 dismissedAttentionIds={dismissedAlertIds}
                 onDismissAttention={workspace.dismissAttention}
                 onRefresh={() => void refresh()}
@@ -679,6 +719,7 @@ export function App() {
           registry={registry}
           snapshotTasks={snapshot?.tasks ?? []}
           mutation={mutation}
+          scopeGroupId={activeGroup?.groupId ?? null}
           onClose={workspace.closeBatch}
           onCompleted={(request) => {
             if (request.kind === 'delete' || request.kind === 'group') selection.exitSelection();

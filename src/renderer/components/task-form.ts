@@ -191,7 +191,8 @@ export function parseAndValidateTaskForm(
       if (logIdx !== -1) {
         const updated = { ...sources[logIdx]!, path: logP };
         if (logPathMode) updated.pathMode = logPathMode;
-        else delete updated.pathMode;
+        // An explicit stored 'exact' stays as-is: rewriting it would change the launch scope hash.
+        else if (updated.pathMode !== 'exact') delete updated.pathMode;
         sources[logIdx] = updated;
       } else {
         sources.push({ sourceId: `${id}-log`, path: logP, kind: 'log', ...(logPathMode ? { pathMode: logPathMode } : {}) });

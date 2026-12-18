@@ -1,8 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import { useCampaignWorkspace } from '../hooks/useCampaignWorkspace';
+import { useDeferredWhileBlocked } from '../hooks/useDeferredWhileBlocked';
 import { useMonitor } from '../hooks/useMonitor';
+import { useSelectionEscape } from '../hooks/useSelectionEscape';
 import { I18nProvider, translate, useI18n } from '../i18n';
-import { BatchActionBar, BatchModalHost } from './BatchActionBar';
+import { BatchActionBar, BatchErrorBanner, BatchModalHost, BatchResultNotice } from './BatchActionBar';
 import { CampaignCockpit } from './CampaignCockpit';
 import { Icon } from './Icon';
 
@@ -13,7 +15,7 @@ function initialGroupId(): string | null {
 
 /**
  * Stand-alone training-group window (`?view=group&groupId=...`). It reuses the Campaign Cockpit and
- * the batch layer; jumping to a single task's full cockpit stays in the main window.
+ * the batch layer; "Open full details" hands the task to the main window (`focusTaskInMain`).
  */
 export function GroupMonitor() {
   const [batchOpen, setBatchOpen] = useState(false);
@@ -21,6 +23,8 @@ export function GroupMonitor() {
   const {
     snapshot,
     registry,
+    registryError,
+    reloadRegistry,
     preferences,
     locale,
     resolvedTheme,
@@ -28,19 +32,15 @@ export function GroupMonitor() {
     updateRegistry,
     isSavingPreferences,
     error,
+    snapshotError,
     retrySnapshotLoad,
     refresh,
     recentAlerts,
     dismissedAlertIds,
     dismissAlerts,
+    restoreDismissals,
   } = monitor;
   const [groupId, setGroupId] = useState<string | null>(initialGroupId);
-
-  useEffect(() => {
-    if (window.desktop?.platform === 'darwin') document.documentElement.classList.add('platform-darwin');
-    else document.documentElement.classList.remove('platform-darwin');
-  }, []);
-  useEffect(() => window.desktop?.onGroupSelected?.((next) => setGroupId(next)), []);
 
   // Scope selection to the shown group so batch actions never reach outside this window.
   const workspace = useCampaignWorkspace({
@@ -52,11 +52,38 @@ export function GroupMonitor() {
     recentAlerts,
     dismissedAlertIds,
     dismissAlerts,
+    restoreDismissals,
     scopeGroupId: groupId,
   });
   const { groups } = workspace;
   const group = groupId ? groups.find((item) => item.groupId === groupId) ?? null : null;
+  const batchBlocking = Boolean(workspace.batchRequest) || Boolean(workspace.mutation.pendingForceLocal);
   useEffect(() => setBatchOpen(Boolean(workspace.batchRequest)), [workspace.batchRequest]);
+
+  useEffect(() => {
+    if (window.desktop?.platform === 'darwin') document.documentElement.classList.add('platform-darwin');
+    else document.documentElement.classList.remove('platform-darwin');
+  }, []);
+  // The main window may retarget this window to another group; while a batch / force-local dialog
+  // is open the switch waits, so the dialog can never act on a group that is no longer displayed.
+  const deferWhileBatchOpen = useDeferredWhileBlocked(batchBlocking);
+  const exitSelection = workspace.selection.exitSelection;
+  useEffect(
+    () =>
+      window.desktop?.onGroupSelected?.((next) =>
+        deferWhileBatchOpen(() => {
+          exitSelection();
+          setGroupId(next);
+        }),
+      ),
+    [deferWhileBatchOpen, exitSelection],
+  );
+
+  useSelectionEscape({
+    active: workspace.selection.selectionMode || workspace.selection.selectedTaskIds.size > 0,
+    blocked: batchBlocking,
+    onExit: exitSelection,
+  });
 
   // Fall back to the first group when the window opened without (or lost) its group.
   useEffect(() => {
@@ -65,34 +92,52 @@ export function GroupMonitor() {
   }, [groupId, groups, snapshot, registry]);
 
   const title = group ? `${group.label} · ${translate(locale, 'groupWindow.title')}` : translate(locale, 'groupWindow.title');
+  const focusTaskInMain = window.desktop?.focusTaskInMain;
+  const retryRegistry = () => {
+    void reloadRegistry().catch(() => undefined);
+    if (snapshotError) void retrySnapshotLoad();
+    else void refresh();
+  };
 
   return (
     <I18nProvider
       locale={locale}
       documentTitle={title}
       onChangeLocale={(next) => {
-        void updatePreferences({ ...preferences, locale: next }).catch(() => undefined);
+        void updatePreferences((current) => ({ ...current, locale: next })).catch(() => undefined);
       }}
     >
       <GroupMonitorContent
         resolvedTheme={resolvedTheme}
         isSavingPreferences={isSavingPreferences}
-        onToggleLocale={() =>
-          void updatePreferences({ ...preferences, locale: locale === 'zh-CN' ? 'en-US' : 'zh-CN' }).catch(() => undefined)
-        }
-        onToggleTheme={() =>
-          void updatePreferences({ ...preferences, theme: resolvedTheme === 'light' ? 'dark' : 'light' }).catch(() => undefined)
-        }
+        onToggleLocale={() => {
+          const nextLocale = locale === 'zh-CN' ? 'en-US' : 'zh-CN';
+          void updatePreferences((current) => ({ ...current, locale: nextLocale })).catch(() => undefined);
+        }}
+        onToggleTheme={() => {
+          const theme = resolvedTheme === 'light' ? 'dark' : 'light';
+          void updatePreferences((current) => ({ ...current, theme })).catch(() => undefined);
+        }}
         error={error}
         onRetry={() => void retrySnapshotLoad()}
+        registryError={registry ? null : registryError}
+        onRetryRegistry={retryRegistry}
         demo={Boolean(snapshot?.demo)}
         loaded={Boolean(snapshot && registry)}
         groupId={groupId}
         groupOptions={groups.map((item) => ({ groupId: item.groupId, label: item.label }))}
         onChangeGroup={(next) => {
-          workspace.selection.exitSelection();
+          exitSelection();
           setGroupId(next);
         }}
+        notice={
+          <>
+            <BatchResultNotice notice={workspace.mutation.notice} onDismiss={() => workspace.mutation.setNotice(null)} />
+            {!group && !workspace.batchRequest && (
+              <BatchErrorBanner error={workspace.mutation.error} onDismiss={() => workspace.mutation.setError(null)} />
+            )}
+          </>
+        }
       >
         {group && registry ? (
           <>
@@ -107,6 +152,13 @@ export function GroupMonitor() {
                 onToggleTaskSelection={workspace.selection.toggleTask}
                 onSetTasksSelected={workspace.selection.setMany}
                 onSelectGroupMembers={(taskIds) => workspace.selection.setSelection(taskIds)}
+                onSelectTask={
+                  focusTaskInMain
+                    ? (taskId) => {
+                        void Promise.resolve(focusTaskInMain(taskId)).catch(() => undefined);
+                      }
+                    : undefined
+                }
                 onRenameGroup={(label) => workspace.renameGroup(group, label, (next) => setGroupId(next))}
                 onUngroupTasks={(taskIds) => workspace.ungroupTasks(taskIds, () => setGroupId(null))}
                 onOpenBatchAutoStart={(taskIds) => workspace.openBatch({ kind: 'autostart', taskIds })}
@@ -127,7 +179,7 @@ export function GroupMonitor() {
                 onAction={(kind) => workspace.openBatch({ kind, taskIds: [...workspace.selection.selectedTaskIds] })}
                 onQuickSelect={(preset) => workspace.quickSelect(preset, { groupId: group.groupId })}
                 canSelectGroup
-                onExit={workspace.selection.exitSelection}
+                onExit={exitSelection}
               />
             )}
           </>
@@ -138,9 +190,10 @@ export function GroupMonitor() {
         registry={registry}
         snapshotTasks={snapshot?.tasks ?? []}
         mutation={workspace.mutation}
+        scopeGroupId={groupId}
         onClose={workspace.closeBatch}
         onCompleted={(request) => {
-          if (request.kind === 'delete' || request.kind === 'group') workspace.selection.exitSelection();
+          if (request.kind === 'delete' || request.kind === 'group') exitSelection();
         }}
       />
     </I18nProvider>
@@ -154,11 +207,14 @@ function GroupMonitorContent({
   onToggleTheme,
   error,
   onRetry,
+  registryError,
+  onRetryRegistry,
   demo,
   loaded,
   groupId,
   groupOptions,
   onChangeGroup,
+  notice,
   children,
 }: {
   resolvedTheme: 'light' | 'dark';
@@ -167,6 +223,10 @@ function GroupMonitorContent({
   onToggleTheme: () => void;
   error: string | null;
   onRetry: () => void;
+  /** Registry load failure while no registry is available: shown instead of an endless spinner. */
+  registryError: string | null;
+  onRetryRegistry: () => void;
+  notice?: React.ReactNode;
   demo: boolean;
   loaded: boolean;
   groupId: string | null;
@@ -238,6 +298,8 @@ function GroupMonitorContent({
         </div>
       )}
 
+      {notice}
+
       {children ??
         (loaded ? (
           <div className="group-monitor-empty empty-state-card">
@@ -245,8 +307,18 @@ function GroupMonitorContent({
             <h2>{groupId && !known ? t('groupWindow.missingTitle') : t('groupWindow.emptyTitle')}</h2>
             <p>{groupId && !known ? t('groupWindow.missingBody', { group: groupId }) : t('groupWindow.emptyBody')}</p>
           </div>
+        ) : registryError ? (
+          <div className="group-monitor-empty empty-state-card is-error" role="alert">
+            <Icon name="warning" size={22} />
+            <h2>{t('groupWindow.registryErrorTitle')}</h2>
+            <p>{registryError}</p>
+            <button type="button" className="btn btn-primary btn-sm" onClick={onRetryRegistry}>
+              <Icon name="refresh" size={13} />
+              <span>{t('groupWindow.retry')}</span>
+            </button>
+          </div>
         ) : (
-          <div className="group-monitor-empty">
+          <div className="group-monitor-empty" role="status">
             <Icon name="refresh" size={18} className="is-spinning" />
             <span>{t('groupWindow.loading')}</span>
           </div>
