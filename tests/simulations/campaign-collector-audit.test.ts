@@ -115,6 +115,45 @@ describe('collector campaign audit regressions', () => {
     expect(cancel).not.toHaveBeenCalled();
   });
 
+  it('adopts the existing attempt when a duration edit omits the default launch mode after exit 0', async () => {
+    const registry = registryForRun();
+    registry.tasks[0]!.autoStart!.idleSeconds = 60;
+    registry.tasks[0]!.autoStart!.launch.mode = 'python_script';
+    const monitor = await monitorFor(registry);
+    let exitCode: number | null = null;
+    monitor.transport.getServerWait = async (task, hash) => waitResult(task, hash, 'started', exitCode);
+    const ensure = vi.fn();
+    const cancel = vi.fn();
+    monitor.transport.ensureServerWait = ensure;
+    monitor.transport.cancelServerWait = cancel;
+    const prepare = vi.fn<NonNullable<Transport['refreshServerWaitGuard']>>(async (previous, next, _signal, options) => {
+      expect(previous.task.autoStart!.launch.mode).toBe('python_script');
+      expect(next.task.autoStart!.idleSeconds).toBe(120);
+      expect(options).toMatchObject({ allowIdleReplacement: true, rearmFinished: false });
+      expect(monitor.transport.running).toBe(false);
+      return { ...waitResult(next.task, next.configHash, 'started', 0), guardAdopted: true, cancelToken };
+    });
+    monitor.transport.refreshServerWaitGuard = prepare;
+    monitor.transport.resolveServerWaitGuard = async (_previous, next) => ({
+      ...waitResult(next.task, next.configHash, 'started', 0), guardResolved: true, watcherNotNeeded: true,
+    });
+    await monitor.api.start();
+    expect((await observeProgress(monitor)).currentRun?.mainProcessKey).toEqual(processKey);
+    const draft = await monitor.api.getRegistry();
+    draft.tasks[0]!.autoStart!.idleSeconds = 120;
+    delete draft.tasks[0]!.autoStart!.launch.mode;
+    monitor.transport.running = false;
+    exitCode = 0;
+    const saved = await monitor.api.saveRegistry(draft);
+    expect(saved.tasks[0]!.autoStart).toMatchObject({ idleSeconds: 120, launch: { mode: 'python_script' } });
+    expect(prepare).toHaveBeenCalledOnce();
+    expect(await refresh(monitor)).toMatchObject({ lifecycle: 'completed', exitCode: 0 });
+    monitor.advance(120_000);
+    expect(await refresh(monitor)).toMatchObject({ lifecycle: 'completed', currentRun: { mainProcessKey: processKey }, exitCode: 0 });
+    expect(cancel).not.toHaveBeenCalled();
+    expect(ensure).not.toHaveBeenCalled();
+  });
+
   it.each([false, true])('leaves the old arm and preserves metadata when adoption is unavailable (legacy transport %s)', async legacy => {
     const registry = registryForRun();
     const monitor = await monitorFor(registry);
@@ -402,5 +441,94 @@ describe('collector campaign audit regressions', () => {
     await monitor.api.saveRegistry(draft);
     expect(await refresh(monitor)).toMatchObject({ lifecycle: 'completed', statusObservedAt: terminal.statusObservedAt,
       progress: terminal.progress, evidence: terminal.evidence, autoStart: { armId: refreshedArm, phase: 'started', remoteConfirmed: true } });
+  });
+
+  it.each(['failed', 'after starting'] as const)('consumes a new failed supervisor receipt first sampled %s', async ordering => {
+    const { monitor, terminal } = await createLogOnlyTerminal('completed', true);
+    let state: ServerWaitResult['state'] = 'waiting';
+    monitor.transport.getServerWait = async (task, hash) => {
+      if (state === 'waiting' || state === 'starting') return waitResult(task, hash, state);
+      return {
+        ...waitResult(task, hash, 'started', 1), state, startedAt: '2026-10-21T00:03:30.000Z',
+        ...(state === 'failed' ? { errorCode: 'MAX_RETRIES_EXCEEDED', retryCount: 3, maxRetries: 3 } : {}),
+      };
+    };
+    monitor.transport.ensureServerWait = vi.fn();
+    monitor.transport.refreshServerWaitGuard = async (_previous, next) => ({
+      ...waitResult(next.task, next.configHash, 'waiting'), guardReplaced: true, cancelToken,
+    });
+    monitor.transport.resolveServerWaitGuard = async (_previous, next) => ({
+      ...waitResult(next.task, next.configHash, 'waiting'), guardResolved: true, watcherAcknowledged: true,
+    });
+    const draft = await monitor.api.getRegistry();
+    draft.tasks[0]!.group = 'Campaign';
+    draft.tasks[0]!.autoStart!.armId = refreshedArm;
+    await monitor.api.saveRegistry(draft);
+    expect(await refresh(monitor)).toMatchObject({ lifecycle: 'completed', progress: terminal.progress });
+    if (ordering === 'after starting') {
+      state = 'starting';
+      expect(await refresh(monitor)).toMatchObject({ lifecycle: 'not_observed', progress: { current: null } });
+    }
+    monitor.advance(180_000);
+    state = ordering === 'failed' ? 'failed' : 'started';
+    for (let i = 0; i < 2; i++) {
+      expect(await refresh(monitor)).toMatchObject({
+        lifecycle: 'failed', currentRun: { mainProcessKey: processKey }, exitCode: 1,
+        progress: { current: null, global: { completedCount: null } },
+        autoStart: { remoteConfirmed: true, phase: state, exitCode: 1 },
+      });
+      expect(projectTaskGroups({ registry: await monitor.api.getRegistry(), snapshot: await monitor.api.getSnapshot() })
+        .groups[0]!.counts.completed).toBe(0);
+    }
+    await monitor.reopen();
+    expect(await refresh(monitor)).toMatchObject({ lifecycle: 'failed', exitCode: 1, progress: { current: null } });
+  });
+
+  it.each([false, true])('accepts a newer linked failure after an intermediate managed exit (later scan %s)', async laterScan => {
+    const registry = registryForRun();
+    registry.tasks[0]!.sources.push({ sourceId: 'status-a', kind: 'status_json', path: '/allowed/task-a/status.json' });
+    const monitor = await monitorFor(registry);
+    monitor.transport.running = false;
+    let managedExited = false;
+    let newerStatus = false;
+    const probe = monitor.transport.probeTask.bind(monitor.transport);
+    monitor.transport.probeTask = async task => {
+      const sample = await probe(task);
+      const raw = JSON.stringify({
+        taskId: task.taskId, hostId: task.hostId, hostBootId: 'boot-a', sequence: 5,
+        pid: newerStatus ? 44 : 42, startTicks: newerStatus ? '300' : '100', status: newerStatus ? 'failed' : 'completed',
+        step: newerStatus ? 9 : 100, target: 100, target_meaning: 'count',
+        updated_at: newerStatus ? '2026-10-21T00:04:00Z' : '2026-10-21T00:00:00Z',
+      });
+      sample.sources.push({
+        sourceId: 'status-a', observedAt: sample.observedAt, fileIdentity: { dev: '1', inode: '23' },
+        eofBytes: String(Buffer.byteLength(raw)), permission: 'readable', exists: true, statusValues: null,
+        statusRawContent: raw, heldByRegisteredProcess: null, errorCode: null, evidenceComplete: true, phase: null,
+      });
+      return sample;
+    };
+    monitor.transport.ensureServerWait = vi.fn();
+    monitor.transport.getServerWait = async (task, hash) => managedExited ? {
+      ...waitResult(task, hash, 'started', 0), pid: 43, startedAt: '2026-10-21T00:03:00.000Z',
+      processKey: { pid: 43, startTicks: '200', hostBootId: 'boot-a' },
+    } : waitResult(task, hash, 'waiting');
+    await monitor.api.start();
+    expect(await refresh(monitor)).toMatchObject({ lifecycle: 'completed', currentRun: { mainProcessKey: processKey } });
+    monitor.advance(360_000);
+    managedExited = true;
+    if (laterScan) {
+      expect(await refresh(monitor)).toMatchObject({ lifecycle: 'completed', exitCode: 0,
+        currentRun: { mainProcessKey: { pid: 43, startTicks: '200' } } });
+    }
+    newerStatus = true;
+    for (let i = 0; i < 2; i++) {
+      const projected = await refresh(monitor);
+      expect(projected).toMatchObject({
+        lifecycle: 'failed', statusObservedAt: '2026-10-21T00:04:00.000Z',
+        currentRun: { mainProcessKey: { pid: 44, startTicks: '300', hostBootId: 'boot-a' } },
+        progress: { current: 9 },
+      });
+      expect(projected.exitCode).toBeUndefined();
+    }
   });
 });

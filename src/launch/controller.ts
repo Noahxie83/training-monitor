@@ -109,10 +109,11 @@ export class AutoStartController {
     return areProcessKeysEqual(result.processKey, key) ? { exitCode: result.exitCode ?? null } : undefined;
   }
 
-  getConfirmedStartedAttempt(taskId: string): ServerWaitResult | undefined {
+  getConfirmedManagedAttempt(taskId: string): ServerWaitResult | undefined {
     const state = this.states.get(taskId);
     const result = state?.lastConfirmedResult;
-    return state?.status.remoteConfirmed === true && state.status.phase === 'started' && result?.state === 'started' &&
+    return state?.status.remoteConfirmed === true && result && state.status.phase === result.state &&
+      (result.state === 'started' || (result.state === 'failed' && Number.isSafeInteger(result.exitCode))) &&
       result.armId === state.status.armId && result.configHash === state.hash && !result.unconfirmed
       ? structuredClone(result) : undefined;
   }

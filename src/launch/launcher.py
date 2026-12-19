@@ -271,6 +271,15 @@ def _validate_env(value):
     return cleaned
 
 
+def _effective_launch_mode(launch):
+    mode = launch.get("mode")
+    if mode is not None:
+        return mode
+    if isinstance(launch.get("command"), list) and launch["command"]:
+        return "command"
+    return "python_module" if launch.get("moduleName") else "python_script"
+
+
 def _validate_request(request):
     if not isinstance(request, dict):
         raise _LaunchError("INVALID_REQUEST")
@@ -314,7 +323,7 @@ def _validate_request(request):
     if not isinstance(launch, dict):
         raise _LaunchError("INVALID_REQUEST")
 
-    mode = launch.get("mode") or "python_script"
+    mode = _effective_launch_mode(launch)
     if mode not in ("python_script", "python_module", "command"):
         raise _LaunchError("INVALID_REQUEST")
 
@@ -500,7 +509,7 @@ def _canonical_scope(request, probe):
     if not stat.S_ISDIR(cwd_info.st_mode) or not probe._path_in_scope(cwd, hosts, tasks):
         raise _LaunchError("CWD_PATH_INVALID")
 
-    mode = request["launch"].get("mode") or "python_script"
+    mode = _effective_launch_mode(request["launch"])
     script = None
     if mode == "python_script":
         canonical_entries = []
@@ -1270,7 +1279,7 @@ def _load_module_environment(modules, process_env):
 
 def _build_launch_argv_and_env(request, script):
     launch = request["launch"]
-    mode = launch.get("mode") or "python_script"
+    mode = _effective_launch_mode(launch)
     if mode == "python_script":
         argv = [launch["pythonPath"], "-u", script, *request["_arguments"]]
     elif mode == "python_module":

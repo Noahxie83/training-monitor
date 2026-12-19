@@ -220,6 +220,8 @@ export interface ServerWaitCancelScope {
   hostAllowedRoots?: string[];
   cancelToken?: string;
   requireIdle?: boolean;
+  /** A state-directory migration must retain any existing attempt unless explicitly rearmed. */
+  preserveAttempt?: boolean;
 }
 
 export interface ServerWaitCancelItem extends ServerWaitCancelScope {

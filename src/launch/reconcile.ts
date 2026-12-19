@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import type { HostRegistration, Registry, TaskRegistration } from '../shared/contracts';
+import type { AutoStartLaunchSpec, HostRegistration, Registry, TaskRegistration } from '../shared/contracts';
+import { effectiveLaunchMode, isWatcherWaitReason } from '../shared/auto-start';
 import { SERVER_WAIT_CANCEL_BATCH_LIMIT, type ServerWaitCancelItem, type ServerWaitCancelScope, type ServerWaitResult, type Transport } from '../transport/types';
 import { launchConfigHash } from './controller';
 
@@ -143,7 +144,7 @@ export async function resolveGuardTransfer(transport: Transport, item: PendingGu
     const result = await transport.resolveServerWaitGuard?.(item.previous, item.next, commit, signal, item);
     return !!result?.guardResolved && !result.unconfirmed && !result.restorePending && result.armId === item.next.task.autoStart?.armId &&
       result.configHash === item.next.configHash &&
-      (!!result.watcherAcknowledged && !result.errorCode || !!result.watcherNotNeeded && (!result.errorCode || result.errorCode === 'MAX_RETRIES_EXCEEDED'));
+      (!!result.watcherAcknowledged && isWatcherWaitReason(result.errorCode) || !!result.watcherNotNeeded && (!result.errorCode || result.errorCode === 'MAX_RETRIES_EXCEEDED'));
   } catch {
     return false;
   }
@@ -190,9 +191,25 @@ async function cancelHostWaits(
 
 type RegistryTransportProvider = (host: HostRegistration, registry: Registry) => Transport | Promise<Transport>;
 
+function effectiveLaunch(launch: AutoStartLaunchSpec) {
+  return {
+    ...launch,
+    mode: effectiveLaunchMode(launch),
+    pythonPath: launch.pythonPath,
+    entryPath: launch.entryPath,
+    moduleName: launch.moduleName || undefined,
+    command: launch.command?.length ? launch.command : undefined,
+    condaEnv: launch.condaEnv,
+    venvPath: launch.venvPath,
+    modules: launch.modules?.length ? launch.modules : undefined,
+    env: launch.env && Object.keys(launch.env).length ? launch.env : undefined,
+  };
+}
+
 function launchScope(host: HostRegistration, task: TaskRegistration) {
-  return { hostId: task.hostId, target: host.target, roots: host.allowedRoots, directories: task.allowedDirectories,
-    entries: task.entryPaths, sources: task.sources, launch: task.autoStart?.launch };
+  return { hostId: task.hostId, target: host.target, roots: host.allowedRoots, stateDir: host.stateDir,
+    directories: task.allowedDirectories, entries: task.entryPaths, sources: task.sources,
+    launch: task.autoStart && effectiveLaunch(task.autoStart.launch) };
 }
 
 function restoreLaunchScope(original: TaskRegistration, previous: TaskRegistration): TaskRegistration {
@@ -208,6 +225,7 @@ export async function cancelChangedServerWaits(
   options: CancelChangedServerWaitsOptions = {},
   guardRefreshIds: ReadonlySet<string> = new Set(),
   idleMigrationIds: ReadonlySet<string> = new Set(),
+  preserveAttemptIds: ReadonlySet<string> = new Set(),
 ): Promise<{
   pendingCancels: PendingRemoteCancel[];
   restores: ServerWaitRestore[];
@@ -240,6 +258,7 @@ export async function cancelChangedServerWaits(
         task: structuredClone(oldTask), queuedAt: nowIso, cancelToken: randomUUID(), targetRevision: current.revision + 1,
         ...(oldHost.stateDir ? { stateDir: oldHost.stateDir } : {}), hostAllowedRoots: [...oldHost.allowedRoots],
         ...(idleMigrationIds.has(oldTask.taskId) ? { requireIdle: true } : {}),
+        ...(preserveAttemptIds.has(oldTask.taskId) ? { preserveAttempt: true } : {}),
       });
       changedByHost.set(oldHost, changed);
     }
@@ -278,7 +297,7 @@ export async function cancelChangedServerWaits(
       }
       const ownsCancellation = result?.state === 'cancelled' && result.cancelToken === item.cancelToken;
       const confirmed = isConfirmed(result, item.armId, item.configHash, item.cancelToken) &&
-        (!item.requireIdle || ownsCancellation || result?.state === 'started');
+        (!item.requireIdle || ownsCancellation || (!item.preserveAttempt && result?.state === 'started'));
       if (!confirmed) pending.push(item);
       if (attempted.has(item.taskId) && (!confirmed || ownsCancellation)) restores.push(item);
       else discard.push(item);
@@ -343,27 +362,34 @@ export async function reconcileServerWaitsForRegistryChange(
   const guardIds = new Set<string>();
   const renewals: { host: HostRegistration; item: PendingGuardTransfer; index: number }[] = [];
   const migrations = new Map<string, { index: number; previous: TaskRegistration; configHash: string }>();
+  const preserveAttempts = new Set<string>();
   const tasks = [...next.tasks];
   const oldTasks = new Map(current.tasks.map(task => [task.taskId, task]));
   const oldHosts = new Map(current.hosts.map(host => [host.hostId, host]));
   const nextHosts = new Map(next.hosts.map(host => [host.hostId, host]));
-  for (const [index, original] of tasks.entries()) {
-    const nextHost = nextHosts.get(original.hostId);
-    const old = oldTasks.get(original.taskId);
+  for (const [index, candidate] of tasks.entries()) {
+    const nextHost = nextHosts.get(candidate.hostId);
+    const old = oldTasks.get(candidate.taskId);
     const host = old && oldHosts.get(old.hostId);
+    // Preserve the registered launch spec when an editor only adds or removes
+    // its effective defaults. Policy changes can then adopt the same attempt.
+    const original = old?.autoStart && candidate.autoStart &&
+      isDeepStrictEqual(effectiveLaunch(old.autoStart.launch), effectiveLaunch(candidate.autoStart.launch))
+      ? { ...candidate, autoStart: { ...candidate.autoStart, launch: old.autoStart.launch } } : candidate;
+    tasks[index] = original;
     const explicitRefresh = requestedGuards.has(original.taskId);
     const oldActive = !!old?.enabled && !!host?.enabled && host.target.kind === 'ssh' && isServerWaitTask(old);
     const replacingPolicy = oldActive && !isDeepStrictEqual(old?.autoStart, original.autoStart);
     if (oldActive && old?.autoStart && host && original.enabled && nextHost?.enabled &&
         nextHost.target.kind === 'ssh' && isServerWaitTask(original)) {
-      const scopeChanged = !isDeepStrictEqual(launchScope(host, old), launchScope(nextHost, original)) ||
-        ((explicitRefresh || replacingPolicy) && host.stateDir !== nextHost.stateDir);
+      const scopeChanged = !isDeepStrictEqual(launchScope(host, old), launchScope(nextHost, original));
       if (scopeChanged) {
         const configHash = launchConfigHash(host, old);
         if (explicitRefresh) {
           // Explicit adoption cannot change the running attempt's launch scope.
           const skipped = restoreLaunchScope(original, old);
           const skippedHost = nextHosts.get(skipped.hostId);
+          if (skippedHost && host.stateDir !== skippedHost.stateDir) throw new Error('STATE_DIR_MIGRATION_UNAVAILABLE');
           if (!skippedHost || launchConfigHash(skippedHost, skipped) !== configHash) throw new Error('INVALID_GUARD_REFRESH_SCOPE');
           guardIds.add(original.taskId);
           tasks[index] = skipped;
@@ -374,6 +400,11 @@ export async function reconcileServerWaitsForRegistryChange(
             ? { ...original, autoStart: { ...original.autoStart!, armId: randomUUID() } }
             : original;
           migrations.set(original.taskId, { index, previous: old, configHash });
+          if (host.stateDir !== nextHost.stateDir) {
+            const explicitlyRearmed = original.autoStart!.armId !== old.autoStart.armId &&
+              isDeepStrictEqual({ ...original.autoStart, armId: old.autoStart.armId }, old.autoStart);
+            if (!explicitlyRearmed) preserveAttempts.add(original.taskId);
+          }
         }
         continue;
       }
@@ -402,7 +433,7 @@ export async function reconcileServerWaitsForRegistryChange(
     } });
   }
   const cancellations = await cancelChangedServerWaits(current, { ...next, tasks }, transportProvider, signal, options, guardIds,
-    new Set(migrations.keys()));
+    new Set(migrations.keys()), preserveAttempts);
   const attempted: { transport: Transport; item: PendingGuardTransfer }[] = [];
   const restoreCancelledWaits = async (): Promise<ReconcileFailures> => {
     const [unresolvedRestores, transfers] = await Promise.all([
@@ -426,6 +457,7 @@ export async function reconcileServerWaitsForRegistryChange(
       const migration = migrations.get(taskId)!;
       const skipped = restoreLaunchScope(tasks[migration.index]!, migration.previous);
       const skippedHost = nextHosts.get(skipped.hostId);
+      if (skippedHost && oldHosts.get(skipped.hostId)?.stateDir !== skippedHost.stateDir) throw new Error('STATE_DIR_MIGRATION_UNAVAILABLE');
       if (!skippedHost || launchConfigHash(skippedHost, skipped) !== migration.configHash) throw new Error('GUARD_REFRESH_UNAVAILABLE');
       tasks[migration.index] = skipped;
     }

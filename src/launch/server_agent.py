@@ -59,6 +59,8 @@ _TERMINAL_STATES = {"started", "failed", "cancelled"}
 _ALL_STATES = _ACTIVE_STATES | _TERMINAL_STATES | {"missing"}
 _WATCHER_REPAIR_CODES = {"SERVER_WAITER_LOST", "SERVER_WAITER_START_FAILED", "SERVER_WAITER_REPAIR_PENDING"}
 _WATCHER_FAILURE_CODES = _WATCHER_REPAIR_CODES | {"SERVER_WAITER_REPAIR_EXHAUSTED", "RUNTIME_DIRECTORY_INVALID", "TMUX_UNAVAILABLE"}
+_WATCHER_WAIT_REASONS = {None, "GPU_SHARING_WAITING", "GPU_FREE_MEMORY_LOW", "GPU_UNAVAILABLE",
+                        "TASK_ALREADY_RUNNING", "DISK_SPACE_LOW", "STATE_DISK_SPACE_LOW"}
 _UNFENCED = object()
 
 
@@ -450,6 +452,10 @@ def _validate_manager_request(request):
         if type(require_idle) is not bool:
             raise _AgentError("INVALID_REQUEST")
         common["requireIdle"] = require_idle
+        preserve_attempt = request.get("preserveAttempt", False)
+        if type(preserve_attempt) is not bool or (preserve_attempt and not require_idle):
+            raise _AgentError("INVALID_REQUEST")
+        common["preserveAttempt"] = preserve_attempt
     if operation in {"ensure_server_wait", "refresh_server_wait_guard"} or common.get("requireIdle"):
         idle_seconds = request.get("idleSeconds")
         if type(idle_seconds) is not int or not 1 <= idle_seconds <= 86400:
@@ -598,6 +604,7 @@ def _validate_launch_request(launcher, common, *, require_launchable=True):
     except Exception as exc:
         raise _AgentError("LAUNCH_REQUEST_INVALID") from exc
     normalized_request = copy.deepcopy(launch_request)
+    normalized_request["launch"]["mode"] = normalized["launch"]["mode"]
     normalized_request.update({
         "armId": common["armId"],
         "taskId": common["taskId"],
@@ -1506,7 +1513,7 @@ def _ensure_watcher_acknowledgment(record, status, *, observed_alive=False):
     if status.get("unconfirmed"):
         return status
     if _guard_needs_watcher(record):
-        if observed_alive and not status.get("errorCode") and status["state"] in _ACTIVE_STATES | {"started"}:
+        if observed_alive and status.get("errorCode") in _WATCHER_WAIT_REASONS and status["state"] in _ACTIVE_STATES | {"started"}:
             return {**status, "watcherAcknowledged": True}
     elif status["state"] in {"started", "failed"} and status.get("errorCode") in {None, "MAX_RETRIES_EXCEEDED"}:
         return {**status, "watcherNotNeeded": True}
@@ -2477,10 +2484,17 @@ def _idle_scope_migration_allowed(common, record, missing, state_root, launcher,
         if _other_active_arm(common, {record["jobKey"]}, state_root, launcher, deadline):
             return False
         if not missing and record["state"] != "cancelled" and record["launchRequest"]:
+            if record.get("errorCode") in {"LAUNCH_OUTCOME_AMBIGUOUS", "WAITER_RECONCILIATION_REQUIRED"}:
+                return False
             outcome = _reconcile_saved_attempt(record, state_root, launcher)
             if outcome in {"ambiguous", "config_mismatch"} or (record["state"] == "starting" and outcome == "absent"):
                 return False
+            if common.get("preserveAttempt") and (outcome != "absent" or record.get("retryCount", 0)
+                                                   or record.get("previousStartedAt")):
+                return False
         if _has_started(record):
+            if common.get("preserveAttempt"):
+                return False
             attempt = _guard_attempt(record, state_root, launcher)
             if attempt is None or attempt[0] != "exited":
                 return False

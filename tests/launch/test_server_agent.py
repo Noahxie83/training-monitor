@@ -1291,6 +1291,35 @@ class ServerAgentTests(unittest.TestCase):
     def test_guard_refresh_does_not_launch_after_successful_exit(self):
         self.verify_transferred_exit(retry_on_exit=True, retry_count=0, exit_code=0, expected_retry=False)
 
+    def test_duration_edit_adopts_an_attempt_that_exited_before_prepare(self):
+        original = self.guarded_record()
+        self.write_exit(original, 0)
+        request = self.guard_request(rearmFinished=False)
+        request["idleSeconds"] = 120
+        request["launchRequest"]["launch"].pop("mode", None)
+        state_root = str(self.job_path().parent)
+        new_key = agent._job_key(original["taskId"], request["armId"])
+        self.new_session.reset_mock()
+        with mock.patch.object(agent, "_probe_process_identity", return_value="missing"), \
+             mock.patch.object(launcher, "launch_task") as launch:
+            adopted = agent.refresh_server_wait_guard(request, launcher)
+            self.assertTrue(adopted["guardAdopted"])
+            self.assertEqual(adopted["exitCode"], 0)
+            resolved = agent.resolve_server_wait_guard(self.guard_resolution(request, True), agent._lightweight_launcher())
+            self.assertTrue(resolved["watcherNotNeeded"])
+            replacement = self.transferred_record(request)
+            self.assertEqual(replacement["attemptArmId"], original["attemptArmId"])
+            self.assertEqual(replacement["attemptConfigHash"], original["configHash"])
+            self.assertEqual(replacement["requiredIdleSeconds"], 120)
+            self.assertTrue(replacement["retryFinished"])
+            idle = agent._new_idle_state()
+            idle["idleSince"]["GPU-free"] = 0.0
+            with mock.patch.object(agent, "_monotonic", return_value=120.0):
+                self.assertFalse(agent._worker_iteration(original["jobKey"], state_root, launcher, idle))
+                self.assertFalse(agent._worker_iteration(new_key, state_root, launcher, idle))
+            launch.assert_not_called()
+        self.new_session.assert_not_called()
+
     def test_guard_refresh_with_no_verifiable_live_attempt_leaves_the_existing_guard(self):
         record, _status = self.retry_record()
         record["launchRequest"]["useSupervisor"] = True
@@ -1440,6 +1469,44 @@ class ServerAgentTests(unittest.TestCase):
             owned = agent.ensure_server_wait(ensure, launcher, worker_source=b"worker-source")
             self.assertTrue(owned["watcherAcknowledged"])
 
+    def test_guard_replacement_acknowledges_a_watcher_waiting_for_a_shared_gpu_slot(self):
+        request = self.guard_request()
+        request["launchRequest"].update(useLocalLocks=True, minFreeMemoryMiB=500,
+                                        gpuSharing={"groupId": "group", "maxDevices": 1, "maxWorkersPerDevice": 2})
+        with mock.patch.object(launcher, "_scan_for_registered_process", return_value=None):
+            self.assertTrue(agent.refresh_server_wait_guard(request, launcher)["guardReplaced"])
+        resolution = self.guard_resolution(request, True)
+        self.assertTrue(agent.resolve_server_wait_guard(resolution, agent._lightweight_launcher())["restorePending"])
+        ensure = self.replacement_ensure(request)
+        self.session_exists.return_value = "missing"
+
+        def claim(_exe, _uid, _name, _script, key, state_root, **options):
+            self.assertTrue(agent._claim_worker(key, state_root, launcher, options["generation"]))
+            fake_probe = types.SimpleNamespace(
+                _query_linux_gpu=lambda **_: {"status": "ok", "csv": "0, GPU-one, 0, 0, 24576, 24576"},
+                _canonical_task_roots=lambda h, t: (h, t),
+            )
+            with mock.patch.object(launcher, "_probe", return_value=fake_probe), \
+                 mock.patch.object(launcher, "_scan_for_registered_process", return_value=None), \
+                 mock.patch.object(launcher, "_gpu_lock_directories", return_value=(state_root,)), \
+                 mock.patch.object(launcher, "_sharing_candidate_allowed", return_value=False):
+                self.assertTrue(agent._worker_iteration(key, state_root, launcher, agent._new_idle_state(),
+                                                        generation=options["generation"]))
+
+        with mock.patch.object(agent, "_new_session", side_effect=claim), \
+             mock.patch.object(agent, "_probe_lifetime_lock", return_value="alive"), \
+             mock.patch.object(agent, "_probe_process_identity", return_value="alive"), \
+             mock.patch.object(agent, "_observe_waiter", return_value=("missing", None, None)):
+            first = agent.ensure_server_wait(ensure, launcher, worker_source=b"worker-source")
+        self.assertEqual(first["state"], "waiting")
+        self.assertEqual(first["errorCode"], "GPU_SHARING_WAITING")
+        self.assertTrue(first["watcherAcknowledged"])
+        with mock.patch.object(agent, "_probe_lifetime_lock", return_value="alive"), \
+             mock.patch.object(agent, "_probe_process_identity", return_value="alive"):
+            subsequent = agent.ensure_server_wait(ensure, launcher, worker_source=b"worker-source")
+            self.assertEqual(subsequent["errorCode"], "GPU_SHARING_WAITING")
+            self.assertTrue(subsequent["watcherAcknowledged"])
+
     def verify_guard_resolution_watcher_failure(self, *, commit, permanent):
         original = self.guarded_record()
         request = self.guard_request()
@@ -1545,6 +1612,47 @@ class ServerAgentTests(unittest.TestCase):
         self.assertEqual(cancelled["cancelToken"], request["cancelToken"])
         self.assertEqual(cancelled["state"], "cancelled")
 
+    def test_state_directory_migration_preserves_live_and_completed_attempts(self):
+        original = self.guarded_record()
+        state_root = str(self.job_path().parent)
+        request = {**self.ensure_request(retryOnExit=True), "op": "cancel_server_wait", "requireIdle": True,
+                   "preserveAttempt": True, "stateDir": state_root, "cancelToken": str(uuid.uuid4())}
+        request["launchRequest"]["useSupervisor"] = True
+        with mock.patch.object(launcher, "_state_directory", return_value=state_root), \
+             mock.patch.object(agent, "_probe_process_identity", return_value="alive"), \
+             mock.patch.object(launcher, "_scan_for_registered_process", return_value=None):
+            refused = agent.cancel_server_wait(request, launcher)
+        self.assertEqual(refused["errorCode"], "GUARD_REFRESH_UNAVAILABLE")
+        self.assertEqual(self.read_job(), original)
+
+        self.write_exit(original, 0)
+        with mock.patch.object(launcher, "_state_directory", return_value=state_root), \
+             mock.patch.object(agent, "_probe_process_identity", return_value="missing"), \
+             mock.patch.object(launcher, "_scan_for_registered_process", return_value=None), \
+             mock.patch.object(launcher, "launch_task") as launch:
+            refused = agent.cancel_server_wait(request, launcher)
+            self.assertEqual(refused["errorCode"], "GUARD_REFRESH_UNAVAILABLE")
+            self.assertEqual(self.read_job(), original)
+            idle = agent._new_idle_state()
+            idle["idleSince"]["GPU-free"] = 0.0
+            with mock.patch.object(agent, "_monotonic", return_value=60.0):
+                self.assertFalse(agent._worker_iteration(original["jobKey"], state_root, launcher, idle))
+            launch.assert_not_called()
+        self.assertEqual(self.read_job()["exitCode"], 0)
+        self.assertTrue(self.read_job()["retryFinished"])
+
+    def test_state_directory_migration_can_cancel_a_wait_with_no_attempt(self):
+        original, _ = self.retry_record(started=False)
+        state_root = str(self.job_path().parent)
+        request = {**self.ensure_request(retryOnExit=True), "op": "cancel_server_wait", "requireIdle": True,
+                   "preserveAttempt": True, "stateDir": state_root, "cancelToken": str(uuid.uuid4())}
+        with mock.patch.object(launcher, "_state_directory", return_value=state_root), \
+             mock.patch.object(launcher, "_scan_for_registered_process", return_value=None):
+            cancelled = agent.cancel_server_wait(request, launcher)
+        self.assertEqual(cancelled["cancelToken"], request["cancelToken"])
+        self.assertEqual(cancelled["state"], "cancelled")
+        self.assertEqual(self.read_job()["attemptArmId"], original["attemptArmId"])
+
     def test_idle_scope_migration_can_replace_an_entry_that_no_longer_exists(self):
         agent.ensure_server_wait(self.ensure_request(), launcher, worker_source=b"worker-source")
         self.script.unlink()
@@ -1555,6 +1663,24 @@ class ServerAgentTests(unittest.TestCase):
         scan.assert_called_once()
         self.assertEqual(cancelled["cancelToken"], request["cancelToken"])
         self.assertEqual(cancelled["state"], "cancelled")
+
+    def test_idle_scope_migration_accepts_inferred_command_and_module_modes(self):
+        for mode, fields in (("command", {"command": ["python3", "train.py"]}),
+                             ("python_module", {"pythonPath": "/usr/bin/python3", "moduleName": "train"})):
+            with self.subTest(mode=mode):
+                self.arm = str(uuid.uuid4())
+                request = {**self.ensure_request(), "op": "cancel_server_wait", "requireIdle": True,
+                           "cancelToken": str(uuid.uuid4())}
+                request["launchRequest"]["launch"] = {
+                    "cwd": str(self.task), "arguments": "", "logSourceId": "stdout", **fields,
+                }
+                common = agent._validate_manager_request(request)
+                normalized = agent._validate_launch_request(launcher, common, require_launchable=False)
+                self.assertEqual(normalized["launch"]["mode"], mode)
+                with mock.patch.object(launcher, "_scan_for_registered_process", return_value=None):
+                    cancelled = agent.cancel_server_wait(request, launcher)
+                self.assertEqual(cancelled["state"], "cancelled")
+                self.assertEqual(cancelled["cancelToken"], request["cancelToken"])
 
     def test_guard_abort_of_missing_wait_does_not_authorize_fresh_replacement(self):
         self.job_path().parent.mkdir(mode=0o700)

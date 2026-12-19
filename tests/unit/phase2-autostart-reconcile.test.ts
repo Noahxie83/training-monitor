@@ -476,6 +476,117 @@ describe('registry cancellation recovery', () => {
       } }]);
     } finally { await test.close(); }
   });
+
+  it.each([false, true])('clears a covered GPU-sharing guard and allows disabling it (force local %s)', async forceLocal => {
+    const registry = makeRegistry();
+    const host = registry.hosts[0]!;
+    const task = registry.tasks[0]!;
+    task.autoStart!.gpuDeviceIds = [];
+    task.autoStart!.requiredGpuCount = 1;
+    task.autoStart!.minFreeMemoryMiB = 4096;
+    task.autoStart!.gpuSharing = { groupId: 'campaign', maxDevices: 1, maxWorkersPerDevice: 2 };
+    let watcherReady = false;
+    const waiting = (task: Registry['tasks'][number], hash: string): ServerWaitResult => ({
+      ...waitReply(task, hash, 'waiting'), errorCode: 'GPU_SHARING_WAITING',
+    });
+    const cancel = vi.fn<NonNullable<Transport['cancelServerWait']>>(async (task, hash, _signal, scope) => ({
+      ...waitReply(task, hash, 'cancelled'), cancelToken: scope!.cancelToken,
+    }));
+    const test = await reconcileMonitor(registry, new Map([[host.hostId, {
+      cancelServerWait: cancel,
+      getServerWait: async (task, hash) => waiting(task, hash),
+      ensureServerWait: vi.fn(),
+      refreshServerWaitGuard: async (_previous, next) => ({
+        ...waitReply(next.task, next.configHash, 'waiting'), guardReplaced: true, cancelToken: 'e27ea4ca-bea1-4d99-9bc2-46f3fb5df3df',
+      }),
+      resolveServerWaitGuard: async (_previous, next) => ({
+        ...waiting(next.task, next.configHash), guardResolved: true,
+        ...(watcherReady ? { watcherAcknowledged: true } : { restorePending: true, unconfirmed: true }),
+      }),
+    }]]), true);
+    try {
+      const draft = await test.api.getRegistry();
+      draft.tasks[0]!.autoStart!.armId = '22222222-2222-4222-8222-222222222222';
+      await expect(test.api.saveRegistry(draft)).rejects.toMatchObject({
+        code: 'GUARD_TRANSFER_UNRESOLVED', errorParams: { committed: true },
+      });
+      expect(await test.store.getWaitIntents!()).toHaveLength(1);
+      await test.reopen();
+      watcherReady = true;
+      await test.api.requestRefresh({});
+      expect(await test.store.getWaitIntents!()).toEqual([]);
+      expect((await test.api.getSnapshot()).tasks[0]?.autoStart).toMatchObject({
+        phase: 'waiting', remoteConfirmed: true, errorCode: 'GPU_SHARING_WAITING',
+      });
+      const disabled = await test.api.getRegistry();
+      disabled.tasks[0]!.autoStart!.enabled = false;
+      const saved = await test.api.saveRegistry(disabled, { forceLocal });
+      expect(saved.tasks[0]!.autoStart!.enabled).toBe(false);
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(await test.store.getWaitIntents!()).toEqual([]);
+      expect(await test.store.getPendingRemoteCancels!(host.hostId)).toEqual([]);
+    } finally { await test.close(); }
+  });
+
+  it.each([false, true])('checks every affected arm in the original state directory before saving the host (live %s)', async live => {
+    const registry = makeRegistry();
+    const host = registry.hosts[0]!;
+    const task = registry.tasks[0]!;
+    const hash = launchConfigHash(host, task);
+    registry.tasks.push({
+      ...structuredClone(task), taskId: 'idle-task', sources: [{ ...task.sources[0]!, sourceId: 'idle-log' }],
+      autoStart: { ...task.autoStart!, launch: { ...task.autoStart!.launch, logSourceId: 'idle-log' } },
+    });
+    const oldHashes = new Map(registry.tasks.map(task => [task.taskId, launchConfigHash(host, task)]));
+    let exitCode: number | null = null;
+    const getServerWait: NonNullable<Transport['getServerWait']> = async (registered, currentHash) =>
+      oldHashes.get(registered.taskId) !== currentHash ? waitReply(registered, currentHash, 'missing')
+        : live && registered.taskId === task.taskId ? { ...waitReply(registered, currentHash, 'started'),
+          pid: 42, startedAt: '2026-11-25T23:59:00Z', exitCode, processKey: { pid: 42, startTicks: '123', hostBootId: 'boot' } }
+        : waitReply(registered, currentHash, 'waiting');
+    const cancel = vi.fn<NonNullable<Transport['cancelServerWaits']>>(async items => new Map(items.map(item => {
+      expect(item).toMatchObject({ configHash: oldHashes.get(item.task.taskId), stateDir: host.stateDir,
+        requireIdle: true, preserveAttempt: true, cancelToken: expect.any(String) });
+      return [item.task.taskId, live && item.task.taskId === task.taskId
+        ? { ...waitReply(item.task, item.configHash, 'blocked'), errorCode: 'GUARD_REFRESH_UNAVAILABLE' }
+        : { ...waitReply(item.task, item.configHash, 'cancelled'), cancelToken: item.cancelToken }];
+    })));
+    const restore = vi.fn<NonNullable<Transport['restoreServerWait']>>(async (registered, oldHash) => ({
+      ...waitReply(registered, oldHash, 'waiting'), restoreAcknowledged: true,
+    }));
+    const ensure = vi.fn<NonNullable<Transport['ensureServerWait']>>(async (registered, newHash) => waitReply(registered, newHash, 'waiting'));
+    const test = await reconcileMonitor(registry, new Map([[host.hostId, {
+      getServerWait, cancelServerWaits: cancel, restoreServerWait: restore, ensureServerWait: ensure,
+    }]]), true);
+    try {
+      await test.api.requestRefresh({});
+      if (live) expect((await test.api.getSnapshot()).tasks.find(item => item.taskId === task.taskId)?.autoStart)
+        .toMatchObject({ pid: 42, phase: 'started', remoteConfirmed: true });
+      const draft = await test.api.getRegistry();
+      draft.hosts[0]!.stateDir = '/var/lib/new-state';
+      const save = test.api.saveRegistry(draft, { forceLocal: true });
+      if (live) {
+        await expect(save).rejects.toThrow('STATE_DIR_MIGRATION_UNAVAILABLE');
+        const saved = await test.api.getRegistry();
+        expect(saved.hosts[0]!.stateDir).toBe(host.stateDir);
+        expect(launchConfigHash(saved.hosts[0]!, saved.tasks[0]!)).toBe(hash);
+        expect(restore).toHaveBeenCalledOnce();
+        expect(restore.mock.calls[0]![0].taskId).toBe('idle-task');
+        exitCode = 0;
+        await test.api.requestRefresh({});
+        expect(ensure).not.toHaveBeenCalled();
+      } else {
+        const saved = await save;
+        expect(saved.hosts[0]!.stateDir).toBe(draft.hosts[0]!.stateDir);
+        for (const item of saved.tasks) expect(item.autoStart!.armId).not.toBe(task.autoStart!.armId);
+        await test.api.requestRefresh({});
+        expect(ensure).toHaveBeenCalledTimes(2);
+      }
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(cancel.mock.calls[0]![0]).toHaveLength(2);
+      expect(await test.store.getWaitIntents!()).toEqual([]);
+    } finally { await test.close(); }
+  });
 });
 
 describe('Phase 2 auto-start passthrough, controller error surfacing, and offline reconcile', () => {
@@ -608,7 +719,7 @@ describe('Phase 2 auto-start passthrough, controller error surfacing, and offlin
   });
 });
 
-it('keeps forced remote cancels in SQLite across monitor restarts and flushes after reconnect', async () => {
+it('refuses an offline state-directory migration and still flushes legacy committed cancellations on reconnect', async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'monitor-reconcile-'));
   const clock = () => Date.parse('2026-11-26T00:00:00Z');
   const original = makeRegistry();
@@ -633,8 +744,25 @@ it('keeps forced remote cancels in SQLite across monitor restarts and flushes af
     try {
       const next = structuredClone(registry);
       next.hosts[0]!.stateDir = '/home/user/new-state';
-      await offline.api.saveRegistry(next, { forceLocal: true });
+      await expect(offline.api.saveRegistry(next, { forceLocal: true })).rejects.toMatchObject({
+        code: 'GUARD_TRANSFER_ABORTED', errorParams: { committed: false },
+      });
       expect(pausedProbe).not.toHaveBeenCalled();
+      expect(await offline.api.getRegistry()).toEqual(original);
+      expect(await offline.store.getPendingRemoteCancels!('h-ssh')).toEqual([]);
+      const [intent] = await offline.store.getWaitIntents!('h-ssh');
+      expect(intent).toMatchObject({ kind: 'restore', item: { requireIdle: true, preserveAttempt: true } });
+
+      // Earlier releases allowed a state-directory-only edit to be saved
+      // offline. Preserve reconnect support for their committed queue entries.
+      await offline.store.deleteWaitIntent!(intent!);
+      registry = { ...next, revision: original.revision + 1 };
+      await offline.store.enqueueRemoteCancel!({
+        hostId: original.hosts[0]!.hostId, taskId: original.tasks[0]!.taskId, task: original.tasks[0]!,
+        armId: original.tasks[0]!.autoStart!.armId, configHash: launchConfigHash(original.hosts[0]!, original.tasks[0]!),
+        stateDir: original.hosts[0]!.stateDir, hostAllowedRoots: original.hosts[0]!.allowedRoots,
+        queuedAt: new Date(clock()).toISOString(), targetRevision: registry.revision,
+      });
       expect(await offline.store.getPendingRemoteCancels!('h-ssh')).toMatchObject([
         { stateDir: '/var/lib/tm-state', configHash: launchConfigHash(original.hosts[0]!, original.tasks[0]!) },
       ]);

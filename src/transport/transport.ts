@@ -16,7 +16,7 @@ import type {
   TaskRegistration,
 } from '../shared/contracts';
 import { launchConfigHash } from '../launch/controller';
-import { validateAutoStartConfig } from '../shared/auto-start';
+import { effectiveLaunchMode, isWatcherWaitReason, validateAutoStartConfig } from '../shared/auto-start';
 import type { ReadReply, SourceObservation } from '../logs/types';
 import type { RotationCatalogLoad } from '../registry/rotation-catalog';
 import { commandSpecFor, stoppedWslListArgs } from './commands';
@@ -1231,7 +1231,7 @@ export function createTransport(context: TransportHostContext, options: CreateTr
         ...(stateDir ? { stateDir } : {}),
         entryPaths: launchTask.entryPaths,
         sources: launchTask.sources,
-        launch: launchConfig.launch,
+        launch: { ...launchConfig.launch, mode: effectiveLaunchMode(launchConfig.launch) },
         gpuDevices: [],
         ...(launchConfig.gpuDeviceIds?.length ? { gpuDeviceIds: launchConfig.gpuDeviceIds } : {}),
         ...(launchConfig.gpuExcludeIds?.length ? { gpuExcludeIds: launchConfig.gpuExcludeIds } : {}),
@@ -1284,6 +1284,7 @@ export function createTransport(context: TransportHostContext, options: CreateTr
       if (op === 'cancel_server_wait') {
         if (originalScope?.cancelToken) req.cancelToken = originalScope.cancelToken;
         if (originalScope?.requireIdle) req.requireIdle = true;
+        if (originalScope?.preserveAttempt) req.preserveAttempt = true;
       }
       const transfer = mutation && 'next' in mutation ? mutation : undefined;
       const launchTask = transfer?.next.task ?? registered;
@@ -1346,7 +1347,7 @@ export function createTransport(context: TransportHostContext, options: CreateTr
     const header = { version: PROTOCOL_VERSION, requestId: randomUUID(), sourceId: null };
     const requests = new Map<string, Record<string, unknown> & { taskId: string; armId: string; configHash: string }>();
     for (const item of items) {
-      const { task, configHash, cancelToken, requireIdle } = item;
+      const { task, configHash, cancelToken, requireIdle, preserveAttempt } = item;
       try {
         const { config, scopes, stateDir } = serverWaitTarget('cancel_server_wait', host, task, registrations.get(task.taskId), configHash, item);
         requests.set(task.taskId, {
@@ -1354,6 +1355,7 @@ export function createTransport(context: TransportHostContext, options: CreateTr
           ...scopes, ...(stateDir ? { stateDir } : {}),
           ...(cancelToken ? { cancelToken } : {}),
           ...(requireIdle ? { requireIdle: true, ...waitLaunchFields(task, scopes, stateDir, header.requestId, config.armId, configHash) } : {}),
+          ...(preserveAttempt ? { preserveAttempt: true } : {}),
         });
       } catch {
         // Reconciliation treats tasks omitted from the result map as unconfirmed.
@@ -1573,12 +1575,12 @@ export function createTransport(context: TransportHostContext, options: CreateTr
         if (!registered || registered.autoStart?.armId !== item.task.autoStart?.armId ||
             launchConfigHash(host, registered) !== item.configHash) return unresolved();
         const repair = await serverWait('ensure_server_wait', registered, item.configHash, signal, undefined, undefined, true);
-        const watching = repair.watcherAcknowledged && !repair.errorCode && ['waiting', 'countdown', 'blocked', 'starting', 'started'].includes(repair.state);
+        const watching = repair.watcherAcknowledged && isWatcherWaitReason(repair.errorCode) && ['waiting', 'countdown', 'blocked', 'starting', 'started'].includes(repair.state);
         const terminal = repair.watcherNotNeeded && ['started', 'failed'].includes(repair.state) &&
           (!repair.errorCode || repair.errorCode === 'MAX_RETRIES_EXCEEDED');
         if (repair.unconfirmed || (!watching && !terminal)) return unresolved(repair);
         const { restorePending: _pending, ...resolved } = base;
-        return { ...resolved, guardResolved: true, errorCode: repair.errorCode,
+        return { ...resolved, guardResolved: true, errorCode: repair.errorCode, errorParams: repair.errorParams, message: repair.message,
           ...(watching ? { watcherAcknowledged: true } : { watcherNotNeeded: true }) };
       } catch {
         return unresolved();
@@ -1848,7 +1850,7 @@ export function createTransport(context: TransportHostContext, options: CreateTr
         useLocalLocks: true,
         entryPaths: registered.entryPaths,
         sources: registered.sources,
-        launch: config.launch,
+        launch: { ...config.launch, mode: effectiveLaunchMode(config.launch) },
         gpuDevices,
         maxUtilizationPercent: config.maxUtilizationPercent,
         maxMemoryMiB: config.maxMemoryMiB,

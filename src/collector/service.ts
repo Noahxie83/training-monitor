@@ -32,6 +32,7 @@ import type {
   JobControlResult,
   LogEvent,
   LogSourceSnapshot,
+  ManagedAttemptIdentity,
   MetricSeriesResponse,
   Preferences,
   PreferencesPatch,
@@ -122,24 +123,45 @@ function guardTargetMatches(registry: Registry, item: PendingGuardTransfer, repl
   return targetsEnabledServerWait(registry, item.hostId, item.taskId, target.task.autoStart!.armId, target.configHash);
 }
 
-function distinctStartedAttempt(task: TaskRegistration, host: HostRegistration | undefined, prior: TaskSnapshot | null,
-  receipt: ServerWaitResult | undefined, observedAt: string) {
-  if (!task.enabled || !task.autoStart?.enabled || !host?.enabled || !prior ||
-      (prior.lifecycle !== 'completed' && prior.lifecycle !== 'failed') || !receipt ||
+function managedAttemptIdentity(task: TaskRegistration, host: HostRegistration | undefined,
+  receipt: ServerWaitResult | undefined, observedAt: string): (ManagedAttemptIdentity & { exitCode: number | null }) | undefined {
+  if (!task.enabled || !task.autoStart?.enabled || !host?.enabled || !receipt ||
       receipt.armId !== task.autoStart.armId || receipt.configHash !== launchConfigHash(host, task) ||
-      receipt.pid === null || !receipt.startedAt) return undefined;
+      receipt.pid === null || !Number.isSafeInteger(receipt.pid) || receipt.pid <= 0 || !receipt.startedAt) return undefined;
   const startedAt = Date.parse(receipt.startedAt);
-  const terminalAt = Math.max(...[prior.statusObservedAt, ...prior.evidence.map(evidence => evidence.observedAt)]
-    .map(value => value ? Date.parse(value) : NaN).filter(Number.isFinite));
-  if (!Number.isFinite(startedAt) || !Number.isFinite(terminalAt) || startedAt <= terminalAt || startedAt > Date.parse(observedAt)) return undefined;
+  if (!Number.isFinite(startedAt) || startedAt > Date.parse(observedAt)) return undefined;
   const key = isStrongProcessKey(receipt.processKey) && receipt.processKey.pid === receipt.pid ? receipt.processKey : undefined;
-  const priorKey = prior.currentRun?.mainProcessKey;
+  // A supervisor exit can identify an attempt whose process key could no
+  // longer be sampled. A live attempt needs its key.
+  if (!key && receipt.exitCode == null) return undefined;
+  return { pid: receipt.pid, startedAt: receipt.startedAt, processKey: key, exitCode: receipt.exitCode ?? null };
+}
+
+function distinctManagedAttempt(prior: TaskSnapshot | null, attempt: ReturnType<typeof managedAttemptIdentity>) {
+  if (!attempt) return undefined;
+  const key = attempt.processKey;
+  const startedAt = Date.parse(attempt.startedAt);
+  const handled = prior?.lastManagedAttempt;
+  if (handled) {
+    const handledKey = handled.processKey;
+    if (key && handledKey && key.hostBootId === handledKey.hostBootId) {
+      if (BigInt(key.startTicks) <= BigInt(handledKey.startTicks)) return undefined;
+    } else if (startedAt <= Date.parse(handled.startedAt)) return undefined;
+  }
+  // A process observed directly may already account for this receipt.
+  const priorKey = prior?.currentRun?.mainProcessKey;
   if (priorKey && (!key || areProcessKeysEqual(key, priorKey) ||
       (key.hostBootId === priorKey.hostBootId && BigInt(key.startTicks) <= BigInt(priorKey.startTicks)))) return undefined;
-  // The arm, PID and newer supervisor exit can also identify a completed attempt
-  // whose process identity could no longer be sampled. A live attempt needs its key.
-  if (!key && receipt.exitCode == null) return undefined;
-  return { processKey: key, exitCode: receipt.exitCode ?? null };
+  if ((prior?.lifecycle === 'completed' || prior?.lifecycle === 'failed' ||
+       (prior?.lifecycle === 'running' && prior.attributionConfidence === 'log_only' && !priorKey)) &&
+      (!priorKey || key?.hostBootId !== priorKey.hostBootId)) {
+    // Without comparable process identities, a newer start time must establish
+    // that the receipt belongs to a different run.
+    const priorAt = Math.max(...[prior.statusObservedAt, ...prior.evidence.map(evidence => evidence.observedAt)]
+      .map(value => value ? Date.parse(value) : NaN).filter(Number.isFinite));
+    if (!Number.isFinite(priorAt) || startedAt <= priorAt) return undefined;
+  }
+  return attempt;
 }
 
 const HOST_PROBE_INTERVAL_MS = 5_000;
@@ -1574,9 +1596,10 @@ class ProductionMonitor implements ProductionMonitorApi {
     const waitStatus = this.autoStart.getStatus(task.taskId);
     const confirmedStarting = task.autoStart?.enabled === true && waitStatus?.armId === task.autoStart.armId &&
       waitStatus.remoteConfirmed === true && waitStatus.phase === 'starting' && !waitStatus.errorCode;
-    const confirmedStarted = distinctStartedAttempt(task, registry.hosts.find(host => host.hostId === task.hostId), prior,
-      this.autoStart.getConfirmedStartedAttempt(task.taskId), observedAt);
-    if ((confirmedStarting || confirmedStarted) && (prior?.lifecycle === 'completed' || prior?.lifecycle === 'failed')) {
+    const attempt = managedAttemptIdentity(task, registry.hosts.find(host => host.hostId === task.hostId),
+      this.autoStart.getConfirmedManagedAttempt(task.taskId), observedAt);
+    const confirmedStarted = distinctManagedAttempt(prior, attempt);
+    if (confirmedStarted || (confirmedStarting && (prior?.lifecycle === 'completed' || prior?.lifecycle === 'failed'))) {
       bindingState = createInitialBindingState();
     }
 
@@ -1739,6 +1762,11 @@ class ProductionMonitor implements ProductionMonitorApi {
       projected.logRunSources = terminalLogSources ?? prior?.logRunSources ?? cursorIdentities();
     }
     projected = retainObservedRun(projected, task, taskObservation);
+    const handled = confirmedStarted ?? (attempt && areProcessKeysEqual(attempt.processKey, projected.currentRun?.mainProcessKey)
+      ? attempt : prior?.lastManagedAttempt);
+    if (handled) {
+      projected.lastManagedAttempt = { pid: handled.pid, startedAt: handled.startedAt, processKey: handled.processKey };
+    }
     projected = projectStatusRecord(projected, task, hostObservation, taskObservation, prior, managedExitPending, confirmedStarting || !!confirmedStarted);
     projected = withTaskGpu(projected, prior, task, taskObservation, observedAt);
     const snapshot = this.storeSnapshotFor(projected, task);

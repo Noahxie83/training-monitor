@@ -1,6 +1,9 @@
 import { EventEmitter } from 'node:events';
+import { spawn as nodeSpawn } from 'node:child_process';
 import { PassThrough } from 'node:stream';
-import { readFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { inflateSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import { createTransport } from '../../src/transport/transport';
@@ -8,6 +11,7 @@ import { encodeFrame } from '../../src/transport/protocol';
 import { reconcileServerWaitsForRegistryChange, resolveGuardTransfer, restoreServerWait, waitIntentKey, type WaitReconcileIntent } from '../../src/launch/reconcile';
 import { launchConfigHash } from '../../src/launch/controller';
 import type { Registry } from '../../src/shared/contracts';
+import { validateRegistry } from '../../src/shared/validate';
 
 class Child extends EventEmitter {
   stdin = new PassThrough();
@@ -271,18 +275,94 @@ describe('SSH-only tmux wait transport', () => {
     expect(requests.map(request => request.op)).toEqual(kind === 'no-watcher' ? ['resolve_server_wait_guard'] : ['resolve_server_wait_guard', 'ensure_server_wait']);
   });
 
+  it('confirms guard coverage while the acknowledged watcher waits for a shared GPU slot', async () => {
+    const { registry, requests, transport, patchOperation } = await setup();
+    const host = registry.hosts[0]!;
+    const task = registry.tasks[0]!;
+    const nextTask = { ...task, autoStart: { ...task.autoStart!, armId: 'e27ea4ca-bea1-4d99-9bc2-46f3fb5df3df' } };
+    const item = { hostId: host.hostId, taskId: task.taskId, hostAllowedRoots: host.allowedRoots, allowIdleReplacement: true, rearmFinished: true,
+      previous: { task, configHash: launchConfigHash(host, task) }, next: { task: nextTask, configHash: launchConfigHash(host, nextTask) } };
+    registry.tasks[0] = nextTask;
+    const waiting = { state: 'waiting', errorCode: 'GPU_SHARING_WAITING', message: 'Waiting for shared GPU slot.', restorePending: true };
+    patchOperation('resolve_server_wait_guard', { ...waiting, guardResolved: true });
+    patchOperation('ensure_server_wait', { ...waiting, watcherAcknowledged: true });
+    const result = await transport.resolveServerWaitGuard!(item.previous, item.next, true, signal, item);
+    expect(result).toMatchObject({ guardResolved: true, watcherAcknowledged: true, errorCode: waiting.errorCode, message: waiting.message });
+    expect(result.restorePending).toBeUndefined();
+    expect(requests.map(request => request.op)).toEqual(['resolve_server_wait_guard', 'ensure_server_wait']);
+    await expect(resolveGuardTransfer(transport, item, true, signal)).resolves.toBe(true);
+  });
+
   it('passes caller cancellation tokens and the idle scope check through single and batch requests', async () => {
     const { registry, requests, transport } = await setup();
     const task = registry.tasks[0]!;
     const hash = launchConfigHash(registry.hosts[0]!, task);
     const cancelToken = 'e27ea4ca-bea1-4d99-9bc2-46f3fb5df3df';
-    await transport.cancelServerWait!(task, hash, signal, { cancelToken, requireIdle: true });
-    const result = await transport.cancelServerWaits!([{ task, configHash: hash, cancelToken, requireIdle: true }], signal);
+    await transport.cancelServerWait!(task, hash, signal, { cancelToken, requireIdle: true, preserveAttempt: true });
+    const result = await transport.cancelServerWaits!([{ task, configHash: hash, cancelToken, requireIdle: true, preserveAttempt: true }], signal);
     expect(result.get(task.taskId)?.cancelToken).toBe(cancelToken);
-    const identity = { taskId: task.taskId, armId: task.autoStart!.armId, configHash: hash, cancelToken, requireIdle: true,
+    const identity = { taskId: task.taskId, armId: task.autoStart!.armId, configHash: hash, cancelToken, requireIdle: true, preserveAttempt: true,
       launchRequest: { armId: task.autoStart!.armId, configHash: hash, sources: task.sources, entryPaths: task.entryPaths, useSupervisor: true } };
     expect(requests[0]).toMatchObject(identity);
     expect(requests[1].items[0]).toMatchObject(identity);
+  });
+
+  it.each(['command', 'python_module'] as const)('sends inferred %s mode for ensure, guard preparation and idle cancellation', async mode => {
+    const { registry, requests, transport } = await setup();
+    const task = registry.tasks[0]!;
+    task.autoStart!.launch = {
+      cwd: '/allowed/run', arguments: '', logSourceId: 'log',
+      ...(mode === 'command' ? { command: ['python3', 'train.py'] } : { pythonPath: '/usr/bin/python3', moduleName: 'train' }),
+    };
+    const hash = launchConfigHash(registry.hosts[0]!, task);
+    const previous = { task, configHash: hash };
+    const next = { task: { ...task, autoStart: { ...task.autoStart!, armId: 'e27ea4ca-bea1-4d99-9bc2-46f3fb5df3df' } }, configHash: 'b'.repeat(64) };
+    await transport.ensureServerWait!(task, hash, signal);
+    await transport.refreshServerWaitGuard!(previous, next, signal);
+    await transport.cancelServerWait!(task, hash, signal, { requireIdle: true });
+    await transport.cancelServerWaits!([{ ...previous, requireIdle: true }], signal);
+    for (const request of [requests[0], requests[1], requests[2], requests[3].items[0]]) {
+      expect(request.launchRequest.launch.mode).toBe(mode);
+    }
+    expect(task.autoStart!.launch.mode).toBeUndefined();
+    expect(launchConfigHash(registry.hosts[0]!, task)).toBe(hash);
+  });
+
+  it.skipIf(process.platform !== 'linux').each(['command', 'python_module'] as const)
+  ('migrates an idle inferred %s rule with the bundled Python agent', async mode => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), 'monitor-wait-mode-'));
+    try {
+      const { registry } = await setup();
+      const host = registry.hosts[0]!;
+      const task = registry.tasks[0]!;
+      host.allowedRoots = [directory];
+      host.stateDir = directory + '/waits';
+      task.allowedDirectories = [directory + '/run'];
+      await mkdir(directory + '/run');
+      task.sources[0]!.path = directory + '/run/train.log';
+      task.autoStart!.launch = {
+        cwd: directory + '/run', arguments: '', logSourceId: 'log',
+        ...(mode === 'command' ? { command: ['python3', 'train.py'] } : { pythonPath: '/usr/bin/python3', moduleName: 'train' }),
+      };
+      const current = validateRegistry(registry);
+      const transport = createTransport({ hostId: host.hostId, host: current.hosts[0]!, registry: current }, {
+        probeSource: await readFile('src/probe/readonly_probe.py', 'utf8'),
+        launcherSource: await readFile('src/launch/launcher.py', 'utf8'),
+        serverAgentSource: await readFile('src/launch/server_agent.py', 'utf8'),
+        spawn: () => nodeSpawn('python', ['-B', '-'], { cwd: directory, env: { ...process.env, XDG_STATE_HOME: directory } }),
+      });
+      const draft = structuredClone(current);
+      draft.tasks[0]!.sources[0]!.path = directory + '/run/new.log';
+      draft.tasks[0]!.autoStart!.armId = 'e27ea4ca-bea1-4d99-9bc2-46f3fb5df3df';
+      const result = await reconcileServerWaitsForRegistryChange(current, validateRegistry(draft), () => transport, signal, {
+        persistIntents: async () => {}, deleteIntent: async () => {},
+      });
+      expect(result.registry.tasks[0]!.sources[0]!.path).toBe(draft.tasks[0]!.sources[0]!.path);
+      expect(result.restores).toMatchObject([{ taskId: task.taskId, configHash: launchConfigHash(current.hosts[0]!, current.tasks[0]!),
+        requireIdle: true }]);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 
   it.each([

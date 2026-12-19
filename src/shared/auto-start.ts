@@ -1,4 +1,4 @@
-import type { AutoStartConfig, AutoStartStatus, TaskRegistration } from './contracts';
+import type { AutoStartConfig, AutoStartLaunchSpec, AutoStartStatus, TaskRegistration } from './contracts';
 
 function row(value: unknown, keys: string[]): Record<string, any> {
   if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(key => !keys.includes(key))) {
@@ -16,6 +16,19 @@ export const validArmId = (value: unknown): value is string =>
   typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
 
 export const MAX_RETRY_BACKOFF_SECONDS = 86400;
+
+export function effectiveLaunchMode(launch: Pick<AutoStartLaunchSpec, 'mode' | 'command' | 'moduleName'>): NonNullable<AutoStartLaunchSpec['mode']> {
+  return launch.mode ?? (Array.isArray(launch.command) && launch.command.length > 0
+    ? 'command' : launch.moduleName ? 'python_module' : 'python_script');
+}
+
+/** These reasons describe a worker waiting for resources, with its ownership separately verified. */
+export function isWatcherWaitReason(code: string | null): boolean {
+  return code === null || [
+    'GPU_SHARING_WAITING', 'GPU_FREE_MEMORY_LOW', 'GPU_UNAVAILABLE', 'TASK_ALREADY_RUNNING',
+    'DISK_SPACE_LOW', 'STATE_DISK_SPACE_LOW',
+  ].includes(code);
+}
 
 const GPU_ID_RE = /^GPU (0|[1-9]\d{0,3})$/;
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
@@ -97,8 +110,7 @@ export function validateAutoStartConfig(
     'modules',
     'env',
   ]);
-  const mode: 'python_script' | 'python_module' | 'command' =
-    l.mode ?? (Array.isArray(l.command) && l.command.length > 0 ? 'command' : l.moduleName ? 'python_module' : 'python_script');
+  const mode = effectiveLaunchMode(l);
   if (mode !== 'python_script' && mode !== 'python_module' && mode !== 'command') {
     throw new TypeError('INVALID_AUTO_START');
   }

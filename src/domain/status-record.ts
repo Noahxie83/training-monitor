@@ -102,17 +102,23 @@ export function projectStatusRecord(
       process.roleEvidence === 'exact_entry_and_direct_writer_fd' && process.evidenceComplete && process.writerEvidenceComplete);
     if (observation.processes.length && !live) continue;
     const lifecycle = live ? 'running' : record.status === 'failed' ? 'failed' : record.status === 'completed' ? 'completed' : record.status === 'paused' ? 'ready_not_training' : null;
-    if (!lifecycle || (confirmedNewAttempt && !live)) continue;
+    const managedAttempt = snapshot.lastManagedAttempt;
+    const newManagedRun = confirmedNewAttempt && areProcessKeysEqual(managedAttempt?.processKey, snapshot.currentRun?.mainProcessKey);
+    if (!lifecycle || (confirmedNewAttempt && !newManagedRun && !live)) continue;
     const recordTime = typeof record.updated_at === 'string' && Number.isFinite(Date.parse(record.updated_at))
       ? new Date(record.updated_at).toISOString() : null;
     const updatedAt = live ? source.observedAt : recordTime ?? source.observedAt;
     const terminal = lifecycle === 'completed' || lifecycle === 'failed';
-    const priorRun = previous?.currentRun ? previous : snapshot;
+    const priorRun = newManagedRun ? snapshot : previous?.currentRun ? previous : snapshot;
     const priorKey = priorRun.currentRun?.mainProcessKey;
     const distinct = priorKey !== undefined && !areProcessKeysEqual(priorKey, key);
     if (!live && distinct) {
-      if (!terminal || !recordTime || !priorRun.statusObservedAt ||
-          Date.parse(recordTime) <= Date.parse(priorRun.statusObservedAt) ||
+      // The receipt records the attempt's start time. A poll may first
+      // observe its exit well after another attempt has already finished.
+      const priorAttemptAt = areProcessKeysEqual(managedAttempt?.processKey, priorKey)
+        ? managedAttempt!.startedAt : priorRun.statusObservedAt;
+      if (!terminal || !recordTime || !priorAttemptAt ||
+          Date.parse(recordTime) <= Date.parse(priorAttemptAt) ||
           (key.hostBootId === priorKey.hostBootId && BigInt(key.startTicks) <= BigInt(priorKey.startTicks))) continue;
     }
     // A supervisor exit or pending receipt is authoritative for the matching attempt.

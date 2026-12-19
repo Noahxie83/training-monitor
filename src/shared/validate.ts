@@ -567,7 +567,7 @@ export function validateTaskSnapshot(value: unknown): TaskSnapshot {
   const t = object(value, 'INVALID_TASK_SNAPSHOT');
   exact(t, [
     'version', 'taskId', 'hostId', 'lifecycle', 'freshness', 'statusObservedAt',
-    'confidence', 'attributionConfidence', 'exitCode', 'terminalSummary', 'logRunSources', 'reason',
+    'confidence', 'attributionConfidence', 'exitCode', 'terminalSummary', 'logRunSources', 'lastManagedAttempt', 'reason',
     'evidence', 'currentRun', 'processes', 'queueLock', 'progress', 'checkpoint',
     'resources', 'gpuUsage', 'autoStart',
   ], 'INVALID_TASK_SNAPSHOT');
@@ -601,6 +601,14 @@ export function validateTaskSnapshot(value: unknown): TaskSnapshot {
         if (!string(identity.dev) || !string(identity.inode)) throw new TypeError('INVALID_TASK_SNAPSHOT');
       }
     }
+  }
+  if (t.lastManagedAttempt !== undefined) {
+    const attempt = object(t.lastManagedAttempt, 'INVALID_TASK_SNAPSHOT');
+    exact(attempt, ['pid', 'startedAt', 'processKey'], 'INVALID_TASK_SNAPSHOT');
+    if (typeof attempt.pid !== 'number' || !Number.isSafeInteger(attempt.pid) || attempt.pid <= 0 ||
+        !string(attempt.startedAt) || !validTime(attempt.startedAt) ||
+        (attempt.processKey !== undefined && (attempt.processKey === null || !processKey(attempt.processKey) ||
+          (attempt.processKey as { pid: number }).pid !== attempt.pid))) throw new TypeError('INVALID_TASK_SNAPSHOT');
   }
   if (t.currentRun !== null) {
     const run = object(t.currentRun, 'INVALID_TASK_SNAPSHOT');

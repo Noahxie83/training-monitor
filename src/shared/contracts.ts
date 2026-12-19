@@ -25,6 +25,12 @@ export type ProgressUnit =
 
 export interface Stamp { observedAt: string | null; freshness: Freshness }
 export interface ProcessKey { hostBootId: string; pid: number; startTicks: string }
+
+export interface ManagedAttemptIdentity {
+  pid: number;
+  startedAt: string;
+  processKey?: ProcessKey;
+}
 export interface ProcessInstance {
   key: ProcessKey | null;
   pid: number;
@@ -179,6 +185,8 @@ export interface TaskSnapshot {
   terminalSummary?: string | null;
   /** File identities associated with the last observed process-free training run. */
   logRunSources?: { sourceId: string; generation: string; fileIdentity: CursorState['fileIdentity'] }[];
+  /** Last handled supervisor receipt, including when the lifecycle has since changed. */
+  lastManagedAttempt?: ManagedAttemptIdentity;
   reason: string;
   evidence: { kind: string; sourceId: string | null; observedAt: string; confidence: Confidence; summary: string }[];
   currentRun: { runId: string; mainProcessKey: ProcessKey } | null;
