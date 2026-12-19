@@ -914,7 +914,7 @@ export const enUS = {
     GUARD_TRANSFER_ABORTED_aborted: 'Changes were not saved (aborted): the remote guard transfer outcome could not be confirmed, so every transfer was rolled back and the previous guards stay in place. Retry later.',
     RECONCILE_FAILED: 'Save failed: {reason}.',
     INVALID_AUTO_START: 'Invalid auto-start settings: check the thresholds (the retry backoff must be an integer from 0 to 86400 seconds) and retry.',
-    STATE_DIR_MIGRATION_UNAVAILABLE: 'Changes were not saved: the host state directory cannot be changed while an auto-start task on this host has a running training attempt. Retry after it finishes.',
+    STATE_DIR_MIGRATION_UNAVAILABLE: 'Changes were not saved: the host state directory cannot be changed while an auto-start rule on this host still holds a training attempt, including a finished one. Wait for running training to finish, then disable the auto-start rule and save before changing the state directory.',
     wslDistroFallback: 'the WSL distribution',
     WSL_NOT_RUNNING: 'WSL is not running. Start {distro} first and reconnect.',
     SSH_HOST_KEY_UNKNOWN: 'Untrusted SSH host key. Run `ssh {target}` in a terminal to trust it first.',

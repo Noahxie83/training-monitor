@@ -33,8 +33,8 @@ function waitResult(task: TaskRegistration, configHash: string, state: ServerWai
     ...(state === 'started' ? { processKey, exitCode } : {}) };
 }
 
-async function monitorFor(registry: Registry) {
-  const monitor = await createLiveMonitor({ registry, initialLog: '0/100 [00:00<?, 0it/s]\n' });
+async function monitorFor(registry: Registry, clockStepMs?: number) {
+  const monitor = await createLiveMonitor({ registry, initialLog: '0/100 [00:00<?, 0it/s]\n', clockStepMs });
   monitor.api.setCollectionPaused(true);
   monitors.push(monitor);
   return monitor;
@@ -414,7 +414,9 @@ describe('collector campaign audit regressions', () => {
     unconfirmed = false;
     const started = await refresh(monitor);
     const expectedLifecycle = exitCode === null ? 'running' : exitCode === 0 ? 'completed' : 'failed';
-    expect(started).toMatchObject({ lifecycle: expectedLifecycle, currentRun: { mainProcessKey: processKey },
+    // An exit receipt identifies the finished run. A live attempt the probe never matched keeps its supervisor identity separately.
+    expect(started).toMatchObject({ lifecycle: expectedLifecycle, currentRun: exitCode === null ? null : { mainProcessKey: processKey },
+      lastManagedAttempt: { pid: processKey.pid, processKey },
       progress: { current: null, global: { completedCount: null } }, autoStart: { phase: 'started', armId: refreshedArm, remoteConfirmed: true } });
     expect(started.statusObservedAt).not.toBe(terminal.statusObservedAt);
     if (exitCode !== null) expect(started.exitCode).toBe(exitCode);
@@ -530,5 +532,58 @@ describe('collector campaign audit regressions', () => {
       });
       expect(projected.exitCode).toBeUndefined();
     }
+  });
+
+  it.each([0, 1])('tracks a confirmed log-only module run the probe never matched until its exit %s receipt', async finalExit => {
+    const registry = registryForRun(true);
+    const task = registry.tasks[0]!;
+    task.group = 'Paper';
+    task.autoStart!.retryOnExit = false;
+    task.autoStart!.launch = { mode: 'python_module', pythonPath: '/usr/bin/python3', moduleName: 'train', cwd: '/allowed/task-a',
+      arguments: '', logSourceId: 'source-a' };
+    // Each fixture clock read advances time; keep a scan of the growing tail within its freshness window.
+    const monitor = await monitorFor(registry, 100);
+    monitor.transport.running = false;
+    let exitCode: number | null = null;
+    monitor.transport.getServerWait = vi.fn(async (task, hash) => waitResult(task, hash, 'started', exitCode));
+    monitor.transport.ensureServerWait = vi.fn();
+    await monitor.api.start();
+    const groupCounts = async () => projectTaskGroups({ registry: await monitor.api.getRegistry(),
+      snapshot: await monitor.api.getSnapshot() }).groups[0]!.counts;
+    // The supervisor identity is kept apart from the probe-observed run.
+    const attempt = { lastManagedAttempt: { pid: processKey.pid, processKey }, currentRun: null };
+    expect(await refresh(monitor)).toMatchObject({ lifecycle: 'running', ...attempt, autoStart: { phase: 'started', remoteConfirmed: true } });
+    let runId: string | null = null;
+    for (const step of [25, 50, 75]) {
+      if (step === 75) {
+        // Log silence past the freshness window waits for the receipt rather than inferring an exit,
+        // and a monitor restart keeps the attempt. Fresh records resume live tracking.
+        monitor.advance(40_000);
+        expect(await refresh(monitor)).toMatchObject({ lifecycle: 'stopped_unconfirmed', ...attempt, progress: { current: 50 } });
+        await monitor.reopen();
+        runId = null;
+      }
+      monitor.append(`${step}/100 [00:10<00:30, 2.5it/s]\n`);
+      for (let poll = 0; poll < 2; poll++) {
+        monitor.advance(5_000);
+        const running = await refresh(monitor);
+        expect(running).toMatchObject({ lifecycle: 'running', attributionConfidence: 'log_only', ...attempt,
+          progress: { current: step, total: 100 } });
+        runId ??= running.progress.runId;
+        expect(running.progress.runId).toBe(runId);
+        expect(await groupCounts()).toMatchObject({ running: 1, stopped: 0, completed: 0, failed: 0 });
+      }
+    }
+    exitCode = finalExit;
+    monitor.append(finalExit === 0 ? 'Training finished\n' : 'RuntimeError: training failed\n');
+    monitor.advance(5_000);
+    const lifecycle = finalExit === 0 ? 'completed' : 'failed';
+    const terminal = await refresh(monitor);
+    expect(terminal).toMatchObject({ lifecycle, exitCode: finalExit, currentRun: { mainProcessKey: processKey },
+      progress: { runId, current: 75, total: 100 } });
+    expect(await groupCounts()).toMatchObject({ running: 0, stopped: 0, [lifecycle]: 1 });
+    monitor.advance(60_000);
+    expect(await refresh(monitor)).toMatchObject({ lifecycle, exitCode: finalExit, statusObservedAt: terminal.statusObservedAt });
+    expect(monitor.transport.ensureServerWait).not.toHaveBeenCalled();
   });
 });

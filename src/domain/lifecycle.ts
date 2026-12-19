@@ -43,6 +43,11 @@ export interface TaskEvidence {
   confirmedStarting?: boolean;
   /** A distinct, authenticated launch receipt first observed after it started. */
   confirmedStarted?: { processKey?: ProcessKey };
+  /**
+   * The supervisor identity of the managed attempt whose receipt is consulted when the probe has
+   * never matched its process. Its absence from a scan is not a disappearance.
+   */
+  unobservedManagedAttempt?: ProcessKey;
 }
 
 const TERMINAL_ERROR_PATTERNS: { re: RegExp; label: string }[] = [
@@ -390,9 +395,11 @@ export function projectTask(previous: TaskSnapshot | null, input: TaskEvidence):
   const canonicalBindingState = bindingState && bindingState.taskId === task.taskId && bindingState.registeredTask &&
     JSON.stringify(bindingState.registeredTask) === JSON.stringify(task) ? bindingState : null;
   const authoritativeExit = typeof input.managedExitCode === "number" && Number.isSafeInteger(input.managedExitCode);
-  // A finished or disappeared attempt can leave recent output in the log tail.
+  // A finished or disappeared attempt can leave recent output in the log tail. Without a probe
+  // match, log records are the only evidence that a live supervised attempt is training.
   const previousLogRun = attributed.attributionConfidence === "log_only" && !input.logRunRestarted &&
-    (terminalPrevious || authoritativeExit || input.managedExitPending || confirmedNewAttempt);
+    (terminalPrevious || authoritativeExit || (input.managedExitPending && !input.unobservedManagedAttempt) ||
+      confirmedNewAttempt);
   const attributionConfidence: AttributionConfidence = previousLogRun ? "none" : attributed.attributionConfidence;
 
   const mainInstance: ProcessInstance | null =
@@ -427,7 +434,9 @@ export function projectTask(previous: TaskSnapshot | null, input: TaskEvidence):
   if (mainInstance && mainInstance.key) {
     const runId = makeRunId(task.hostId, task.taskId, mainInstance.key);
     currentRun = { runId, mainProcessKey: mainInstance.key };
-  } else if (input.confirmedStarted?.processKey) {
+  } else if (input.confirmedStarted?.processKey && authoritativeExit) {
+    // The exit receipt identifies the finished run. A live attempt the probe
+    // has not matched is not a process-backed run.
     const key = input.confirmedStarted.processKey;
     currentRun = { runId: makeRunId(task.hostId, task.taskId, key), mainProcessKey: key };
   }
@@ -440,7 +449,8 @@ export function projectTask(previous: TaskSnapshot | null, input: TaskEvidence):
   let terminalSummary: string | null = null;
   let preservingTerminal = false;
   const previousRunExited = sameTask && !confirmedNewAttempt && (terminalPrevious ||
-    ((authoritativeExit || input.managedExitPending) && previous.currentRun) || previous.lifecycle === "running" ||
+    ((authoritativeExit || input.managedExitPending) && (previous.currentRun || input.unobservedManagedAttempt)) ||
+    previous.lifecycle === "running" ||
     previous.lifecycle === "unconfirmed" || previous.lifecycle === "stopped_unconfirmed");
 
   if (input.confirmedStarted && authoritativeExit && (!mainInstance ||
@@ -557,7 +567,9 @@ export function projectTask(previous: TaskSnapshot | null, input: TaskEvidence):
     (lifecycle === "completed" || lifecycle === "failed" || lifecycle === "stopped_unconfirmed" || lifecycle === "unconfirmed");
   if (retainingRun) {
     progress = staleProgress(previous!.progress);
-    currentRun = previous!.currentRun;
+    const exitedKey = authoritativeExit ? input.unobservedManagedAttempt : undefined;
+    currentRun = previous!.currentRun ??
+      (exitedKey ? { runId: makeRunId(task.hostId, task.taskId, exitedKey), mainProcessKey: exitedKey } : null);
   }
 
   const projectedFreshness = stalePriorQueueEvidence ? "stale" : taskObservation.freshness;

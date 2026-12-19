@@ -914,7 +914,7 @@ export const zhCN = {
     GUARD_TRANSFER_ABORTED_aborted: '修改未保存（已中止）：远端守护转移的结果无法确认，已撤回全部守护转移，原守护保持不变。请稍后重试。',
     RECONCILE_FAILED: '保存失败：{reason}。',
     INVALID_AUTO_START: '自动启动配置无效：请检查各项阈值（重试间隔需为 0–86400 秒之间的整数）后重试。',
-    STATE_DIR_MIGRATION_UNAVAILABLE: '修改未保存：该宿主上有自动启动任务的训练正在运行，此时无法更改宿主状态目录。请待其结束后重试。',
+    STATE_DIR_MIGRATION_UNAVAILABLE: '修改未保存：该宿主上的自动启动规则仍保留训练尝试（包括已结束的尝试），此时无法更改宿主状态目录。请等待正在运行的训练结束，然后停用该自动启动规则并保存，再更改宿主状态目录。',
     wslDistroFallback: '目标发行版',
     WSL_NOT_RUNNING: 'WSL 尚未运行，请先启动 {distro} 后再连接。',
     SSH_HOST_KEY_UNKNOWN: '未信任远程主机指纹，请先在终端运行 ssh {target} 确认指纹后再重试。',

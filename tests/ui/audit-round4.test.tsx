@@ -111,8 +111,8 @@ describe('AUD-33 / AUD-52 a duration-only edit keeps the stored launch verbatim'
 
 describe('AUD-48 a refused host stateDir change is explained, not shown as a raw code', () => {
   it.each([
-    ['zh-CN', '修改未保存：该宿主上有自动启动任务的训练正在运行，此时无法更改宿主状态目录。请待其结束后重试。'],
-    ['en-US', 'Changes were not saved: the host state directory cannot be changed while an auto-start task on this host has a running training attempt. Retry after it finishes.'],
+    ['zh-CN', '修改未保存：该宿主上的自动启动规则仍保留训练尝试（包括已结束的尝试），此时无法更改宿主状态目录。请等待正在运行的训练结束，然后停用该自动启动规则并保存，再更改宿主状态目录。'],
+    ['en-US', 'Changes were not saved: the host state directory cannot be changed while an auto-start rule on this host still holds a training attempt, including a finished one. Wait for running training to finish, then disable the auto-start rule and save before changing the state directory.'],
   ] as const)('localizes STATE_DIR_MIGRATION_UNAVAILABLE (%s)', async (locale, message) => {
     const api = createControlledMockApi({ preferences: { theme: 'light', locale } });
     api.saveRegistry = vi

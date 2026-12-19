@@ -164,6 +164,15 @@ function distinctManagedAttempt(prior: TaskSnapshot | null, attempt: ReturnType<
   return attempt;
 }
 
+// A live attempt the probe has not matched, such as a log-only module run, is
+// tracked by its supervisor identity until its exit receipt arrives. A restart
+// caches that state as unknown.
+function unobservedManagedKey(prior: TaskSnapshot | null): ProcessKey | undefined {
+  return prior && !prior.currentRun &&
+    (prior.lifecycle === 'running' || prior.lifecycle === 'stopped_unconfirmed' || prior.lifecycle === 'unknown')
+    ? prior.lastManagedAttempt?.processKey : undefined;
+}
+
 const HOST_PROBE_INTERVAL_MS = 5_000;
 const RETENTION_INTERVAL_MS = 5 * 60 * 1000;
 const NORMAL_READ_BYTES = 256 * 1024;
@@ -1454,16 +1463,19 @@ class ProductionMonitor implements ProductionMonitorApi {
       const observedKey = prior?.currentRun?.mainProcessKey;
       const disappeared = observedKey !== undefined && taskObservation.freshness === 'fresh' && taskObservation.scanComplete &&
         taskObservation.processScanError === null && !taskObservation.processes.some(process => areProcessKeysEqual(process.key, observedKey));
-      const attempt = () => disappeared ? this.autoStart.getManagedAttempt(task.taskId, observedKey) : undefined;
+      const unobservedKey = observedKey ? undefined : unobservedManagedKey(prior);
+      const attemptKey = disappeared ? observedKey : unobservedKey;
+      const attempt = () => attemptKey ? this.autoStart.getManagedAttempt(task.taskId, attemptKey) : undefined;
       const previouslyManaged = attempt();
       const pendingCode = pendingWaits.get(task.taskId);
       if (pendingCode) this.autoStart.markReconcilePending(task.taskId, pendingCode);
       else {
-        const exitCheck = disappeared && (prior?.lifecycle === 'running' || previouslyManaged?.exitCode === null);
+        const exitCheck = attemptKey !== undefined && (prior?.lifecycle === 'running' || previouslyManaged?.exitCode === null);
         await this.autoStart.evaluate(host, task, hostObservation, transport, this.abort.signal, { force: manual || exitCheck });
       }
       const managed = attempt() ?? previouslyManaged;
-      await this.collectTask(transport, task, host.target.kind, hostObservation, taskObservation, registry, managed);
+      await this.collectTask(transport, task, host.target.kind, hostObservation, taskObservation, registry,
+        managed && unobservedKey ? { ...managed, unobservedKey } : managed);
     }
     const nowMs = this.options.clock();
     this.lastHostAttemptAtMs.set(host.hostId, nowMs);
@@ -1586,7 +1598,7 @@ class ProductionMonitor implements ProductionMonitorApi {
     hostObservation: HostObservation,
     taskObservation: TaskObservation,
     registry: Registry,
-    managed?: { exitCode: number | null },
+    managed?: { exitCode: number | null; unobservedKey?: ProcessKey },
   ): Promise<void> {
     let observedAt = iso(this.options.clock());
     let bindingState = this.bindings.get(task.taskId) ?? this.initialBinding(task.taskId);
@@ -1734,6 +1746,7 @@ class ProductionMonitor implements ProductionMonitorApi {
 
     const managedExitCode = confirmedStarting ? undefined : confirmedStarted ? confirmedStarted.exitCode : managed?.exitCode;
     const managedExitPending = managedExitCode === null;
+    const unobservedManagedAttempt = confirmedStarting || confirmedStarted ? undefined : managed?.unobservedKey;
     const logOnlyActive = task.attributionMode === 'log_only' &&
       (newlyCommittedEvents.length > 0 || Object.keys(outputSamples).length > 0);
     const procMetrics = processCpuRssMetrics(task, taskObservation, observedAt);
@@ -1753,6 +1766,7 @@ class ProductionMonitor implements ProductionMonitorApi {
       logRunRestarted,
       confirmedStarting,
       confirmedStarted,
+      unobservedManagedAttempt,
       resources: taskResources(hostObservation.gpu, prior, observedAt, procMetrics),
     });
     if (projected.attributionConfidence === 'log_only' && projected.lifecycle === 'running') {
