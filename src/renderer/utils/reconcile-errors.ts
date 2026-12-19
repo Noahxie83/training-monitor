@@ -260,6 +260,14 @@ export function parseGuardTransferError(err: unknown): GuardTransferFailure | nu
   };
 }
 
+/**
+ * `STATE_DIR_MIGRATION_UNAVAILABLE`: a host `stateDir` change refused because an enabled
+ * auto-start task on that host has a running training attempt. Nothing was saved.
+ */
+export function isStateDirMigrationUnavailable(err: unknown): boolean {
+  return !!err && stripTransportPrefix(messageOf(err)) === 'STATE_DIR_MIGRATION_UNAVAILABLE';
+}
+
 /** `HOST_UNREACHABLE_RECONCILE[:<count>[:<JSON>]]`, including its optional unresolved restores. */
 export function parseHostUnreachableFailure(err: unknown): HostUnreachableFailure | null {
   if (!err) return null;

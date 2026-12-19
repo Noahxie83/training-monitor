@@ -157,6 +157,72 @@ export function parseGpuTokens(text: string): { ids: string[]; invalid: boolean 
   return { ids, invalid };
 }
 
+/**
+ * Command array -> command input text, the inverse of `parseCommandText`: an argument containing
+ * whitespace, a quote or a backslash is quoted, so every element round-trips exactly.
+ */
+export function formatCommandText(command: readonly string[]): string {
+  return command
+    .map((arg) =>
+      /^[^\s'"\\]+$/.test(arg) ? arg : arg.includes("'") ? `"${arg.replace(/["\\]/g, '\\$&')}"` : `'${arg}'`,
+    )
+    .join(' ');
+}
+
+/**
+ * Command input text -> argument array, shell-style: whitespace separates arguments, `'...'` is
+ * literal, and inside `"..."` a backslash escapes `"` or `\`. `null` for an unterminated quote.
+ */
+export function parseCommandText(text: string): string[] | null {
+  const args: string[] = [];
+  let current = '';
+  let started = false;
+  let quote: "'" | '"' | null = null;
+  for (let index = 0; index < text.length; index++) {
+    const char = text[index]!;
+    if (quote === "'") {
+      if (char === "'") quote = null;
+      else current += char;
+    } else if (quote === '"') {
+      if (char === '"') quote = null;
+      else if (char === '\\' && (text[index + 1] === '"' || text[index + 1] === '\\')) current += text[++index];
+      else current += char;
+    } else if (/\s/.test(char)) {
+      if (started) args.push(current);
+      current = '';
+      started = false;
+    } else {
+      if (char === "'" || char === '"') quote = char;
+      else current += char;
+      started = true;
+    }
+  }
+  if (quote) return null;
+  if (started) args.push(current);
+  return args;
+}
+
+/** Draft fields that make up `launch`. */
+const LAUNCH_DRAFT_KEYS = [
+  'launchMode',
+  'pythonPath',
+  'entryPath',
+  'moduleName',
+  'commandText',
+  'cwd',
+  'arguments',
+  'logSourceId',
+  'condaEnv',
+  'venvPath',
+  'modulesText',
+  'envPairs',
+] as const satisfies readonly (keyof AutoStartDraft)[];
+
+/** True when two drafts agree on every launch field (e.g. only the idle duration was edited). */
+export function sameLaunchDraft(a: AutoStartDraft, b: AutoStartDraft): boolean {
+  return LAUNCH_DRAFT_KEYS.every((key) => JSON.stringify(a[key]) === JSON.stringify(b[key]));
+}
+
 export function createAutoStartDraft(config: AutoStartConfig | null | undefined, context: AutoStartContext): AutoStartDraft {
   if (config) {
     const inferredMode: 'python_script' | 'python_module' | 'command' =
@@ -184,7 +250,7 @@ export function createAutoStartDraft(config: AutoStartConfig | null | undefined,
       pythonPath: config.launch.pythonPath ?? AUTO_START_DEFAULTS.pythonPath,
       entryPath: config.launch.entryPath ?? context.entryPaths[0] ?? '',
       moduleName: config.launch.moduleName ?? '',
-      commandText: config.launch.command?.join(' ') ?? '',
+      commandText: formatCommandText(config.launch.command ?? []),
       cwd: config.launch.cwd,
       arguments: config.launch.arguments,
       logSourceId: config.launch.logSourceId,
@@ -362,10 +428,8 @@ export function buildAutoStartPayload(
     }
     launchSpec.moduleName = mod;
   } else {
-    const tokens = (draft.commandText ?? '')
-      .trim()
-      .split(/\s+/)
-      .filter(Boolean);
+    const tokens = parseCommandText(draft.commandText ?? '');
+    if (tokens === null) return { payload: null, error: err('commandQuote') };
     if (tokens.length === 0) {
       return { payload: null, error: err('commandRequired') };
     }

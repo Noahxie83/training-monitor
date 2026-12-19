@@ -36,6 +36,7 @@ import {
   newAutoStartArmId,
   resolveAutoStartDraft,
   sameAutoStartPayload,
+  sameLaunchDraft,
   type AutoStartContext,
   type AutoStartDraft,
 } from './AutoStartFields';
@@ -302,8 +303,14 @@ export function TaskEditor({
       }
     }
     // The stored rule decides whether free-memory mode is a transition (lift rule) or a kept cap.
-    const { payload, error: payloadErr } = buildAutoStartPayload(resolvedDraft, taskContext, locale, { prior });
-    if (!payload) return { config: undefined, error: payloadErr };
+    const built = buildAutoStartPayload(resolvedDraft, taskContext, locale, { prior });
+    if (!built.payload) return { config: undefined, error: built.error };
+    // Untouched launch fields on an unchanged scope keep the stored launch verbatim (explicit mode,
+    // exact command elements): a policy-only edit such as the idle duration never rewrites it.
+    const payload =
+      prior && sameScope && sameLaunchDraft(draft, initialAutoStartDraft.current)
+        ? { ...built.payload, launch: structuredClone(prior.launch) }
+        : built.payload;
     const unchanged =
       prior?.execution === 'server_tmux' &&
       prior?.enabled === true &&

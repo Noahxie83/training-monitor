@@ -4,6 +4,7 @@ import { RECENT_ALERT_LIMIT, type MonitorSnapshot, type MonitorUpdate } from '..
 import type { AlertEvent, GroupProgressMode, Preferences, PreferencesPatch, Registry, SaveRegistryOptions } from '../../shared/contracts';
 import { translate, type Locale } from '../i18n';
 import {
+  isStateDirMigrationUnavailable,
   parseGuardTransferError,
   parseHostUnreachableFailure,
   reconcileFailureMessage,
@@ -825,6 +826,14 @@ export function useMonitor(options: UseMonitorOptions = {}) {
       const raw = typeof err?.message === 'string' ? err.message : '';
       if (raw.includes('INVALID_AUTO_START')) {
         const localized = Object.assign(new Error(translate(loc, 'errors.INVALID_AUTO_START')), { code: 'INVALID_AUTO_START', cause: err });
+        setRegistryError(localized.message);
+        throw localized;
+      }
+      if (isStateDirMigrationUnavailable(err)) {
+        const localized = Object.assign(new Error(translate(loc, 'errors.STATE_DIR_MIGRATION_UNAVAILABLE')), {
+          code: 'STATE_DIR_MIGRATION_UNAVAILABLE',
+          cause: err,
+        });
         setRegistryError(localized.message);
         throw localized;
       }
