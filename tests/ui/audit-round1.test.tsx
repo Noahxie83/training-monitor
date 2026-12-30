@@ -102,7 +102,7 @@ function mountApp(
 ) {
   const api = createControlledMockApi({ registry: input.registry, snapshot: input.snapshot, preferences });
   const save = vi.spyOn(api, 'saveRegistry');
-  const savePreferences = vi.spyOn(api, 'savePreferences');
+  const savePreferences = vi.spyOn(api, 'patchPreferences');
   window.monitor = api;
   render(<App />);
   return { api, save, savePreferences, input };
@@ -700,16 +700,13 @@ describe('AUD-19 delayed preference updates apply on top of the latest preferenc
     await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
 
     fireEvent.click(screen.getByRole('button', { name: '切换到深色主题' }));
-    await waitFor(() => expect(savePreferences).toHaveBeenLastCalledWith(expect.objectContaining({ theme: 'dark' })));
+    await waitFor(() => expect(savePreferences).toHaveBeenLastCalledWith({ theme: 'dark' }));
 
     await act(async () => release());
     await waitFor(() =>
-      expect(savePreferences).toHaveBeenLastCalledWith(
-        expect.objectContaining({
-          theme: 'dark',
-          groupProgressModes: expect.objectContaining({ 'Paper Table 2': 'sum' }),
-        }),
-      ),
+      expect(savePreferences).toHaveBeenLastCalledWith({
+        groupProgressModesPatch: { [CAMPAIGN_GROUP]: null, 'Paper Table 2': 'sum' },
+      }),
     );
     await waitFor(() => expect(document.querySelector('.app-shell')?.getAttribute('data-theme')).toBe('dark'));
   });

@@ -837,9 +837,12 @@ def _lightweight_launcher():
 
     def _lw_current_uid():
         getter = getattr(os, "geteuid", None) or getattr(os, "getuid", None)
-        if not callable(getter):
-            raise _LwLaunchError("UNSUPPORTED_PLATFORM")
-        return getter()
+        if callable(getter):
+            return getter()
+        # Windows has no POSIX uid getters; os.stat().st_uid is 0 for every path.
+        if os.name == "nt":
+            return 0
+        raise _LwLaunchError("UNSUPPORTED_PLATFORM")
 
     def _lw_require_fcntl():
         if _lw_fcntl is None:

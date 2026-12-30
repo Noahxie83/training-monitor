@@ -24,7 +24,7 @@ function mountApp(
   mutate?.(input);
   const api = createControlledMockApi({ registry: input.registry, snapshot: input.snapshot, preferences });
   const save = vi.spyOn(api, 'saveRegistry');
-  const savePreferences = vi.spyOn(api, 'savePreferences');
+  const savePreferences = vi.spyOn(api, 'patchPreferences');
   window.monitor = api;
   render(<App />);
   return { api, save, savePreferences, input };
@@ -54,7 +54,7 @@ describe('campaign cockpit', () => {
     fireEvent.change(within(main).getByRole('combobox', { name: '进度口径' }), { target: { value: 'sum' } });
     await waitFor(() =>
       expect(savePreferences).toHaveBeenLastCalledWith(
-        expect.objectContaining({ groupProgressModes: { [CAMPAIGN_GROUP]: 'sum' } }),
+        expect.objectContaining({ groupProgressModesPatch: { [CAMPAIGN_GROUP]: 'sum' } }),
       ),
     );
     await waitFor(() => expect(within(main).getByRole('region', { name: '训练组概览' }).textContent).toContain('116,554 / 129,600'));

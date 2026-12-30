@@ -179,7 +179,7 @@ describe('sidebar view mode in the app', () => {
   it('persists 按训练组 in preferences, opens the campaign from the card, and Esc exits multi-select', async () => {
     const { registry, snapshot } = buildCampaign();
     const api = createControlledMockApi({ registry, snapshot });
-    const savePreferences = vi.spyOn(api, 'savePreferences');
+    const savePreferences = vi.spyOn(api, 'patchPreferences');
     window.monitor = api;
     render(<App />);
 

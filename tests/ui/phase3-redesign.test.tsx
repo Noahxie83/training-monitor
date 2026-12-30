@@ -205,7 +205,7 @@ describe('Phase 3 Redesign: Design System, Visualizations, ANSI Console & Biling
 
   it('switches bilingual UI live between zh-CN and en-US without legacy jargon', async () => {
     const api = createControlledMockApi({ preferences: { theme: 'light', locale: 'zh-CN' } });
-    const savePrefs = vi.spyOn(api, 'savePreferences');
+    const savePrefs = vi.spyOn(api, 'patchPreferences');
     window.monitor = api;
 
     render(<App />);

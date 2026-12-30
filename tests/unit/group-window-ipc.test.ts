@@ -73,6 +73,9 @@ describe('group window IPC', () => {
     await expect(recent(sender('http://127.0.0.1:3918/'))).rejects.toThrow('UNAUTHORIZED_SENDER');
     await expect(recent(sender(trustedOrigin, false))).rejects.toThrow('UNAUTHORIZED_SENDER');
     await expect(recent(sender(`${trustedOrigin}?view=group&groupId=Group+A&groupId=Group+B`))).rejects.toThrow('UNAUTHORIZED_SENDER');
+    await expect(recent(sender(`${trustedOrigin}?review=same-document`))).resolves.toEqual([alert]);
+    await expect(recent(sender(`${trustedOrigin}?view=admin`))).rejects.toThrow('UNAUTHORIZED_SENDER');
+    await expect(recent(sender(`${trustedOrigin}?view=group`))).rejects.toThrow('UNAUTHORIZED_SENDER');
     getRecentAlerts.mockResolvedValueOnce([{ ...alert, hostId: '' }]);
     await expect(recent(sender(trustedOrigin))).rejects.toThrow('INVALID_ALERT');
   });

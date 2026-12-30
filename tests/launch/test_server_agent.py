@@ -1820,6 +1820,20 @@ class ServerAgentTests(unittest.TestCase):
         self.assertEqual(frame["payload"]["state"], "missing")
         self.assertGreaterEqual(frame["payload"]["requiredIdleSeconds"], 1)
 
+    def test_lightweight_launcher_current_uid_supports_windows_without_posix_ids(self):
+        lightweight = agent._lightweight_launcher()
+        with mock.patch.object(agent.os, "name", "nt"), \
+             mock.patch.object(agent.os, "geteuid", None), \
+             mock.patch.object(agent.os, "getuid", None):
+            self.assertEqual(lightweight._current_uid(), 0)
+        posix = agent._lightweight_launcher()
+        with mock.patch.object(agent.os, "name", "posix"), \
+             mock.patch.object(agent.os, "geteuid", None), \
+             mock.patch.object(agent.os, "getuid", None):
+            with self.assertRaises(posix._LaunchError) as raised:
+                posix._current_uid()
+            self.assertEqual(raised.exception.error_code, "UNSUPPORTED_PLATFORM")
+
 
 if __name__ == "__main__":
     unittest.main()

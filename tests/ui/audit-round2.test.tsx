@@ -325,7 +325,7 @@ describe('AUD-19 preference patches survive interleaved echoes and other windows
     const input = buildCampaign();
     const api = createControlledMockApi({ registry: input.registry, snapshot: input.snapshot });
     api.getPreferences = server.getPreferences;
-    const savePreferences = vi.spyOn(api, 'savePreferences');
+    const savePreferences = vi.spyOn(api, 'patchPreferences');
     const save = vi.spyOn(api, 'saveRegistry');
     window.monitor = api;
     render(<App />);

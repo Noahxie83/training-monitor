@@ -10,7 +10,7 @@ afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 describe('selected light and graphite themes', () => {
   it('switches both ways from the header and saves the preference without changing the selected task', async () => {
     const api = createControlledMockApi({ preferences: { theme: 'light' } });
-    const save = vi.spyOn(api, 'savePreferences');
+    const save = vi.spyOn(api, 'patchPreferences');
     window.monitor = api;
     const { container } = render(<App />);
     fireEvent.click(await screen.findByRole('button', { name: '切换到深色主题' }));
@@ -25,7 +25,7 @@ describe('selected light and graphite themes', () => {
 
   it('reflects the shortcut choice in settings and supports returning to follow-system', async () => {
     const api = createControlledMockApi({ preferences: { theme: 'light' } });
-    const save = vi.spyOn(api, 'savePreferences');
+    const save = vi.spyOn(api, 'patchPreferences');
     window.monitor = api;
     render(<App />);
     fireEvent.click(await screen.findByRole('button', { name: '切换到深色主题' }));
@@ -38,7 +38,7 @@ describe('selected light and graphite themes', () => {
 
   it('keeps the old theme and reports the error if saving fails', async () => {
     const api = createControlledMockApi({ preferences: { theme: 'light' } });
-    vi.spyOn(api, 'savePreferences').mockRejectedValue(new Error('PREFERENCE_WRITE_FAILED'));
+    vi.spyOn(api, 'patchPreferences').mockRejectedValue(new Error('PREFERENCE_WRITE_FAILED'));
     window.monitor = api;
     const { container } = render(<App />);
     fireEvent.click(await screen.findByRole('button', { name: '切换到深色主题' }));
