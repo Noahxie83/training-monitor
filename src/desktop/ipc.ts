@@ -369,8 +369,12 @@ function assertSender(event: IpcMainEvent | IpcMainInvokeEvent): void {
 function validSurfaceParameters(url: URL): boolean {
   if (!url.search) return true;
   const params = url.searchParams;
-  const view = params.get('view');
-  if (params.getAll('view').length !== 1) return false;
+  const views = params.getAll('view');
+  // The main window may change its query through same-document history updates.
+  // Only URLs that claim a pop-out surface (`view=group` / `view=gpu`) are restricted.
+  if (views.length === 0) return true;
+  if (views.length !== 1) return false;
+  const view = views[0];
   if (view === 'group') {
     const groupId = params.get('groupId');
     return params.size === 2 && groupId !== null && groupId === validateGroupId(groupId) &&

@@ -36,7 +36,7 @@ describe('I16: actual App settings preference feedback recovery', () => {
   it('clears the visible theme failure when retrying successfully in the same open modal', async () => {
     const recovery = deferred<Preferences>();
     const api = createControlledMockApi({ preferences: { theme: 'dark' } });
-    api.savePreferences = vi.fn()
+    api.patchPreferences = vi.fn()
       .mockRejectedValueOnce(new Error('theme save unavailable'))
       .mockReturnValueOnce(recovery.promise);
     const dialog = await openSettings(api);
@@ -70,7 +70,7 @@ describe('I16: actual App settings preference feedback recovery', () => {
     const older = deferred<Preferences>();
     const newer = deferred<Preferences>();
     const api = createControlledMockApi();
-    api.savePreferences = vi.fn().mockReturnValueOnce(older.promise).mockReturnValueOnce(newer.promise);
+    api.patchPreferences = vi.fn().mockReturnValueOnce(older.promise).mockReturnValueOnce(newer.promise);
     const dialog = await openSettings(api);
 
     fireEvent.click(themeRadio(dialog, 'dark'));
@@ -97,7 +97,7 @@ describe('I16: actual App settings preference feedback recovery', () => {
     const failedSave = deferred<Preferences>();
     const recovery = deferred<Preferences>();
     const api = createControlledMockApi();
-    api.savePreferences = vi.fn().mockReturnValueOnce(failedSave.promise).mockReturnValueOnce(recovery.promise);
+    api.patchPreferences = vi.fn().mockReturnValueOnce(failedSave.promise).mockReturnValueOnce(recovery.promise);
     api.saveRegistry = async () => { throw new Error('409 registry revision conflict'); };
     const dialog = await openSettings(api);
     const ui = within(dialog);

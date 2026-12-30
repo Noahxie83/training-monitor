@@ -88,7 +88,7 @@ describe('fix4 independent operation state',()=>{
     await act(async()=>retry.resolve({theme:'light'}));expect(document.querySelector('.app-shell')?.getAttribute('data-theme')).toBe('light');expect(screen.queryByText(/读取偏好设置失败/)).toBeNull();
   });
   it.each(['success','failure'] as const)('I16: older save %s cannot mask newer save success or loading',async outcome=>{
-    const a=deferred<{theme:'dark'}>();const b=deferred<{theme:'light'}>();const api=createControlledMockApi();api.savePreferences=vi.fn().mockReturnValueOnce(a.promise).mockReturnValueOnce(b.promise);window.monitor=api;
+    const a=deferred<{theme:'dark'}>();const b=deferred<{theme:'light'}>();const api=createControlledMockApi();api.patchPreferences=vi.fn().mockReturnValueOnce(a.promise).mockReturnValueOnce(b.promise);window.monitor=api;
     const {result}=renderHook(()=>useMonitor());await waitFor(()=>expect(result.current.snapshot).not.toBeNull());
     let first!:Promise<unknown>;let second!:Promise<unknown>;
     act(()=>{first=result.current.updatePreferences({theme:'dark'}).catch(()=>{});second=result.current.updatePreferences({theme:'light'});});
@@ -98,7 +98,7 @@ describe('fix4 independent operation state',()=>{
     expect(result.current.preferences.theme).toBe('light');expect(result.current.error).toBeNull();
   });
   it('I16: failed latest save preserves successful preferences, and retry exposes saving then clears the error',async()=>{
-    const recovery=deferred<{theme:'light'}>();const api=createControlledMockApi();api.savePreferences=vi.fn().mockRejectedValueOnce(new Error('save unavailable')).mockReturnValueOnce(recovery.promise);window.monitor=api;
+    const recovery=deferred<{theme:'light'}>();const api=createControlledMockApi();api.patchPreferences=vi.fn().mockRejectedValueOnce(new Error('save unavailable')).mockReturnValueOnce(recovery.promise);window.monitor=api;
     const {result}=renderHook(()=>useMonitor());await waitFor(()=>expect(result.current.snapshot).not.toBeNull());
     const previous=result.current.preferences;await act(async()=>{await result.current.updatePreferences({theme:'light'}).catch(()=>{});});
     expect(result.current.preferences).toEqual(previous);expect(result.current.preferencesSaveError).toContain('save unavailable');expect(result.current.isSavingPreferences).toBe(false);

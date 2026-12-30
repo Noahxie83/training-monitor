@@ -4,9 +4,11 @@ import type {
   LogSourceSnapshot,
   Registry,
   Preferences,
+  PreferencesPatch,
   LogEvent,
 } from '../../src/shared/contracts';
 import type { MonitorApi, MonitorSnapshot, MonitorUpdate } from '../../src/shared/api';
+import { mergePreferences } from '../../src/shared/validate';
 
 export const testHostConnected: HostSnapshot = {
   version: 1,
@@ -516,6 +518,10 @@ export function createControlledMockApi(options: {
     },
     async savePreferences(newPrefs) {
       preferences = { ...newPrefs };
+      return { ...preferences };
+    },
+    async patchPreferences(patch: PreferencesPatch) {
+      preferences = mergePreferences(preferences, patch);
       return { ...preferences };
     },
     async copyRegisteredPath(value) {

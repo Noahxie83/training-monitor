@@ -1220,7 +1220,7 @@ class ServerAgentTests(unittest.TestCase):
             self.assertEqual(pending["retryCount"], retry_count)
             self.assertEqual(pending["requiredIdleSeconds"], 60)
             self.assertEqual(pending["launchRequest"]["gpuSharing"], request["launchRequest"]["gpuSharing"])
-            self.assertTrue(agent.resolve_server_wait_guard(self.guard_resolution(request, True), agent._lightweight_launcher())["guardResolved"])
+            self.assertTrue(agent.resolve_server_wait_guard(self.guard_resolution(request, True), launcher)["guardResolved"])
             # The actual ENSURE repair path reserves a single replacement wrapper.
             self.session_exists.return_value = "missing"
             ensured = agent.ensure_server_wait(self.replacement_ensure(request), launcher, worker_source=b"worker-source")
@@ -1273,7 +1273,7 @@ class ServerAgentTests(unittest.TestCase):
                 launch.assert_not_called()
             poll = self.manager_request("get_server_wait")
             poll.update(armId=request["armId"], configHash=request["configHash"])
-            self.assertEqual(agent.get_server_wait(poll, agent._lightweight_launcher())["exitCode"], exit_code)
+            self.assertEqual(agent.get_server_wait(poll, launcher)["exitCode"], exit_code)
             if retry_on_exit:
                 self.assertTrue(after["retryFinished"])
                 if exit_code:
@@ -1305,7 +1305,7 @@ class ServerAgentTests(unittest.TestCase):
             adopted = agent.refresh_server_wait_guard(request, launcher)
             self.assertTrue(adopted["guardAdopted"])
             self.assertEqual(adopted["exitCode"], 0)
-            resolved = agent.resolve_server_wait_guard(self.guard_resolution(request, True), agent._lightweight_launcher())
+            resolved = agent.resolve_server_wait_guard(self.guard_resolution(request, True), launcher)
             self.assertTrue(resolved["watcherNotNeeded"])
             replacement = self.transferred_record(request)
             self.assertEqual(replacement["attemptArmId"], original["attemptArmId"])
@@ -1340,7 +1340,7 @@ class ServerAgentTests(unittest.TestCase):
             adopted = agent.refresh_server_wait_guard(request, launcher)
         self.assertTrue(adopted["guardAdopted"])
         self.assertEqual(adopted["pid"], 42)
-        self.assertTrue(agent.resolve_server_wait_guard(self.guard_resolution(request, True), agent._lightweight_launcher())["guardResolved"])
+        self.assertTrue(agent.resolve_server_wait_guard(self.guard_resolution(request, True), launcher)["guardResolved"])
         self.write_exit(record, 0)
         with mock.patch.object(agent, "_probe_process_identity", return_value="missing"), \
                 mock.patch.object(launcher, "launch_task") as launch, \
@@ -1369,8 +1369,8 @@ class ServerAgentTests(unittest.TestCase):
         self.assertTrue(self.read_job()["retryFinished"])
         self.assertTrue(self.transferred_record(request)["guardRefreshPending"])
         abort = self.guard_resolution(request, False)
-        self.assertTrue(agent.resolve_server_wait_guard(abort, agent._lightweight_launcher())["guardResolved"])
-        self.assertTrue(agent.resolve_server_wait_guard(abort, agent._lightweight_launcher())["guardResolved"])
+        self.assertTrue(agent.resolve_server_wait_guard(abort, launcher)["guardResolved"])
+        self.assertTrue(agent.resolve_server_wait_guard(abort, launcher)["guardResolved"])
         self.assertFalse(self.read_job()["retryFinished"])
         self.assertEqual(self.read_job()["processKey"], record["processKey"])
         self.assertTrue(self.transferred_record(request)["guardRefreshAborted"])
@@ -1390,7 +1390,7 @@ class ServerAgentTests(unittest.TestCase):
             self.assertEqual(agent.refresh_server_wait_guard(request, launcher), first)
         self.assertTrue(self.read_job()["retryFinished"])
         self.assertTrue(self.transferred_record(request)["guardRefreshPending"])
-        result = agent.resolve_server_wait_guard(self.guard_resolution(request, False), agent._lightweight_launcher())
+        result = agent.resolve_server_wait_guard(self.guard_resolution(request, False), launcher)
         self.assertTrue(result["guardResolved"])
         self.assertTrue(result["restorePending"])
         self.assertEqual(self.read_job()["processKey"], original["processKey"])
@@ -1407,7 +1407,7 @@ class ServerAgentTests(unittest.TestCase):
                     prepared = agent.refresh_server_wait_guard(request, launcher)
                     self.assertTrue(prepared["guardReplaced"])
                     self.assertEqual(self.transferred_record(request)["backend"], expected)
-                    self.assertTrue(agent.resolve_server_wait_guard(self.guard_resolution(request, True), agent._lightweight_launcher())["restorePending"])
+                    self.assertTrue(agent.resolve_server_wait_guard(self.guard_resolution(request, True), launcher)["restorePending"])
                     # Retire the previous subtest's arm so it cannot exclude the next reservation.
                     record = self.transferred_record(request)
                     record.update(state="cancelled", retryFinished=True)
@@ -1476,7 +1476,7 @@ class ServerAgentTests(unittest.TestCase):
         with mock.patch.object(launcher, "_scan_for_registered_process", return_value=None):
             self.assertTrue(agent.refresh_server_wait_guard(request, launcher)["guardReplaced"])
         resolution = self.guard_resolution(request, True)
-        self.assertTrue(agent.resolve_server_wait_guard(resolution, agent._lightweight_launcher())["restorePending"])
+        self.assertTrue(agent.resolve_server_wait_guard(resolution, launcher)["restorePending"])
         ensure = self.replacement_ensure(request)
         self.session_exists.return_value = "missing"
 
@@ -1513,7 +1513,7 @@ class ServerAgentTests(unittest.TestCase):
         resolution = self.guard_resolution(request, commit)
         with mock.patch.object(agent, "_probe_process_identity", return_value="alive"):
             self.assertTrue(agent.refresh_server_wait_guard(request, launcher)["guardAdopted"])
-            self.assertTrue(agent.resolve_server_wait_guard(resolution, agent._lightweight_launcher())["restorePending"])
+            self.assertTrue(agent.resolve_server_wait_guard(resolution, launcher)["restorePending"])
             ensure = self.replacement_ensure(request) if commit else self.ensure_request(retryOnExit=True)
             self.session_exists.return_value = "missing"
             if permanent:
@@ -1528,7 +1528,7 @@ class ServerAgentTests(unittest.TestCase):
                 self.assertTrue(repair["unconfirmed"])
             self.assertNotIn("watcherAcknowledged", repair)
             self.assertNotIn("watcherNotNeeded", repair)
-            unresolved = agent.resolve_server_wait_guard(resolution, agent._lightweight_launcher())
+            unresolved = agent.resolve_server_wait_guard(resolution, launcher)
             self.assertTrue(unresolved["restorePending"])
             self.assertNotIn("watcherNotNeeded", unresolved)
 
@@ -1538,7 +1538,7 @@ class ServerAgentTests(unittest.TestCase):
                 active["nextWatcherRepairAtEpoch"] = 0
                 path = agent._job_path(str(self.job_path().parent), active["jobKey"])
                 agent._write_json(path, str(self.job_path().parent), active, launcher)
-                self.assertTrue(agent.resolve_server_wait_guard(resolution, agent._lightweight_launcher())["restorePending"])
+                self.assertTrue(agent.resolve_server_wait_guard(resolution, launcher)["restorePending"])
             def claim(_exe, _uid, _name, _script, job_key, state_root, **_options):
                 path = agent._job_path(state_root, job_key)
                 record = agent._read_json(path, launcher)
@@ -1571,7 +1571,7 @@ class ServerAgentTests(unittest.TestCase):
         request["retryOnExit"] = False
         with mock.patch.object(agent, "_probe_process_identity", return_value="alive"):
             self.assertTrue(agent.refresh_server_wait_guard(request, launcher)["guardAdopted"])
-        result = agent.resolve_server_wait_guard(self.guard_resolution(request, True), agent._lightweight_launcher())
+        result = agent.resolve_server_wait_guard(self.guard_resolution(request, True), launcher)
         self.assertTrue(result["watcherNotNeeded"])
         self.assertNotIn("restorePending", result)
 
@@ -1589,7 +1589,7 @@ class ServerAgentTests(unittest.TestCase):
         self.write_exit(original, 0)
         with mock.patch.object(agent, "_probe_process_identity", return_value="missing"), \
              mock.patch.object(agent, "_check_tmux", side_effect=agent._AgentError("TMUX_UNAVAILABLE")):
-            result = agent.resolve_server_wait_guard(resolution, agent._lightweight_launcher())
+            result = agent.resolve_server_wait_guard(resolution, launcher)
         self.assertTrue(result["watcherNotNeeded"])
         self.assertEqual(result["exitCode"], 0)
         self.assertTrue(self.transferred_record(request)["retryFinished"])
@@ -1685,7 +1685,7 @@ class ServerAgentTests(unittest.TestCase):
     def test_guard_abort_of_missing_wait_does_not_authorize_fresh_replacement(self):
         self.job_path().parent.mkdir(mode=0o700)
         request = self.guard_request()
-        aborted = agent.resolve_server_wait_guard(self.guard_resolution(request, False), agent._lightweight_launcher())
+        aborted = agent.resolve_server_wait_guard(self.guard_resolution(request, False), launcher)
         self.assertTrue(aborted["guardResolved"])
         self.assertTrue(aborted["watcherNotNeeded"])
         self.assertNotIn("restorePending", aborted)
